@@ -608,8 +608,12 @@ pub fn stdio_drain_stderr(mut u: StdioUpstream) -> u64 needs { std.sys.Process }
 
 /// Sends one pre-serialized JSON-RPC notification line. Returns true when written.
 pub fn stdio_send_notification(mut u: StdioUpstream, body_json: str) -> bool needs { std.sys.Process } {
-    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_json.len + 1u64)
-    append_json_line(mut bytes, body_json)
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_json.len + 256u64)
+    if u.era is bexec.proto.Era.Modern {
+        append_json_line(mut bytes, bexec.proto.inject_notification_meta(body_json, u.version))
+    } else {
+        append_json_line(mut bytes, body_json)
+    }
     write_all_or_false(mut u.child, bytes)
 }
 
@@ -623,7 +627,11 @@ priv fn stdio_rpc_exchange(
     let w: RpcWait = rpc_wait_new()
     let id: u64 = u.next_id
     u.next_id += 1u64
-    let req: str = build_rpc_request(id, method.clone(), params_json)
+    let req: str = if u.era is bexec.proto.Era.Modern {
+        build_rpc_request(id, method.clone(), bexec.proto.inject_request_meta(params_json, u.version))
+    } else {
+        build_rpc_request(id, method.clone(), params_json)
+    }
     let req_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(req.len + 1u64)
     append_json_line(mut req_bytes, req)
     if !write_all_or_false(mut u.child, req_bytes) {

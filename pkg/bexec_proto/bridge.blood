@@ -174,6 +174,54 @@ priv fn br_json_str_value(s: str) -> std.json.Value {
     .Str { value: s.clone() }
 }
 
+/// Injects MCP 2026-07-28 per-request protocol metadata into a params JSON object.
+/// Preserves existing `_meta` keys such as `progressToken` while setting protocol fields.
+pub fn inject_request_meta(params_json: str, version: ProtoVersion) -> str {
+    let base: std.json.Value = match br_parse_object(params_json) {
+        .Some(v) => v,
+        .None => br_obj_new(),
+    }
+    let meta_base: std.json.Value = match br_get_field(base, "_meta") {
+        .Some(mv) => if mv is .Object { mv } else { br_obj_new() },
+        .None => br_obj_new(),
+    }
+    let client_info: std.json.Value = br_set_field(
+        br_set_field(br_obj_new(), "name", .Str { value: "bexecutor" }),
+        "version",
+        .Str { value: "0.1.0" },
+    )
+    let meta_out: std.json.Value = br_set_field(
+        br_set_field(
+            br_set_field(meta_base, META_KEY_PROTOCOL_VERSION, .Str { value: version.to_str() }),
+            META_KEY_CLIENT_INFO,
+            client_info,
+        ),
+        META_KEY_CLIENT_CAPABILITIES,
+        br_obj_new(),
+    )
+    let out: std.json.Value = br_set_field(base, "_meta", meta_out)
+    std.json.Value.encode(out)
+}
+
+/// Injects MCP 2026-07-28 gateway identity metadata into a notification's `params._meta`.
+pub fn inject_notification_meta(frame_json: str, version: ProtoVersion) -> str {
+    let frame: std.json.Value = match br_parse_object(frame_json) {
+        .Some(v) => v,
+        .None => return frame_json.clone(),
+    }
+    let params: std.json.Value = match br_get_field(frame, "params") {
+        .Some(pv) => if pv is .Object { pv } else { br_obj_new() },
+        .None => br_obj_new(),
+    }
+    let params_json: str = std.json.Value.encode(params)
+    let merged_json: str = inject_request_meta(params_json, version)
+    let merged: std.json.Value = match br_parse_object(merged_json) {
+        .Some(v) => v,
+        .None => br_obj_new(),
+    }
+    std.json.Value.encode(br_set_field(frame, "params", merged))
+}
+
 /// Translates an upstream raw result object for the client's target era and version.
 pub fn translate_result_for_era(
     raw_result_json: str,

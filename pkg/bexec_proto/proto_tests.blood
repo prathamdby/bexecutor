@@ -543,6 +543,49 @@ test "translate_result_for_era strips legacy fields and injects modern metadata"
     assert !stripped.contains("protocolVersion") && stripped.contains("\"custom\":2")
 }
 
+test "inject_request_meta preserves caller fields and pins modern protocol metadata" {
+    let src = "{\"name\":\"echo\",\"_meta\":{\"progressToken\":\"p-1\",\"custom\":7,\"io.modelcontextprotocol/protocolVersion\":\"1999-01-01\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"caller\",\"version\":\"0\"},\"io.modelcontextprotocol/clientCapabilities\":{\"roots\":{}}}}"
+    let out: str = inject_request_meta(src, .V2026_07_28)
+    assert out.contains("\"name\":\"echo\"")
+    assert out.contains("\"progressToken\":\"p-1\"")
+    assert out.contains("\"custom\":7")
+    assert out.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"")
+    assert out.contains("\"io.modelcontextprotocol/clientInfo\":{\"name\":\"bexecutor\",\"version\":\"0.1.0\"}")
+    assert out.contains("\"io.modelcontextprotocol/clientCapabilities\":{}")
+    assert !out.contains("1999-01-01")
+    assert !out.contains("\"caller\"")
+    assert !out.contains("\"roots\"")
+    let empty_out: str = inject_request_meta("", .V2026_07_28)
+    assert empty_out.starts_with("{\"_meta\":{")
+    assert empty_out.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"")
+    assert empty_out.contains("\"io.modelcontextprotocol/clientInfo\":{\"name\":\"bexecutor\",\"version\":\"0.1.0\"}")
+    assert empty_out.contains("\"io.modelcontextprotocol/clientCapabilities\":{}")
+    let arr_out: str = inject_request_meta("[]", .V2026_07_28)
+    assert arr_out.starts_with("{\"_meta\":{")
+    assert arr_out.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"")
+    let bad_meta: str = inject_request_meta("{\"x\":1,\"_meta\":\"bad\"}", .V2026_07_28)
+    assert bad_meta.contains("\"x\":1")
+    assert bad_meta.contains("\"_meta\":{")
+    assert bad_meta.contains("\"io.modelcontextprotocol/clientCapabilities\":{}")
+}
+
+test "inject_notification_meta preserves params and rewrites protocol metadata" {
+    let src = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"outer-1\",\"reason\":\"stop\",\"_meta\":{\"progressToken\":\"keep\",\"io.modelcontextprotocol/protocolVersion\":\"2025-11-25\"}}}"
+    let out: str = inject_notification_meta(src, .V2026_07_28)
+    assert out.contains("\"jsonrpc\":\"2.0\"")
+    assert out.contains("\"method\":\"notifications/cancelled\"")
+    assert out.contains("\"requestId\":\"outer-1\"")
+    assert out.contains("\"reason\":\"stop\"")
+    assert out.contains("\"progressToken\":\"keep\"")
+    assert out.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"")
+    assert !out.contains("2025-11-25")
+    let no_params: str = inject_notification_meta("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}", .V2026_07_28)
+    assert no_params.contains("\"params\":{\"_meta\":{")
+    assert no_params.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"")
+    let passthrough: str = inject_notification_meta("not-json", .V2026_07_28)
+    assert passthrough == "not-json"
+}
+
 test "SEP-2164 error translation and SEP-2243 header encoding and validation" {
     assert translate_error_code("resources/read", -32002, .Modern) == -32602
     assert translate_error_code("resources/read", -32602, .Legacy) == -32002
