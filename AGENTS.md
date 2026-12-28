@@ -14,8 +14,8 @@ line refs.
 - Project Blood skill: `.agents/skills/blood/SKILL.md`, with `references/` and
   `examples/`.
 - Overview, config, CLI, security: `README.md`.
-- Upstream docs: `https://github.com/anomalyco/blood` (`docs/blood-style.md`,
-  `docs/blood-defaults.md`, `docs/guide/testing.md`).
+- Upstream docs: `https://github.com/anomalyco/blood` (`docs/style.md`,
+  `docs/invariants.md`, `docs/blood-defaults.md`, `docs/guide/testing.md`).
 - Live lookup: `blood guide <topic>`, `blood map --sig '<pattern>'`,
   `blood show --docs <symbol>`.
 
