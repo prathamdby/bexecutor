@@ -906,6 +906,12 @@ priv fn exchange_authorization_code(
     }
 }
 
+priv fn oauth_with_param(base: str, key: str, value: str) -> str {
+    let out: str = ""
+    std.url.push_with_query(mut out, base, key, value)
+    return out
+}
+
 /// Runs the full loopback interactive authorization-code + PKCE login and persists the grant.
 pub fn run_interactive_login(
     server_slug: str,
@@ -1046,16 +1052,18 @@ pub fn run_interactive_login(
         Result.Err { error } => fail oauth_fail(OAuthError.Token("failed to generate OAuth state: $error")),
     }
     let state: str = base64url_encode(state_bytes.view_of())
-    let auth_url: str = metadata.authorization_endpoint.clone()
-    std.url.push_query(mut auth_url, "response_type", "code")
-    std.url.push_query(mut auth_url, "client_id", client_id.clone())
-    std.url.push_query(mut auth_url, "redirect_uri", redirect_uri.clone())
-    std.url.push_query(mut auth_url, "code_challenge", challenge.clone())
-    std.url.push_query(mut auth_url, "code_challenge_method", "S256")
-    std.url.push_query(mut auth_url, "state", state.clone())
-    std.url.push_query(mut auth_url, "resource", metadata.resource.clone())
-    if mut_scopes.len > 0u64 {
-        std.url.push_query(mut auth_url, "scope", mut_scopes.clone())
+    let u0: str = metadata.authorization_endpoint.clone()
+    let u1: str = oauth_with_param(u0, "response_type", "code")
+    let u2: str = oauth_with_param(u1, "client_id", client_id.clone())
+    let u3: str = oauth_with_param(u2, "redirect_uri", redirect_uri.clone())
+    let u4: str = oauth_with_param(u3, "code_challenge", challenge.clone())
+    let u5: str = oauth_with_param(u4, "code_challenge_method", "S256")
+    let u6: str = oauth_with_param(u5, "state", state.clone())
+    let u7: str = oauth_with_param(u6, "resource", metadata.resource.clone())
+    let auth_url: str = if mut_scopes.len > 0u64 {
+        oauth_with_param(u7, "scope", mut_scopes.clone())
+    } else {
+        u7
     }
     let banner: str = "Authorize bexecutor access for ${server_slug}:\n${auth_url}\n"
     std.os.write_stderr(banner)
