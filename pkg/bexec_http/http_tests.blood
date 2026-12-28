@@ -83,9 +83,15 @@ priv fn mock_handle(move peer: std.os.Fd, port: u16) needs { std.sys.Net, std.sy
         let proto: str = t_header(head_str, "MCP-Protocol-Version")
         let mcp_method: str = t_header(head_str, "Mcp-Method")
         let mcp_name: str = t_header(head_str, "Mcp-Name")
-        if proto == "2026-07-28" && mcp_method == "server/discover" && body.contains("server/discover") {
+        if proto == "2026-07-28" && mcp_method == "server/discover" && body.contains("server/discover")
+            && body.contains("\"_meta\"")
+            && body.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"") {
             t_reply_json(peer, 200u16, "OK", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2026-07-28\",\"supportedVersions\":[\"2026-07-28\"],\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0\"}}}", "")
-        } else if proto == "2026-07-28" && mcp_method == "tools/call" && mcp_name == "vault_read" && body.contains("tools/call") {
+        } else if proto == "2026-07-28" && mcp_method == "tools/call" && mcp_name == "vault_read" && body.contains("tools/call")
+            && body.contains("\"_meta\"")
+            && body.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"")
+            && body.contains("\"io.modelcontextprotocol/clientInfo\":{\"name\":\"bexecutor\",\"version\":\"0.1.0\"}")
+            && body.contains("\"io.modelcontextprotocol/clientCapabilities\":{}") {
             t_reply_json(peer, 200u16, "OK", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}", "")
         } else {
             t_reply_error_400(peer, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32020,\"message\":\"HeaderMismatch\"}}")
@@ -209,8 +215,10 @@ priv fn run_live_suite() -> bool needs {
                 let (state, _desc) = pair
                 ok = ok && (state.era is bexec.proto.Era.Modern)
                 ok = ok && state.version == bexec.proto.ProtoVersion.V2026_07_28
+                let tc_params: str = bexec.proto.inject_request_meta("{\"name\":\"vault_read\"}", bexec.proto.ProtoVersion.V2026_07_28)
+                let tc_body: str = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":${tc_params}}"
                 let reply_res: Result<HttpCallReply, HttpUpstreamError> = try {
-                    Result.Ok { value: send_rpc(mut state, "tools/call", Option.Some { value: "vault_read" }, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{}}", Vec.with_capacity<(str, str)>(0u64), Option.None {}, 5_000u64)? }
+                    Result.Ok { value: send_rpc(mut state, "tools/call", Option.Some { value: "vault_read" }, tc_body, Vec.with_capacity<(str, str)>(0u64), Option.None {}, 5_000u64)? }
                 } catch { e => Result.Err { error: e } }
                 match reply_res {
                     Result.Ok { value: reply } => {
@@ -439,6 +447,18 @@ test "canonical resource URL normalization" {
     assert canonical_resource_url("https://example.test:443/") is Result.Ok { value: "https://example.test/" }
     assert canonical_resource_url("https://example.test:8433/x") is Result.Ok { value: "https://example.test:8433/x" }
     assert canonical_resource_url("not a url") is Result.Err { .. }
+}
+
+test "oauth_with_param joins query fields with separators and form encoding" {
+    let base: str = "https://auth.example.com/authorize"
+    let u1: str = oauth_with_param(base, "response_type", "code")
+    assert u1 == "https://auth.example.com/authorize?response_type=code"
+    let u2: str = oauth_with_param(u1, "redirect_uri", "http://127.0.0.1:40107/cb/executor")
+    assert u2.contains("?response_type=code&redirect_uri=http%3A%2F%2F127.0.0.1%3A40107%2Fcb%2Fexecutor")
+    let u3: str = oauth_with_param(u2, "scope", "mcp offline_access")
+    assert u3.ends_with("&scope=mcp+offline_access")
+    let u4: str = oauth_with_param(u3, "resource", "https://mcp.example.com/mcp")
+    assert u4.contains("&resource=https%3A%2F%2Fmcp.example.com%2Fmcp")
 }
 
 test "live loopback HTTP MCP transport and OAuth flows" {

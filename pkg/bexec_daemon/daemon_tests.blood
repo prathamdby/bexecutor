@@ -24,6 +24,145 @@ priv fn dt_make_stdio_cfg(slug: str, command: str, args: Vec<str>) -> bexec.conf
     }
 }
 
+priv fn dt_make_http_cfg(slug: str, url: str) -> bexec.config.ServerConfig {
+    bexec.config.ServerConfig {
+        slug: slug.clone(),
+        transport: bexec.config.TransportKind.Http,
+        command: "",
+        args: Vec.new<str>(),
+        cwd: "",
+        env: Vec.new<(str, str)>(),
+        url: url.clone(),
+        headers: Vec.new<(str, str)>(),
+        oauth: Option.None {},
+        disabled: false,
+        timeout_ms: 5_000u64,
+        startup_timeout_ms: 5_000u64,
+        protocol: bexec.config.ProtocolPref.Auto,
+        allow_http: true,
+        allow_private_ips: true,
+        pin_schemas: false,
+        enabled_tools: Vec.new<str>(),
+        disabled_tools: Vec.new<str>(),
+    }
+}
+
+priv fn dt_read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn dt_http_find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return Option.None {} }
+    let last: u64 = buf.len - 4u64
+    for i in 0..=last {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return Option.Some { value: i + 4u64 }
+        }
+    }
+    Option.None {}
+}
+
+priv fn dt_http_header(head: str, name: str) -> str {
+    let at: u64 = 0u64
+    let prefix: str = "$name:"
+    loop {
+        let line: str = std.text.next_field(head, "\r\n", mut at) ?? ""
+        if line.len == 0u64 { break }
+        if line.starts_with(prefix) {
+            return line[prefix.len..line.len].trim()
+        }
+    }
+    ""
+}
+
+priv fn dt_http_first_line(head: str) -> str {
+    let at: u64 = 0u64
+    std.text.next_field(head, "\r\n", mut at) ?? ""
+}
+
+priv fn dt_http_id_json(body: str) -> str {
+    let parsed: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok { value: std.json.Value.parse(body)? }
+    } catch { e => Result.Err { error: e } }
+    match parsed {
+        .Ok { value: v } => match v.get_view("id") {
+            .Some { value: idv } => std.json.Value.encode(idv.to_owned()),
+            .None => "1",
+        },
+        .Err { .. } => "1",
+    }
+}
+
+priv fn dt_http_reply_json(peer: std.os.Fd, body: str) needs { std.sys.Net } {
+    let resp: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+    let bytes: Vec<u8> = std.bytes.of_str(resp)
+    std.sys.Net.send(peer, bytes.view_of()) ?? ()
+}
+
+priv fn dt_http_mock_handle(move peer: std.os.Fd, capture_dir: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let _nb: bool = try { std.sys.Net.set_nonblocking(peer, false)?; true } catch { std.sys.IoError { .. } => false }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head_end: u64 = 0u64
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+    while head_end == 0u64 && std.sys.Clock.now() < deadline {
+        let n: u64 = try { std.sys.Net.recv_upto(peer, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        match dt_http_find_crlfcrlf(buf.view_of()) {
+            Option.Some { value: at } => head_end = at,
+            Option.None {} => (),
+        }
+    }
+    if head_end == 0u64 {
+        std.sys.Net.close_quiet(move peer)
+        return ()
+    }
+    let head_str: str = std.text.from_utf8_lossy(buf.view_of()[0..head_end])
+    let cl: u64 = std.text.parse_u64(dt_http_header(head_str.clone(), "Content-Length")) ?? 0u64
+    let total: u64 = head_end + cl
+    while buf.len() < total && std.sys.Clock.now() < deadline {
+        let n: u64 = try { std.sys.Net.recv_upto(peer, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+    let full: str = std.text.from_utf8_lossy(buf.view_of())
+    let body: str = full[head_end..full.len].clone()
+    let first: str = dt_http_first_line(head_str.clone())
+    let sp1: u64 = first.find(" ") ?? 0u64
+    let rest: str = first[sp1 + 1u64..first.len].clone()
+    let sp2: u64 = rest.find(" ") ?? rest.len
+    let target: str = rest[0..sp2].clone()
+    if target == "/modern" || target == "/legacy" {
+        let fname: str = if target == "/modern" { "modern-body.json" } else { "legacy-body.json" }
+        let cap_path: str = std.path.join(capture_dir.clone(), fname.clone())
+        let _w: bool = try {
+            std.sys.write_text(cap_path.clone(), body.clone())?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    let id_json: str = dt_http_id_json(body.clone())
+    let resp_body: str = "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"
+    dt_http_reply_json(peer, resp_body)
+    std.sys.Net.close_quiet(move peer)
+}
+
+priv fn dt_http_mock_server(listener: std.os.Fd, stop: std.sync.Atomic<u32>, capture_dir: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let _nb: bool = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    let deadline: u64 = std.sys.Clock.now() + 25_000_000_000u64
+    while stop.load(std.sync.Ordering.Acquire) == 0u32 && std.sys.Clock.now() < deadline {
+        let accepted: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch { std.sys.IoError { .. } => Option.None }
+        match accepted {
+            Option.Some { value: peer } => dt_http_mock_handle(move peer, capture_dir.clone()),
+            Option.None {} => std.sys.Clock.sleep(std.time.millis(2i64)),
+        }
+    }
+}
+
 priv fn dt_make_dedup(cfg: bexec.config.ServerConfig) -> bexec.config.DedupServer {
     let fp: str = bexec.config.fingerprint_server(cfg.clone())
     bexec.config.DedupServer {
@@ -86,7 +225,10 @@ priv fn dt_write_mock_mcp_script(path: str) needs { std.sys.Fs } fails { std.sys
     sb.push_str("    elif m == 'tools/call':\n")
     sb.push_str("        args = p.get('arguments') or {}\n")
     sb.push_str("        msg = args.get('msg', 'empty')\n")
-    sb.push_str("        ok({'content': [{'type': 'text', 'text': 'echo:' + str(msg)}], 'isError': False})\n")
+    sb.push_str("        meta = p.get('_meta')\n")
+    sb.push_str("        has_meta = '1' if isinstance(meta, dict) else '0'\n")
+    sb.push_str("        ver = meta.get('io.modelcontextprotocol/protocolVersion', '') if isinstance(meta, dict) else ''\n")
+    sb.push_str("        ok({'content': [{'type': 'text', 'text': 'echo:' + str(msg) + '|meta:' + has_meta + '|ver:' + str(ver)}], 'isError': False})\n")
     sb.push_str("    elif m == 'resources/read':\n")
     sb.push_str("        uri = p.get('uri', '')\n")
     sb.push_str("        if uri == 'file:///hello.txt':\n")
@@ -329,7 +471,11 @@ test "live stdio_spawn_and_discover handles modern noisy banner+stderr flood and
                     mut m_logs,
                 )
                 match call_res {
-                    .Ok { value: rjson } => assert rjson.contains("echo:modern-ok"),
+                    .Ok { value: rjson } => {
+                        assert rjson.contains("echo:modern-ok")
+                        assert rjson.contains("meta:1")
+                        assert rjson.contains("ver:2026-07-28")
+                    },
                     .Err { .. } => assert false,
                 }
                 let _ex: i64 = stdio_shutdown(move u)
@@ -360,7 +506,12 @@ test "live stdio_spawn_and_discover handles modern noisy banner+stderr flood and
                     mut l_logs,
                 )
                 match call_res {
-                    .Ok { value: rjson } => assert rjson.contains("echo:legacy-ok"),
+                    .Ok { value: rjson } => {
+                        assert rjson.contains("echo:legacy-ok")
+                        assert rjson.contains("meta:0")
+                        assert !rjson.contains("meta:1")
+                        assert !rjson.contains("ver:2026-07-28")
+                    },
                     .Err { .. } => assert false,
                 }
                 let _ex: i64 = stdio_shutdown(move u)
@@ -632,5 +783,89 @@ test "end-to-end router isolates crashing exit-42 server into Quarantine while h
         std.sync.Shared.release_mutex(move core)
         dt_cleanup_path(script_path)
         }
+    }
+}
+
+test "http_send_request injects modern _meta and omits it for legacy" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp: str = dt_temp_dir("http")?
+        defer dt_cleanup_dir(tmp)
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 16i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+        let base: str = "http://127.0.0.1:${port}"
+        let vault: bexec.vault.Vault = bexec.vault.Vault.open_in_dir_file_only(tmp.clone())?
+        let logs: LogRing = LogRing.new()
+        let ok: bool = scope {
+            let srv = fork { dt_http_mock_server(listener, stop, tmp.clone()) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+
+        let modern_state: bexec.http.HttpUpstreamState = bexec.http.HttpUpstreamState {
+            url: "${base}/modern",
+            era: bexec.proto.Era.Modern,
+            version: bexec.proto.ProtoVersion.V2026_07_28,
+            session_id: "",
+            sse_post_endpoint: "",
+            legacy_sse_mode: false,
+            allow_http: true,
+            allow_private_ips: true,
+        }
+        let modern_up: HttpUpstream = HttpUpstream {
+            state: modern_state,
+            cfg: dt_make_http_cfg("http-modern", "${base}/modern"),
+            metadata: Option.None {},
+            stderr_ring: StderrRing.new(),
+            next_id: 1u64,
+        }
+        let modern_res: Result<str, str> = http_send_request(
+            mut modern_up, "tools/call", "echo", "{\"name\":\"echo\"}", mut vault, 5_000u64, mut logs,
+        )
+        match modern_res {
+            .Ok { value: r } => assert r.contains("\"text\":\"ok\""),
+            .Err { .. } => assert false,
+        }
+        let modern_body: str = dt_read_text_or_empty(std.path.join(tmp.clone(), "modern-body.json"))
+        assert modern_body.contains("\"_meta\"")
+        assert modern_body.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"")
+        assert modern_body.contains("\"io.modelcontextprotocol/clientInfo\":{\"name\":\"bexecutor\",\"version\":\"0.1.0\"}")
+        assert modern_body.contains("\"io.modelcontextprotocol/clientCapabilities\":{}")
+
+        let legacy_state: bexec.http.HttpUpstreamState = bexec.http.HttpUpstreamState {
+            url: "${base}/legacy",
+            era: bexec.proto.Era.Legacy,
+            version: bexec.proto.ProtoVersion.V2025_11_25,
+            session_id: "sid-1",
+            sse_post_endpoint: "",
+            legacy_sse_mode: false,
+            allow_http: true,
+            allow_private_ips: true,
+        }
+        let legacy_up: HttpUpstream = HttpUpstream {
+            state: legacy_state,
+            cfg: dt_make_http_cfg("http-legacy", "${base}/legacy"),
+            metadata: Option.None {},
+            stderr_ring: StderrRing.new(),
+            next_id: 1u64,
+        }
+        let legacy_res: Result<str, str> = http_send_request(
+            mut legacy_up, "tools/call", "echo", "{\"name\":\"echo\"}", mut vault, 5_000u64, mut logs,
+        )
+        match legacy_res {
+            .Ok { value: r } => assert r.contains("\"text\":\"ok\""),
+            .Err { .. } => assert false,
+        }
+        let legacy_body: str = dt_read_text_or_empty(std.path.join(tmp.clone(), "legacy-body.json"))
+        assert !legacy_body.contains("\"_meta\"")
+            true
+        }
+        assert ok
+        bexec.vault.Vault.close(move vault)
     }
 }
