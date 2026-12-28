@@ -21,8 +21,8 @@ line refs.
 
 ## Toolchain and workflow
 
-Blood 0.0.25 is pinned in `workspace.blood`. Check `blood --version`; invoke
-`$HOME/.blood/bin/blood` if needed.
+Blood 0.0.25 is pinned in `workspace.blood`. Run `blood --version` and use the
+skill's verified archive flow if missing.
 
 Inner loop: `blood test --release pkg/<name>` or
 `blood test --release <file_tests.blood>`. Add `-k '<text>'` to filter; verify

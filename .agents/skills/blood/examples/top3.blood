@@ -13,7 +13,7 @@ pub fn totals(text: str) -> Map<str, i64> fails { std.Malformed, std.Overflow, s
             let score = std.num.parse_i64(kv.after.trim())?
             let name = kv.before.trim()
             let old = m.lookup(name) ?? 0
-            m.insert(name, old + score)
+            m.insert(name, old.checked_add(score)?)
         }
     }
     m
@@ -71,6 +71,17 @@ test "bad line is malformed" {
     } catch {
         std.Malformed { .. } => true,
         std.Overflow {} => false,
+        std.NotFound {} => false,
+    })
+}
+
+test "overflowing total reports overflow" {
+    assert (try {
+        let _ = top3("ann,9223372036854775807\nann,1\n")?
+        false
+    } catch {
+        std.Malformed { .. } => false,
+        std.Overflow {} => true,
         std.NotFound {} => false,
     })
 }

@@ -25,6 +25,9 @@ pub const LOOPBACK: u32 = 2130706433
 /// `2^31`, so they never collide with it.
 pub const LISTENER: u64 = 9223372036854775808
 
+/// Maximum bytes buffered for an unfinished line before the server closes it.
+pub const MAX_INBOX_BYTES: u64 = 65536u64
+
 /// One client: bytes received after its last whole line, and reply bytes not yet written.
 pub struct Conn {
     inbox: std.bytes.Bytes,
@@ -136,6 +139,15 @@ pub fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.s
     put
 }
 
+/// Processes complete lines and returns false when the unfinished line exceeds the limit.
+pub fn service_inbox(mut data: Map<str, str>, mut c: Conn) -> bool {
+    if c.inbox.len() > MAX_INBOX_BYTES {
+        return false
+    }
+    take(mut data, mut c)
+    true
+}
+
 /// Appends each whole line in `c.inbox` to `c.outbox` as its answer, and keeps the partial line.
 pub fn take(mut data: Map<str, str>, mut c: Conn) {
     let n = c.inbox.len()
@@ -233,8 +245,11 @@ pub fn on_client(mut s: Server, mut poll: std.sys.Poller, fd: i32, writable: boo
     } else {
         match read_some(fd, mut c.inbox) {
             .Moved(_) => {
-                take(mut s.data, mut c)
-                flush(mut poll, fd, mut c)
+                if service_inbox(mut s.data, mut c) {
+                    flush(mut poll, fd, mut c)
+                } else {
+                    false
+                }
             },
             .Blocked => {
                 watch(mut poll, fd, std.sys.Interest.of(.Readable))
@@ -335,6 +350,22 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         std.sys.Stdio.eprintln("kqueue_server: stopped")
         1
     }
+}
+
+test "inbox limit closes connections across several reads" {
+    let data = Map.new()
+    let c = Conn.new()
+    let chunk: u64 = 16384u64
+    let sent: u64 = 0u64
+    while sent + chunk <= MAX_INBOX_BYTES {
+        for _ in 0..chunk { c.inbox.push_byte('a') }
+        sent += chunk
+        assert service_inbox(mut data, mut c)
+    }
+    for _ in 0..chunk { c.inbox.push_byte('a') }
+    assert sent == MAX_INBOX_BYTES
+    assert !service_inbox(mut data, mut c)
+    assert c.inbox.len() == MAX_INBOX_BYTES + chunk
 }
 
 test "the protocol sets gets and deletes" {
