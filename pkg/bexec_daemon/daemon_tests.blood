@@ -47,15 +47,6 @@ priv fn dt_make_http_cfg(slug: str, url: str) -> bexec.config.ServerConfig {
     }
 }
 
-priv fn dt_read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
-    try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { .. } => "",
-        std.Malformed { .. } => "",
-    }
-}
-
 priv fn dt_http_find_crlfcrlf(buf: [u8]) -> Option<u64> {
     if buf.len < 4u64 { return Option.None {} }
     let last: u64 = buf.len - 4u64
@@ -157,7 +148,7 @@ priv fn dt_http_mock_server(listener: std.os.Fd, stop: std.sync.Atomic<u32>, cap
             Option.Some(std.sys.Net.accept_nonblocking(listener)?)
         } catch { std.sys.IoError { .. } => Option.None }
         match accepted {
-            Option.Some { value: peer } => dt_http_mock_handle(move peer, capture_dir.clone()),
+            Option.Some { value: peer } => dt_http_mock_handle(move peer, capture_dir),
             Option.None {} => std.sys.Clock.sleep(std.time.millis(2i64)),
         }
     }
@@ -831,7 +822,7 @@ test "http_send_request injects modern _meta and omits it for legacy" {
             .Ok { value: r } => assert r.contains("\"text\":\"ok\""),
             .Err { .. } => assert false,
         }
-        let modern_body: str = dt_read_text_or_empty(std.path.join(tmp.clone(), "modern-body.json"))
+        let modern_body: str = std.sys.Fs.read_text(std.path.join(tmp.clone(), "modern-body.json")) ?? ""
         assert modern_body.contains("\"_meta\"")
         assert modern_body.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"")
         assert modern_body.contains("\"io.modelcontextprotocol/clientInfo\":{\"name\":\"bexecutor\",\"version\":\"0.1.0\"}")
@@ -861,7 +852,7 @@ test "http_send_request injects modern _meta and omits it for legacy" {
             .Ok { value: r } => assert r.contains("\"text\":\"ok\""),
             .Err { .. } => assert false,
         }
-        let legacy_body: str = dt_read_text_or_empty(std.path.join(tmp.clone(), "legacy-body.json"))
+        let legacy_body: str = std.sys.Fs.read_text(std.path.join(tmp.clone(), "legacy-body.json")) ?? ""
         assert !legacy_body.contains("\"_meta\"")
             true
         }

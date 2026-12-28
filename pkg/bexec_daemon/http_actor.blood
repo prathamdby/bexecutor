@@ -343,9 +343,9 @@ pub fn http_send_request(
     while attempts < 5u64 {
         attempts += 1u64
         let body: str = if u.state.era is bexec.proto.Era.Modern {
-            build_rpc_request(id, method.clone(), bexec.proto.inject_request_meta(body_json, u.state.version))
+            build_rpc_request(id, method, bexec.proto.inject_request_meta(body_json, u.state.version))
         } else {
-            build_rpc_request(id, method.clone(), body_json)
+            build_rpc_request(id, method, body_json)
         }
         let force_refresh: bool = tried_auth || tried_header
         let tok_pair: (Option<str>, Option<bexec.http.OAuthMetadata>) = http_obtain_bearer(
