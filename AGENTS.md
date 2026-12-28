@@ -70,9 +70,9 @@ Syntax and values:
   copies.
 - New code uses `.Some(v)`, `.None`, `.Ok(v)`, `.Err(e)`; matches use those
   forms. Existing braced variants stay when editing nearby code.
-- `?` propagates failures. `??` works only on an Option-shaped enum with one
-  empty and one single-field variant. Multi-failure calls need
-  `try { ... } catch { ... }` or `let x: Option<T> = try ...`.
+- `?` propagates failures. `??` turns any failure or `.None` into the
+  right-hand default, including multi-failure calls. Use `try { ... } catch`
+  for explicit error handling.
 - Effects follow the return type:
   `fn f(x: T) -> U needs { S } fails { E }`. Use `provide { S } { ... }`,
   `defer` or `errdefer`, and explicit `mut` or `move` at call sites. Dot `mut`

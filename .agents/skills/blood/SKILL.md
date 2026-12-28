@@ -5,6 +5,12 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 
 # Blood
 
+> **Project snapshot:** This vendored skill comes from `anomalyco/blood` `dev` at
+> `fb5e831`. The upstream text targets a `v0.0.22` snapshot; this repository pins
+> Blood `0.0.25` in `workspace.blood` and treats `blood check` on `0.0.25` as
+> authoritative. Use the workspace's `0.0.25` toolchain and the verified archive
+> flow below.
+
 Store-backed `.blood` language (`.blood/store` else `.blood/store-main`; `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--frozen`.
 
 - **Inner loop:** edit, then run `blood test` (skip `check`/`lint`; checks selected tests & what they reach — may skip untested code like `main()`).
@@ -13,7 +19,7 @@ Store-backed `.blood` language (`.blood/store` else `.blood/store-main`; `--db D
 
 > **Pre-alpha:** No back-compat before 1.0. Crypto (`std.crypto`, `std.hash` BLAKE3, `pkg/bls`, `pkg/jwt`, `pkg/kzg`, `pkg/merkle`, `pkg/secp256k1`) and TLS (`pkg/tls`, `pkg/tls/io`, `pkg/http/tls`) are unaudited — **not for production**.
 
-The `v0.0.22` snapshot matches the syntax below.
+The syntax snapshot below was written for upstream Blood `v0.0.22`; see the project snapshot note above for the `0.0.25` pin.
 
 ## Write this
 
@@ -148,17 +154,16 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 
 ## Install
 
-**Recommended (installer):**
-- **macOS 15+ arm64 / Linux x86-64-v3 (glibc 2.27+):** check [Releases](https://github.com/anomalyco/blood/releases) for a matching latest-release archive, then download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh` (`sh install.sh`). It installs `blood` and its precompiled `std-store` into `~/.blood` (SHA-256 verified, atomic staging). Then run `export PATH="$HOME/.blood/bin:$PATH"` and `blood --version`. Update later with `blood update` (`blood update --check` only checks; manages installs under `~/.blood/toolchains`).
-- **Linux arm64 (glibc 2.27+):** `install.sh`, `blood update`, and downloads of missing pinned versions use the `linux-arm64` archive when a release has one.
-- **Windows 10/11 x86-64-v3 (experimental in `0.x`):** requires PowerShell 7 (native projects also require Clang 16+, `lld-link`, MSVC C++ Build Tools, and the Windows SDK). If [Releases](https://github.com/anomalyco/blood/releases) has a Windows ZIP, download, inspect, and run `https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1` (`pwsh -File install.ps1 -Version latest`), add `$env:LOCALAPPDATA\Programs\Blood\bin` to `PATH`, and run `blood --version`. Otherwise build from source (`docs/windows-bootstrap.md` in the Blood compiler repo).
+**Recommended (pinned 0.0.25):**
+- This repository pins Blood `0.0.25` in `workspace.blood`. For macOS 15+ arm64, Linux x86-64-v3, or Linux arm64 (glibc 2.27+), use the SHA-256-verified archive flow below with `ver=0.0.25`. Do not fetch an installer from a moving `HEAD` URL.
+- **Windows 10/11 x86-64-v3 (experimental in `0.x`):** requires PowerShell 7 (native projects also require Clang 16+, `lld-link`, MSVC C++ Build Tools, and the Windows SDK). Use a release-tagged `0.0.25` installer with checksum verification, or build from source (`docs/windows-bootstrap.md` in the Blood compiler repo).
 
 **Manual verified archive install (into `~/.local/blood`):** one archive per host plus `SHA256SUMS.txt`; each archive holds `blood` and its precompiled `std-store`, which must stay together in `~/.local/blood`. No GitHub account or `gh` is needed:
 
 ```sh
 (
   set -eu
-  ver=0.0.22
+  ver=0.0.25
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;
