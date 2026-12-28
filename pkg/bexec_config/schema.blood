@@ -1,0 +1,1794 @@
+// Strict mcp.json schema, duplicate-key-safe JSON parser, code frames, and config writers.
+namespace bexec.config
+
+pub const MAX_CONFIG_BYTES: u64 = 2_097_152u64
+pub const DEFAULT_STARTUP_TIMEOUT_MS: u64 = 30_000u64
+pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 60_000u64
+pub const DEFAULT_INITIAL_SETTLE_MS: u64 = 500u64
+pub const DEFAULT_MAX_PUBLIC_NAME_LEN: u64 = 44u64
+
+@derive(Copy, Eq, Show)
+pub enum TransportKind {
+    Stdio,
+    Http,
+    Sse,
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProtocolPref {
+    Auto,
+    Modern2026,
+    Legacy,
+}
+
+pub struct OAuthConfig {
+    pub client_id: str,
+    pub client_secret: str,
+    pub scopes: Vec<str>,
+    pub redirect_host: str,
+    pub callback_port: u16,
+    pub auth_server_metadata_url: str,
+}
+
+pub struct ServerConfig {
+    pub slug: str,
+    pub transport: TransportKind,
+    pub command: str,
+    pub args: Vec<str>,
+    pub cwd: str,
+    pub env: Vec<(str, str)>,
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub oauth: Option<OAuthConfig>,
+    pub disabled: bool,
+    pub timeout_ms: u64,
+    pub startup_timeout_ms: u64,
+    pub protocol: ProtocolPref,
+    pub allow_http: bool,
+    pub allow_private_ips: bool,
+    pub pin_schemas: bool,
+    pub enabled_tools: Vec<str>,
+    pub disabled_tools: Vec<str>,
+}
+
+@derive(Copy)
+pub struct GatewayDefaults {
+    pub startup_timeout_ms: u64,
+    pub tool_timeout_ms: u64,
+    pub initial_settle_ms: u64,
+    pub max_public_name_len: u64,
+}
+
+pub struct ConfigWarning {
+    pub code: str,
+    pub server: str,
+    pub message: str,
+}
+
+pub struct ConfigIssue {
+    pub line: u64,
+    pub col: u64,
+    pub pointer: str,
+    pub message: str,
+    pub code_frame: str,
+}
+
+pub struct ParsedConfig {
+    pub defaults: GatewayDefaults,
+    pub servers: Vec<ServerConfig>,
+    pub warnings: Vec<ConfigWarning>,
+    pub raw_sha256_hex: str,
+}
+
+@derive(Copy, Eq)
+priv enum ServerStyle {
+    McpJson,
+    Zed,
+    OpenCode,
+}
+
+priv struct Src {
+    raw: str,
+    path: str,
+}
+
+priv enum JVal {
+    Null,
+    Bool { value: bool },
+    Number { text: str },
+    Str { value: str },
+    Arr { items: Vec<JNode> },
+    Obj { members: Vec<JMember> },
+}
+
+priv struct JNode {
+    val: JVal,
+    start: u64,
+    end: u64,
+}
+
+priv struct JMember {
+    key: str,
+    key_start: u64,
+    value: JNode,
+}
+
+priv struct JsonErr {
+    offset: u64,
+    pointer: str,
+    message: str,
+    code: str,
+}
+
+priv fn sch_defaults() -> GatewayDefaults {
+    GatewayDefaults {
+        startup_timeout_ms: DEFAULT_STARTUP_TIMEOUT_MS,
+        tool_timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
+        initial_settle_ms: DEFAULT_INITIAL_SETTLE_MS,
+        max_public_name_len: DEFAULT_MAX_PUBLIC_NAME_LEN,
+    }
+}
+
+priv fn sch_empty_config(raw_sha: str) -> ParsedConfig {
+    ParsedConfig {
+        defaults: sch_defaults(),
+        servers: Vec.new<ServerConfig>(),
+        warnings: Vec.new<ConfigWarning>(),
+        raw_sha256_hex: raw_sha.clone(),
+    }
+}
+
+// ── Secret redaction and code frames ──────────────────────────────────────────────────────
+
+priv fn sch_is_secret_key(key: str) -> bool {
+    let k: str = std.text.lower(key)
+    k.contains("secret")
+        || k.contains("token")
+        || k.contains("password")
+        || k.contains("passwd")
+        || k.contains("authorization")
+        || k.contains("api_key")
+        || k.contains("apikey")
+        || k.contains("api-key")
+        || k.contains("credential")
+        || k.contains("cookie")
+        || k.contains("private_key")
+}
+
+priv fn sch_ascii_eq_ci(b: [u8], at: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if at + nb.len > b.len { return false }
+    for i in 0..nb.len {
+        let a: u8 = std.text.ascii_lower(b[at + i])
+        let c: u8 = std.text.ascii_lower(nb[i])
+        if a != c { return false }
+    }
+    true
+}
+
+priv fn sch_redact_line(line: str) -> str {
+    let b: [u8] = line
+    let n: u64 = b.len
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = b[i]
+        if c == '"' {
+            let j: u64 = i + 1u64
+            let closed: bool = false
+            while j < n {
+                if b[j] == '\\' {
+                    j += 2u64
+                    continue
+                }
+                if b[j] == '"' {
+                    closed = true
+                    break
+                }
+                j += 1u64
+            }
+            if !closed {
+                out.push_bytes(b[i..n])
+                i = n
+                break
+            }
+            let key_raw: str = std.text.from_utf8_slice(b[i + 1u64..j]) ?? ""
+            let k: u64 = j + 1u64
+            while k < n && (b[k] == ' ' || b[k] == '\t') {
+                k += 1u64
+            }
+            if k < n && b[k] == ':' && sch_is_secret_key(key_raw) {
+                out.push_bytes(b[i..k + 1u64])
+                let v: u64 = k + 1u64
+                while v < n && (b[v] == ' ' || b[v] == '\t') {
+                    v += 1u64
+                }
+                out.push_bytes(b[k + 1u64..v])
+                if v < n && b[v] == '"' {
+                    let q: u64 = v + 1u64
+                    let vclosed: bool = false
+                    while q < n {
+                        if b[q] == '\\' {
+                            q += 2u64
+                            continue
+                        }
+                        if b[q] == '"' {
+                            vclosed = true
+                            break
+                        }
+                        q += 1u64
+                    }
+                    out.push_str("\"***REDACTED***\"")
+                    if vclosed {
+                        i = q + 1u64
+                    } else {
+                        i = n
+                    }
+                    continue
+                }
+                out.push_str("***REDACTED***")
+                i = n
+                break
+            }
+            out.push_bytes(b[i..j + 1u64])
+            i = j + 1u64
+            continue
+        }
+        if (c == 'B' || c == 'b') && i + 7u64 <= n && sch_ascii_eq_ci(b, i, "bearer ") {
+            out.push_bytes(b[i..i + 7u64])
+            let t: u64 = i + 7u64
+            while t < n {
+                let d: u8 = b[t]
+                if d == ' ' || d == '"' || d == ',' || d == '}' || d == '\n' || d == '\r' || d == '\t' || d == '\'' {
+                    break
+                }
+                t += 1u64
+            }
+            out.push_str("***REDACTED***")
+            i = t
+            continue
+        }
+        out.push_bytes(b[i..i + 1u64])
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn sch_split_lines(src: str) -> Vec<str> {
+    let b: [u8] = src
+    let lines: Vec<str> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= b.len {
+        if i == b.len || b[i] == '\n' {
+            let end: u64 = if i > start && b[i - 1u64] == '\r' { i - 1u64 } else { i }
+            lines.push(std.text.from_utf8_slice(b[start..end]) ?? "")
+            start = i + 1u64
+            if i == b.len {
+                break
+            }
+        }
+        i += 1u64
+    }
+    if lines.len() == 0u64 {
+        lines.push("")
+    }
+    lines
+}
+
+priv fn sch_build_frame(src: str, source_path: str, line: u64, col: u64, code: str, message: str) -> str {
+    let lines: Vec<str> = sch_split_lines(src)
+    let idx: u64 = if line > 1u64 { line - 1u64 } else { 0u64 }
+    let first: u64 = if idx > 0u64 {
+        idx - 1u64
+    } else {
+        0u64
+    }
+    let last: u64 = if idx + 1u64 < lines.len() { idx + 1u64 } else { lines.len() - 1u64 }
+    let out: str = ""
+    out.push("${source_path}:${line}:${col}: ${code}: ${message}\n")
+    let li: u64 = first
+    while li <= last {
+        let num_s: str = "${li + 1u64}"
+        let raw_line: str = lines[li].clone()
+        let shown: str = if raw_line.len > 240u64 {
+            raw_line[0u64..240u64].clone()
+        } else {
+            raw_line
+        }
+        let red: str = sch_redact_line(shown)
+        out.push("  ")
+        out.push(num_s)
+        out.push(" | ")
+        out.push(red)
+        out.push("\n")
+        if li == idx {
+            let caret_pad: u64 = if col > 1u64 { col - 1u64 } else { 0u64 }
+            let cp: u64 = if caret_pad <= red.len { caret_pad } else { red.len }
+            out.push("  ")
+            out.push(std.text.repeat(" ", num_s.len))
+            out.push(" | ")
+            if cp > 0u64 {
+                out.push(std.text.repeat(" ", cp))
+            }
+            out.push("^\n")
+        }
+        if li == last {
+            break
+        }
+        li += 1u64
+    }
+    out
+}
+
+priv fn sch_make_issue(src: str, source_path: str, offset: u64, pointer: str, code: str, message: str) -> ConfigIssue {
+    let b: [u8] = src
+    let lim: u64 = if offset < b.len { offset } else { b.len }
+    let line: u64 = 1u64
+    let col: u64 = 1u64
+    for i in 0..lim {
+        if b[i] == '\n' {
+            line += 1u64
+            col = 1u64
+        } else {
+            col += 1u64
+        }
+    }
+    let frame: str = sch_build_frame(src, source_path, line, col, code, message)
+    ConfigIssue {
+        line: line,
+        col: col,
+        pointer: pointer.clone(),
+        message: message.clone(),
+        code_frame: frame,
+    }
+}
+
+priv fn sch_issue_at(src: Src, offset: u64, pointer: str, code: str, message: str) -> ConfigIssue {
+    sch_make_issue(src.raw, src.path, offset, pointer, code, message)
+}
+
+// ── Strict UTF-8 and JSON parser ──────────────────────────────────────────────────────────
+
+priv fn sch_is_cont(b: u8) -> bool {
+    b >= 0x80u8 && b <= 0xBFu8
+}
+
+/// Returns the byte offset of the first invalid UTF-8 sequence, or None when valid.
+priv fn sch_validate_utf8(b: [u8]) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = b.len
+    while i < n {
+        let c: u8 = b[i]
+        if c < 0x80u8 {
+            i += 1u64
+            continue
+        }
+        if c >= 0xC2u8 && c <= 0xDFu8 {
+            if i + 1u64 >= n || !sch_is_cont(b[i + 1u64]) { return .Some(i) }
+            i += 2u64
+            continue
+        }
+        if c == 0xE0u8 {
+            if i + 2u64 >= n || b[i + 1u64] < 0xA0u8 || b[i + 1u64] > 0xBFu8 || !sch_is_cont(b[i + 2u64]) {
+                return .Some(i)
+            }
+            i += 3u64
+            continue
+        }
+        if (c >= 0xE1u8 && c <= 0xECu8) || (c >= 0xEEu8 && c <= 0xEFu8) {
+            if i + 2u64 >= n || !sch_is_cont(b[i + 1u64]) || !sch_is_cont(b[i + 2u64]) {
+                return .Some(i)
+            }
+            i += 3u64
+            continue
+        }
+        if c == 0xEDu8 {
+            if i + 2u64 >= n || b[i + 1u64] < 0x80u8 || b[i + 1u64] > 0x9Fu8 || !sch_is_cont(b[i + 2u64]) {
+                return .Some(i)
+            }
+            i += 3u64
+            continue
+        }
+        if c == 0xF0u8 {
+            if i + 3u64 >= n || b[i + 1u64] < 0x90u8 || b[i + 1u64] > 0xBFu8
+                || !sch_is_cont(b[i + 2u64]) || !sch_is_cont(b[i + 3u64]) {
+                return .Some(i)
+            }
+            i += 4u64
+            continue
+        }
+        if c >= 0xF1u8 && c <= 0xF3u8 {
+            if i + 3u64 >= n || !sch_is_cont(b[i + 1u64]) || !sch_is_cont(b[i + 2u64]) || !sch_is_cont(b[i + 3u64]) {
+                return .Some(i)
+            }
+            i += 4u64
+            continue
+        }
+        if c == 0xF4u8 {
+            if i + 3u64 >= n || b[i + 1u64] < 0x80u8 || b[i + 1u64] > 0x8Fu8
+                || !sch_is_cont(b[i + 2u64]) || !sch_is_cont(b[i + 3u64]) {
+                return .Some(i)
+            }
+            i += 4u64
+            continue
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn sch_skip_ws(b: [u8], mut at: u64) {
+    while at < b.len {
+        let c: u8 = b[at]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            at += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn sch_json_err(offset: u64, pointer: str, code: str, message: str) -> JsonErr {
+    JsonErr {
+        offset: offset,
+        pointer: pointer.clone(),
+        message: message.clone(),
+        code: code.clone(),
+    }
+}
+
+priv fn sch_ptr_join(ptr: str, key: str) -> str {
+    let a: str = std.text.replace(key, "~", "~0")
+    let b: str = std.text.replace(a, "/", "~1")
+    let out: str = ptr.clone()
+    out.push("/")
+    out.push(b)
+    out
+}
+
+priv fn sch_hex4(b: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > b.len { return .None }
+    let v: u32 = 0u32
+    for i in 0..4u64 {
+        let c: u8 = b[at + i]
+        let d: u32 = if c >= '0' && c <= '9' {
+            (c - '0').to_u32()
+        } else if c >= 'a' && c <= 'f' {
+            ((c - 'a') + 10u8).to_u32()
+        } else if c >= 'A' && c <= 'F' {
+            ((c - 'A') + 10u8).to_u32()
+        } else {
+            return .None
+        }
+        v = (v << 4u32) | d
+    }
+    .Some(v)
+}
+
+priv fn sch_parse_string(b: [u8], mut at: u64, ptr: str) -> str fails { JsonErr } {
+    let start: u64 = at
+    if at >= b.len || b[at] != '"' {
+        fail sch_json_err(at, ptr, "E_JSON_STRING", "expected string")
+    }
+    at += 1u64
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    loop {
+        if at >= b.len {
+            fail sch_json_err(start, ptr, "E_JSON_STRING", "unterminated string")
+        }
+        let c: u8 = b[at]
+        if c == '"' {
+            at += 1u64
+            break
+        }
+        if c == '\\' {
+            at += 1u64
+            if at >= b.len {
+                fail sch_json_err(at, ptr, "E_JSON_ESCAPE", "unterminated string escape")
+            }
+            let e: u8 = b[at]
+            if e == '"' {
+                out.push_byte('"')
+                at += 1u64
+            } else if e == '\\' {
+                out.push_byte('\\')
+                at += 1u64
+            } else if e == '/' {
+                out.push_byte('/')
+                at += 1u64
+            } else if e == 'b' {
+                out.push_byte(8u8)
+                at += 1u64
+            } else if e == 'f' {
+                out.push_byte(12u8)
+                at += 1u64
+            } else if e == 'n' {
+                out.push_byte(10u8)
+                at += 1u64
+            } else if e == 'r' {
+                out.push_byte(13u8)
+                at += 1u64
+            } else if e == 't' {
+                out.push_byte(9u8)
+                at += 1u64
+            } else if e == 'u' {
+                at += 1u64
+                let hi_opt: Option<u32> = sch_hex4(b, at)
+                let hi: u32 = match hi_opt {
+                    .Some { value: v } => v,
+                    .None => fail sch_json_err(at, ptr, "E_JSON_ESCAPE", "invalid \\u escape"),
+                }
+                at += 4u64
+                let cp: u32 = if hi >= 0xD800u32 && hi <= 0xDBFFu32 {
+                    if at + 6u64 > b.len || b[at] != '\\' || b[at + 1u64] != 'u' {
+                        fail sch_json_err(at, ptr, "E_JSON_ESCAPE", "unpaired high surrogate in string")
+                    }
+                    let lo_opt: Option<u32> = sch_hex4(b, at + 2u64)
+                    let lo: u32 = match lo_opt {
+                        .Some { value: v } => v,
+                        .None => fail sch_json_err(at, ptr, "E_JSON_ESCAPE", "invalid low surrogate escape"),
+                    }
+                    if lo < 0xDC00u32 || lo > 0xDFFFu32 {
+                        fail sch_json_err(at, ptr, "E_JSON_ESCAPE", "invalid low surrogate value")
+                    }
+                    at += 6u64
+                    0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)
+                } else if hi >= 0xDC00u32 && hi <= 0xDFFFu32 {
+                    fail sch_json_err(at, ptr, "E_JSON_ESCAPE", "unpaired low surrogate in string")
+                } else {
+                    hi
+                }
+                let _ = out.push_scalar(cp)
+            } else {
+                fail sch_json_err(at - 1u64, ptr, "E_JSON_ESCAPE", "invalid string escape character")
+            }
+            continue
+        }
+        if c < 0x20u8 {
+            fail sch_json_err(at, ptr, "E_JSON_CONTROL", "unescaped control character in string")
+        }
+        if c < 0x80u8 {
+            out.push_byte(c)
+            at += 1u64
+            continue
+        }
+        let len: u64 = if c < 0xE0u8 { 2u64 } else if c < 0xF0u8 { 3u64 } else { 4u64 }
+        if at + len > b.len {
+            fail sch_json_err(at, ptr, "E_JSON_UTF8", "truncated UTF-8 sequence in string")
+        }
+        out.push_bytes(b[at..at + len])
+        at += len
+    }
+    out.into_str_lossy()
+}
+
+priv fn sch_parse_number(b: [u8], mut at: u64, ptr: str) -> JNode fails { JsonErr } {
+    let start: u64 = at
+    if at < b.len && b[at] == '-' {
+        at += 1u64
+    }
+    if at >= b.len || b[at] < '0' || b[at] > '9' {
+        fail sch_json_err(start, ptr, "E_JSON_NUMBER", "invalid JSON number")
+    }
+    if b[at] == '0' {
+        at += 1u64
+        if at < b.len && b[at] >= '0' && b[at] <= '9' {
+            fail sch_json_err(at, ptr, "E_JSON_NUMBER", "leading zero in JSON number")
+        }
+    } else {
+        while at < b.len && b[at] >= '0' && b[at] <= '9' {
+            at += 1u64
+        }
+    }
+    if at < b.len && b[at] == '.' {
+        at += 1u64
+        if at >= b.len || b[at] < '0' || b[at] > '9' {
+            fail sch_json_err(at, ptr, "E_JSON_NUMBER", "expected digit after decimal point")
+        }
+        while at < b.len && b[at] >= '0' && b[at] <= '9' {
+            at += 1u64
+        }
+    }
+    if at < b.len && (b[at] == 'e' || b[at] == 'E') {
+        at += 1u64
+        if at < b.len && (b[at] == '+' || b[at] == '-') {
+            at += 1u64
+        }
+        if at >= b.len || b[at] < '0' || b[at] > '9' {
+            fail sch_json_err(at, ptr, "E_JSON_NUMBER", "expected digit in exponent")
+        }
+        while at < b.len && b[at] >= '0' && b[at] <= '9' {
+            at += 1u64
+        }
+    }
+    let text: str = std.text.from_utf8_slice(b[start..at]) ?? ""
+    JNode { val: .Number { text: text }, start: start, end: at }
+}
+
+priv fn sch_parse_value(b: [u8], mut at: u64, ptr: str, depth: u64) -> JNode fails { JsonErr } {
+    sch_skip_ws(b, mut at)
+    if at >= b.len {
+        fail sch_json_err(at, ptr, "E_JSON_EOF", "unexpected end of JSON input")
+    }
+    if depth > 128u64 {
+        fail sch_json_err(at, ptr, "E_JSON_DEPTH", "JSON nesting exceeds 128 levels")
+    }
+    let c: u8 = b[at]
+    if c == '{' {
+        return sch_parse_object(b, mut at, ptr, depth)?
+    }
+    if c == '[' {
+        return sch_parse_array(b, mut at, ptr, depth)?
+    }
+    if c == '"' {
+        let start: u64 = at
+        let s: str = sch_parse_string(b, mut at, ptr)?
+        return JNode { val: .Str { value: s }, start: start, end: at }
+    }
+    if c == 't' {
+        if at + 4u64 <= b.len && b[at] == 't' && b[at + 1u64] == 'r' && b[at + 2u64] == 'u' && b[at + 3u64] == 'e' {
+            let start: u64 = at
+            at += 4u64
+            return JNode { val: .Bool { value: true }, start: start, end: at }
+        }
+        fail sch_json_err(at, ptr, "E_JSON_TOKEN", "invalid JSON literal (expected true)")
+    }
+    if c == 'f' {
+        if at + 5u64 <= b.len && b[at] == 'f' && b[at + 1u64] == 'a' && b[at + 2u64] == 'l' && b[at + 3u64] == 's' && b[at + 4u64] == 'e' {
+            let start: u64 = at
+            at += 5u64
+            return JNode { val: .Bool { value: false }, start: start, end: at }
+        }
+        fail sch_json_err(at, ptr, "E_JSON_TOKEN", "invalid JSON literal (expected false)")
+    }
+    if c == 'n' {
+        if at + 4u64 <= b.len && b[at] == 'n' && b[at + 1u64] == 'u' && b[at + 2u64] == 'l' && b[at + 3u64] == 'l' {
+            let start: u64 = at
+            at += 4u64
+            return JNode { val: .Null, start: start, end: at }
+        }
+        fail sch_json_err(at, ptr, "E_JSON_TOKEN", "invalid JSON literal (expected null)")
+    }
+    if c == '-' || (c >= '0' && c <= '9') {
+        return sch_parse_number(b, mut at, ptr)?
+    }
+    fail sch_json_err(at, ptr, "E_JSON_TOKEN", "unexpected character in JSON value")
+}
+
+priv fn sch_parse_object(b: [u8], mut at: u64, ptr: str, depth: u64) -> JNode fails { JsonErr } {
+    let start: u64 = at
+    at += 1u64
+    sch_skip_ws(b, mut at)
+    let members: Vec<JMember> = Vec.new<JMember>()
+    if at < b.len && b[at] == '}' {
+        at += 1u64
+        return JNode { val: .Obj { members: members }, start: start, end: at }
+    }
+    loop {
+        sch_skip_ws(b, mut at)
+        if at >= b.len || b[at] != '"' {
+            fail sch_json_err(at, ptr, "E_JSON_SYNTAX", "expected object key string")
+        }
+        let key_start: u64 = at
+        let key: str = sch_parse_string(b, mut at, ptr)?
+        let child_ptr: str = sch_ptr_join(ptr, key)
+        for i in 0..members.len() {
+            if members[i].key == key {
+                fail sch_json_err(key_start, child_ptr, "W_JSON_DUP_KEY", "duplicate object key ${key}")
+            }
+        }
+        sch_skip_ws(b, mut at)
+        if at >= b.len || b[at] != ':' {
+            fail sch_json_err(at, child_ptr, "E_JSON_SYNTAX", "expected : after object key")
+        }
+        at += 1u64
+        sch_skip_ws(b, mut at)
+        let val: JNode = sch_parse_value(b, mut at, child_ptr, depth + 1u64)?
+        members.push(JMember { key: key.clone(), key_start: key_start, value: val })
+        sch_skip_ws(b, mut at)
+        if at >= b.len {
+            fail sch_json_err(at, ptr, "E_JSON_SYNTAX", "unterminated object")
+        }
+        if b[at] == ',' {
+            at += 1u64
+            continue
+        }
+        if b[at] == '}' {
+            at += 1u64
+            break
+        }
+        fail sch_json_err(at, ptr, "E_JSON_SYNTAX", "expected , or } in object")
+    }
+    JNode { val: .Obj { members: members }, start: start, end: at }
+}
+
+priv fn sch_parse_array(b: [u8], mut at: u64, ptr: str, depth: u64) -> JNode fails { JsonErr } {
+    let start: u64 = at
+    at += 1u64
+    sch_skip_ws(b, mut at)
+    let items: Vec<JNode> = Vec.new<JNode>()
+    if at < b.len && b[at] == ']' {
+        at += 1u64
+        return JNode { val: .Arr { items: items }, start: start, end: at }
+    }
+    let idx: u64 = 0u64
+    loop {
+        let child_ptr: str = "${ptr}/${idx}"
+        sch_skip_ws(b, mut at)
+        let val: JNode = sch_parse_value(b, mut at, child_ptr, depth + 1u64)?
+        items.push(val)
+        idx += 1u64
+        sch_skip_ws(b, mut at)
+        if at >= b.len {
+            fail sch_json_err(at, ptr, "E_JSON_SYNTAX", "unterminated array")
+        }
+        if b[at] == ',' {
+            at += 1u64
+            continue
+        }
+        if b[at] == ']' {
+            at += 1u64
+            break
+        }
+        fail sch_json_err(at, ptr, "E_JSON_SYNTAX", "expected , or ] in array")
+    }
+    JNode { val: .Arr { items: items }, start: start, end: at }
+}
+
+priv fn sch_parse_json(raw: str) -> Result<JNode, JsonErr> {
+    let out: Result<JNode, JsonErr> = try {
+        let b: [u8] = raw
+        let at: u64 = 0u64
+        sch_skip_ws(b, mut at)
+        if at >= b.len {
+            fail sch_json_err(at, "", "E_JSON_EMPTY", "empty JSON document")
+        }
+        let node: JNode = sch_parse_value(b, mut at, "", 0u64)?
+        sch_skip_ws(b, mut at)
+        if at < b.len {
+            fail sch_json_err(at, "", "E_JSON_TRAILING", "unexpected trailing data after JSON value")
+        }
+        Result.Ok { value: node }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    out
+}
+
+priv fn sch_json_err_to_issue(src: Src, e: JsonErr) -> ConfigIssue {
+    sch_make_issue(src.raw, src.path, e.offset, e.pointer, e.code, e.message)
+}
+
+// ── JNode helpers ─────────────────────────────────────────────────────────────────────────
+
+priv fn sch_clone_jnode(n: JNode) -> JNode {
+    let val: JVal = match n.val {
+        .Null => .Null,
+        .Bool { value } => .Bool { value: value },
+        .Number { text } => .Number { text: text.clone() },
+        .Str { value } => .Str { value: value.clone() },
+        .Arr { items } => {
+            let cp: Vec<JNode> = Vec.with_capacity<JNode>(items.len())
+            for i in 0..items.len() {
+                cp.push(sch_clone_jnode(items[i].clone()))
+            }
+            .Arr { items: cp }
+        },
+        .Obj { members } => {
+            let cp: Vec<JMember> = Vec.with_capacity<JMember>(members.len())
+            for i in 0..members.len() {
+                cp.push(JMember {
+                    key: members[i].key.clone(),
+                    key_start: members[i].key_start,
+                    value: sch_clone_jnode(members[i].value.clone()),
+                })
+            }
+            .Obj { members: cp }
+        },
+    }
+    JNode { val: val, start: n.start, end: n.end }
+}
+
+priv fn sch_j_get(node: JNode, key: str) -> Option<JNode> {
+    if node.val is .Obj { members } {
+        for i in 0..members.len() {
+            if members[i].key == key {
+                return .Some { value: sch_clone_jnode(members[i].value.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn sch_j_members(node: JNode) -> Option<Vec<JMember>> {
+    if node.val is .Obj { members } {
+        let out: Vec<JMember> = Vec.with_capacity<JMember>(members.len())
+        for i in 0..members.len() {
+            out.push(JMember {
+                key: members[i].key.clone(),
+                key_start: members[i].key_start,
+                value: sch_clone_jnode(members[i].value.clone()),
+            })
+        }
+        return .Some { value: out }
+    }
+    .None
+}
+
+priv fn sch_j_str(node: JNode) -> Option<str> {
+    if node.val is .Str { value } {
+        return .Some { value: value.clone() }
+    }
+    .None
+}
+
+priv fn sch_j_bool(node: JNode) -> Option<bool> {
+    if node.val is .Bool { value } {
+        return .Some { value: value }
+    }
+    .None
+}
+
+priv fn sch_j_u64(node: JNode) -> Option<u64> {
+    if node.val is .Number { text } {
+        let b: [u8] = text
+        if b.len == 0u64 {
+            return .None
+        }
+        let acc: u64 = 0u64
+        let max_u: u64 = std.u64.MAX
+        for i in 0..b.len {
+            let c: u8 = b[i]
+            if c < '0' || c > '9' {
+                return .None
+            }
+            let digit: u64 = (c - '0').to_u64()
+            if acc > (max_u - digit) / 10u64 {
+                return .None
+            }
+            acc = acc * 10u64 + digit
+        }
+        return .Some { value: acc }
+    }
+    .None
+}
+
+priv fn sch_j_str_list(node: JNode) -> Option<Vec<str>> {
+    if node.val is .Arr { items } {
+        let out: Vec<str> = Vec.with_capacity<str>(items.len())
+        for i in 0..items.len() {
+            match sch_j_str(items[i].clone()) {
+                .Some { value: s } => out.push(s),
+                .None => return .None,
+            }
+        }
+        return .Some { value: out }
+    }
+    .None
+}
+
+priv fn sch_j_any_str_contains(node: JNode, needle: str) -> bool {
+    match node.val {
+        .Str { value } => value.contains(needle),
+        .Arr { items } => {
+            for i in 0..items.len() {
+                if sch_j_any_str_contains(items[i].clone(), needle) {
+                    return true
+                }
+            }
+            false
+        },
+        .Obj { members } => {
+            for i in 0..members.len() {
+                if sch_j_any_str_contains(members[i].value.clone(), needle) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn sch_j_has_placeholder(node: JNode) -> bool {
+    sch_j_any_str_contains(node, "$${input:") || sch_j_any_str_contains(node, "$${workspaceFolder")
+}
+
+priv fn sch_j_contains_bexecutor(node: JNode) -> bool {
+    let lower_needle: str = "bexecutor"
+    if sch_j_any_str_contains(node, "bexecutor") || sch_j_any_str_contains(node, "BEXECUTOR") {
+        return true
+    }
+    match node.val {
+        .Str { value } => value.contains(lower_needle),
+        .Arr { items } => {
+            for i in 0..items.len() {
+                if sch_j_contains_bexecutor(items[i].clone()) { return true }
+            }
+            false
+        },
+        .Obj { members } => {
+            for i in 0..members.len() {
+                if sch_j_contains_bexecutor(members[i].value.clone()) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+// ── Schema field parsers ──────────────────────────────────────────────────────────────────
+
+priv fn sch_opt_str_field(node: JNode, name: str, src: Src, ptr: str) -> Option<str> fails { ConfigIssue } {
+    match sch_j_get(node, name) {
+        .None => .None,
+        .Some { value: n } => match sch_j_str(n.clone()) {
+            .Some { value: s } => .Some { value: s },
+            .None => fail sch_issue_at(src, n.start, sch_ptr_join(ptr, name), "E_BAD_TYPE", "field ${name} must be a string"),
+        },
+    }
+}
+
+priv fn sch_opt_bool_field(node: JNode, name: str, src: Src, ptr: str) -> Option<bool> fails { ConfigIssue } {
+    match sch_j_get(node, name) {
+        .None => .None,
+        .Some { value: n } => match sch_j_bool(n.clone()) {
+            .Some { value: b } => .Some { value: b },
+            .None => fail sch_issue_at(src, n.start, sch_ptr_join(ptr, name), "E_BAD_TYPE", "field ${name} must be a boolean"),
+        },
+    }
+}
+
+priv fn sch_opt_u64_field(node: JNode, name: str, src: Src, ptr: str) -> Option<u64> fails { ConfigIssue } {
+    match sch_j_get(node, name) {
+        .None => .None,
+        .Some { value: n } => match sch_j_u64(n.clone()) {
+            .Some { value: v } => .Some { value: v },
+            .None => fail sch_issue_at(src, n.start, sch_ptr_join(ptr, name), "E_BAD_TYPE", "field ${name} must be a non-negative integer"),
+        },
+    }
+}
+
+priv fn sch_opt_str_list_field(node: JNode, name: str, src: Src, ptr: str) -> Vec<str> fails { ConfigIssue } {
+    match sch_j_get(node, name) {
+        .None => Vec.new<str>(),
+        .Some { value: n } => match sch_j_str_list(n.clone()) {
+            .Some { value: v } => v,
+            .None => fail sch_issue_at(src, n.start, sch_ptr_join(ptr, name), "E_BAD_TYPE", "field ${name} must be an array of strings"),
+        },
+    }
+}
+
+priv fn sch_opt_str_map_field(node: JNode, name: str, src: Src, ptr: str) -> Vec<(str, str)> fails { ConfigIssue } {
+    match sch_j_get(node, name) {
+        .None => Vec.new<(str, str)>(),
+        .Some { value: n } => {
+            match sch_j_members(n.clone()) {
+                .None => fail sch_issue_at(src, n.start, sch_ptr_join(ptr, name), "E_BAD_TYPE", "field ${name} must be an object of strings"),
+                .Some { value: members } => {
+                    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(members.len())
+                    for i in 0..members.len() {
+                        match sch_j_str(members[i].value.clone()) {
+                            .Some { value: sv } => out.push((members[i].key.clone(), sv)),
+                            .None => fail sch_issue_at(src, members[i].value.start, sch_ptr_join(sch_ptr_join(ptr, name), members[i].key), "E_BAD_TYPE", "field ${name} values must be strings"),
+                        }
+                    }
+                    out
+                },
+            }
+        },
+    }
+}
+
+priv fn sch_opt_oauth_field(node: JNode, src: Src, ptr: str) -> Option<OAuthConfig> fails { ConfigIssue } {
+    let on_opt: Option<JNode> = sch_j_get(node, "oauth")
+    match on_opt {
+        .None => .None,
+        .Some { value: on } => {
+            if on.val is .Null {
+                return .None
+            }
+            if !(on.val is .Obj { .. }) {
+                fail sch_issue_at(src, on.start, sch_ptr_join(ptr, "oauth"), "E_BAD_TYPE", "field oauth must be an object")
+            }
+            let op: str = sch_ptr_join(ptr, "oauth")
+            let client_id: str = sch_opt_str_field(on.clone(), "client_id", src, op.clone())?.unwrap_or("")
+            let client_secret: str = sch_opt_str_field(on.clone(), "client_secret", src, op.clone())?.unwrap_or("")
+            let scopes: Vec<str> = sch_opt_str_list_field(on.clone(), "scopes", src, op.clone())?
+            let redirect_host: str = sch_opt_str_field(on.clone(), "redirect_host", src, op.clone())?.unwrap_or("")
+            let port_opt: Option<u64> = sch_opt_u64_field(on.clone(), "callback_port", src, op.clone())?
+            let port_val: u64 = match port_opt {
+                .Some { value: v } => v,
+                .None => 0u64,
+            }
+            if port_val > 65535u64 {
+                fail sch_issue_at(src, on.start, sch_ptr_join(op, "callback_port"), "E_BAD_PORT", "oauth callback_port must be 0..65535")
+            }
+            let metadata_url: str = sch_opt_str_field(on.clone(), "auth_server_metadata_url", src, op.clone())?.unwrap_or("")
+            .Some { value: OAuthConfig {
+                client_id: client_id,
+                client_secret: client_secret,
+                scopes: scopes,
+                redirect_host: redirect_host,
+                callback_port: port_val.to_u16(),
+                auth_server_metadata_url: metadata_url,
+            } }
+        },
+    }
+}
+
+priv fn sch_parse_protocol(raw: str, src: Src, offset: u64, ptr: str) -> ProtocolPref fails { ConfigIssue } {
+    let t: str = std.text.lower(raw.trim())
+    if t == "auto" {
+        return .Auto
+    }
+    if t == "modern-2026" || t == "modern2026" || t == "modern" {
+        return .Modern2026
+    }
+    if t == "legacy" {
+        return .Legacy
+    }
+    fail sch_issue_at(src, offset, ptr, "E_BAD_PROTOCOL", "protocol must be auto, modern-2026, or legacy")
+}
+
+priv fn sch_parse_server_inner(
+    slug: str,
+    node: JNode,
+    defaults: GatewayDefaults,
+    style: ServerStyle,
+    src: Src,
+    pointer: str,
+    mut warnings: Vec<ConfigWarning>,
+) -> ServerConfig fails { ConfigIssue } {
+    if !(node.val is .Obj { .. }) {
+        fail sch_issue_at(src, node.start, pointer.clone(), "E_BAD_SERVER", "server entry must be a JSON object")
+    }
+    let style_zed: bool = style is .Zed
+    let style_opencode: bool = style is .OpenCode
+
+    let command: str = ""
+    let args: Vec<str> = Vec.new<str>()
+    let env: Vec<(str, str)> = Vec.new<(str, str)>()
+
+    if style_zed {
+        let top_args: Vec<str> = sch_opt_str_list_field(node.clone(), "args", src, pointer.clone())?
+        let top_env: Vec<(str, str)> = sch_opt_str_map_field(node.clone(), "env", src, pointer.clone())?
+        let top_cwd: str = sch_opt_str_field(node.clone(), "cwd", src, pointer.clone())?.unwrap_or("")
+        match sch_j_get(node.clone(), "command") {
+            .Some { value: cn } => {
+                if cn.val is .Str { value: s } {
+                    command = s.clone()
+                } else if cn.val is .Obj { .. } {
+                    let cp: str = sch_ptr_join(pointer.clone(), "command")
+                    let path_opt: Option<str> = sch_opt_str_field(cn.clone(), "path", src, cp.clone())?
+                    match path_opt {
+                        .Some { value: p } => command = p,
+                        .None => command = "",
+                    }
+                    let c_args: Vec<str> = sch_opt_str_list_field(cn.clone(), "args", src, cp.clone())?
+                    let c_env: Vec<(str, str)> = sch_opt_str_map_field(cn.clone(), "env", src, cp.clone())?
+                    for i in 0..c_args.len() { args.push(c_args[i].clone()) }
+                    for i in 0..c_env.len() { env.push((c_env[i].0.clone(), c_env[i].1.clone())) }
+                } else {
+                    fail sch_issue_at(src, cn.start, sch_ptr_join(pointer.clone(), "command"), "E_BAD_COMMAND", "field command must be a string or {path,args,env} object")
+                }
+            },
+            .None => (),
+        }
+        if args.len() == 0u64 {
+            for i in 0..top_args.len() { args.push(top_args[i].clone()) }
+        }
+        if env.len() == 0u64 {
+            for i in 0..top_env.len() { env.push((top_env[i].0.clone(), top_env[i].1.clone())) }
+        }
+        let cwd_opt: str = top_cwd
+        // cwd handled below via local value; store in separate var is simplified by re-read later
+        let _ = cwd_opt
+    } else if style_opencode {
+        let top_args: Vec<str> = sch_opt_str_list_field(node.clone(), "args", src, pointer.clone())?
+        match sch_j_get(node.clone(), "command") {
+            .Some { value: cn } => {
+                if cn.val is .Str { value: s } {
+                    command = s.clone()
+                } else if cn.val is .Arr { .. } {
+                    let items_opt: Option<Vec<str>> = sch_j_str_list(cn.clone())
+                    match items_opt {
+                        .None => fail sch_issue_at(src, cn.start, sch_ptr_join(pointer.clone(), "command"), "E_BAD_COMMAND", "field command must contain only strings"),
+                        .Some { value: items } => {
+                            if items.len() == 0u64 {
+                                fail sch_issue_at(src, cn.start, sch_ptr_join(pointer.clone(), "command"), "E_BAD_COMMAND", "field command array must not be empty")
+                            }
+                            command = items[0].clone()
+                            for i in 1..items.len() {
+                                args.push(items[i].clone())
+                            }
+                        },
+                    }
+                } else {
+                    fail sch_issue_at(src, cn.start, sch_ptr_join(pointer.clone(), "command"), "E_BAD_COMMAND", "field command must be a string or string array")
+                }
+            },
+            .None => (),
+        }
+        if args.len() == 0u64 {
+            for i in 0..top_args.len() { args.push(top_args[i].clone()) }
+        }
+        let env_top: Vec<(str, str)> = sch_opt_str_map_field(node.clone(), "env", src, pointer.clone())?
+        let env_alt: Vec<(str, str)> = sch_opt_str_map_field(node.clone(), "environment", src, pointer.clone())?
+        for i in 0..env_top.len() {
+            env.push((env_top[i].0.clone(), env_top[i].1.clone()))
+        }
+        for i in 0..env_alt.len() {
+            let has_key: bool = sch_pair_has_key(env, env_alt[i].0)
+            if !has_key {
+                env.push((env_alt[i].0.clone(), env_alt[i].1.clone()))
+            }
+        }
+    } else {
+        let cmd_opt: Option<str> = sch_opt_str_field(node.clone(), "command", src, pointer.clone())?
+        match cmd_opt {
+            .Some { value: s } => command = s,
+            .None => command = "",
+        }
+        let top_args: Vec<str> = sch_opt_str_list_field(node.clone(), "args", src, pointer.clone())?
+        for i in 0..top_args.len() { args.push(top_args[i].clone()) }
+        let top_env: Vec<(str, str)> = sch_opt_str_map_field(node.clone(), "env", src, pointer.clone())?
+        for i in 0..top_env.len() { env.push((top_env[i].0.clone(), top_env[i].1.clone())) }
+    }
+
+    let cwd: str = sch_opt_str_field(node.clone(), "cwd", src, pointer.clone())?.unwrap_or("")
+
+    // URL and serverUrl alias handling
+    let url_a: Option<str> = sch_opt_str_field(node.clone(), "url", src, pointer.clone())?
+    let url_b: Option<str> = sch_opt_str_field(node.clone(), "serverUrl", src, pointer.clone())?
+    let url: str = ""
+    let has_url: bool = false
+    let url_off: u64 = node.start
+    if url_a is .Some { value: a } {
+        match url_b {
+            .Some { value: _ } => {
+                let off_b: u64 = match sch_j_get(node.clone(), "serverUrl") {
+                    .Some { value: n } => n.start,
+                    .None => node.start,
+                }
+                fail sch_issue_at(src, off_b, sch_ptr_join(pointer.clone(), "serverUrl"), "E_FIELD_CONFLICT", "server ${slug} specifies both url and serverUrl")
+            },
+            .None => (),
+        }
+        url = a
+        has_url = true
+        match sch_j_get(node.clone(), "url") {
+            .Some { value: n } => url_off = n.start,
+            .None => (),
+        }
+    } else if url_b is .Some { value: b } {
+        url = b
+        has_url = true
+        match sch_j_get(node.clone(), "serverUrl") {
+            .Some { value: n } => url_off = n.start,
+            .None => (),
+        }
+        warnings.push(ConfigWarning {
+            code: "W_FIELD_ALIAS",
+            server: slug.clone(),
+                    message: "server ${slug}: field serverUrl normalized to url",
+        })
+    }
+
+    let type_str_opt: Option<str> = sch_opt_str_field(node.clone(), "type", src, pointer.clone())?
+    let transport_str_opt: Option<str> = sch_opt_str_field(node.clone(), "transport", src, pointer.clone())?
+    if type_str_opt is .Some { value: _ } && transport_str_opt is .Some { value: _ } {
+        let off_t: u64 = match sch_j_get(node.clone(), "transport") {
+            .Some { value: n } => n.start,
+            .None => node.start,
+        }
+        fail sch_issue_at(src, off_t, sch_ptr_join(pointer.clone(), "transport"), "E_FIELD_CONFLICT", "server ${slug} specifies both type and transport")
+    }
+    let type_used: Option<str> = match type_str_opt {
+        .Some { value: s } => .Some { value: s },
+        .None => transport_str_opt,
+    }
+    let type_off: u64 = match sch_j_get(node.clone(), "type") {
+        .Some { value: n } => n.start,
+        .None => match sch_j_get(node.clone(), "transport") {
+            .Some { value: n } => n.start,
+            .None => node.start,
+        },
+    }
+    let transport_kind: TransportKind = .Stdio
+    let have_type: bool = false
+    match type_used {
+        .Some { value: raw_t } => {
+            let t: str = std.text.lower(raw_t.trim())
+            if t == "stdio" {
+                transport_kind = .Stdio
+                have_type = true
+            } else if t == "http" {
+                transport_kind = .Http
+                have_type = true
+            } else if t == "sse" {
+                transport_kind = .Sse
+                have_type = true
+            } else if t == "streamable-http" || t == "streamable_http" || t == "streamablehttp" {
+                transport_kind = .Http
+                have_type = true
+                warnings.push(ConfigWarning {
+                    code: "W_TRANSPORT_ALIAS",
+                    server: slug.clone(),
+                    message: "server ${slug}: transport ${t} normalized to http",
+                })
+            } else if style_opencode && t == "local" {
+                transport_kind = .Stdio
+                have_type = true
+            } else if style_opencode && t == "remote" {
+                transport_kind = .Http
+                have_type = true
+            } else {
+                fail sch_issue_at(src, type_off, sch_ptr_join(pointer.clone(), "type"), "E_BAD_TRANSPORT", "server ${slug}: unknown transport type ${t}")
+            }
+        },
+        .None => (),
+    }
+    if !have_type {
+        if has_url {
+            transport_kind = .Http
+            warnings.push(ConfigWarning {
+                code: "W_TYPE_INFERRED",
+                server: slug.clone(),
+                message: "server ${slug}: missing type inferred as http from url",
+            })
+        } else if command.len > 0u64 {
+            transport_kind = .Stdio
+            warnings.push(ConfigWarning {
+                code: "W_TYPE_INFERRED",
+                server: slug.clone(),
+                message: "server ${slug}: missing type inferred as stdio from command",
+            })
+        } else {
+            fail sch_issue_at(src, node.start, pointer.clone(), "E_MISSING_TRANSPORT", "server ${slug} must specify type, command, or url")
+        }
+    }
+
+    if transport_kind is .Stdio {
+        if command.len == 0u64 {
+            fail sch_issue_at(src, node.start, sch_ptr_join(pointer.clone(), "command"), "E_MISSING_COMMAND", "stdio server ${slug} requires a non-empty command")
+        }
+    } else {
+        if !has_url || url.len == 0u64 {
+            fail sch_issue_at(src, node.start, sch_ptr_join(pointer.clone(), "url"), "E_MISSING_URL", "server ${slug} requires a non-empty url")
+        }
+        let lu: str = std.text.lower(url)
+        if !sch_has_http_scheme(lu) {
+            fail sch_issue_at(src, url_off, sch_ptr_join(pointer.clone(), "url"), "E_BAD_URL", "server ${slug} URL must use an http or https scheme")
+        }
+    }
+
+    let headers: Vec<(str, str)> = sch_opt_str_map_field(node.clone(), "headers", src, pointer.clone())?
+    let oauth: Option<OAuthConfig> = sch_opt_oauth_field(node.clone(), src, pointer.clone())?
+
+    let disabled_opt: Option<bool> = sch_opt_bool_field(node.clone(), "disabled", src, pointer.clone())?
+    let enabled_opt: Option<bool> = sch_opt_bool_field(node.clone(), "enabled", src, pointer.clone())?
+    let disabled: bool = match disabled_opt {
+        .Some { value: d } => d,
+        .None => if style_opencode {
+            match enabled_opt {
+                .Some { value: e } => !e,
+                .None => false,
+            }
+        } else {
+            false
+        },
+    }
+
+    let timeout_ms: u64 = match sch_opt_u64_field(node.clone(), "timeout_ms", src, pointer.clone())? {
+        .Some { value: v } => v,
+        .None => defaults.tool_timeout_ms,
+    }
+    let startup_timeout_ms: u64 = match sch_opt_u64_field(node.clone(), "startup_timeout_ms", src, pointer.clone())? {
+        .Some { value: v } => v,
+        .None => defaults.startup_timeout_ms,
+    }
+    let protocol: ProtocolPref = match sch_opt_str_field(node.clone(), "protocol", src, pointer.clone())? {
+        .Some { value: raw_p } => {
+            let poff: u64 = match sch_j_get(node.clone(), "protocol") {
+                .Some { value: n } => n.start,
+                .None => node.start,
+            }
+            sch_parse_protocol(raw_p, src, poff, sch_ptr_join(pointer.clone(), "protocol"))?
+        },
+        .None => .Auto,
+    }
+    let allow_http: bool = sch_opt_bool_field(node.clone(), "allow_http", src, pointer.clone())?.unwrap_or(false)
+    let allow_private_ips: bool = sch_opt_bool_field(node.clone(), "allow_private_ips", src, pointer.clone())?.unwrap_or(false)
+    let pin_schemas: bool = sch_opt_bool_field(node.clone(), "pin_schemas", src, pointer.clone())?.unwrap_or(false)
+    let enabled_tools: Vec<str> = sch_opt_str_list_field(node.clone(), "enabled_tools", src, pointer.clone())?
+    let disabled_tools: Vec<str> = sch_opt_str_list_field(node.clone(), "disabled_tools", src, pointer.clone())?
+
+    ServerConfig {
+        slug: slug.clone(),
+        transport: transport_kind,
+        command: command,
+        args: args,
+        cwd: cwd,
+        env: env,
+        url: url,
+        headers: headers,
+        oauth: oauth,
+        disabled: disabled,
+        timeout_ms: timeout_ms,
+        startup_timeout_ms: startup_timeout_ms,
+        protocol: protocol,
+        allow_http: allow_http,
+        allow_private_ips: allow_private_ips,
+        pin_schemas: pin_schemas,
+        enabled_tools: enabled_tools,
+        disabled_tools: disabled_tools,
+    }
+}
+
+priv fn sch_pair_has_key(pairs: Vec<(str, str)>, key: str) -> bool {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key { return true }
+    }
+    false
+}
+
+priv fn sch_has_http_scheme(lower_url: str) -> bool {
+    let b: [u8] = lower_url
+    if b.len >= 7u64 && b[0u64] == 'h' && b[1u64] == 't' && b[2u64] == 't' && b[3u64] == 'p' && b[4u64] == ':' && b[5u64] == '/' && b[6u64] == '/' {
+        return true
+    }
+    if b.len >= 8u64 && b[0u64] == 'h' && b[1u64] == 't' && b[2u64] == 't' && b[3u64] == 'p' && b[4u64] == 's' && b[5u64] == ':' && b[6u64] == '/' && b[7u64] == '/' {
+        return true
+    }
+    false
+}
+
+priv fn sch_parse_server_node(
+    slug: str,
+    node: JNode,
+    defaults: GatewayDefaults,
+    style: ServerStyle,
+    src: Src,
+    pointer: str,
+    mut warnings: Vec<ConfigWarning>,
+) -> Result<ServerConfig, ConfigIssue> {
+    let r: Result<ServerConfig, ConfigIssue> = try {
+        Result.Ok { value: sch_parse_server_inner(slug, node, defaults, style, src, pointer, mut warnings)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    r
+}
+
+priv fn sch_parse_defaults(root: JNode, src: Src) -> GatewayDefaults fails { ConfigIssue } {
+    let d: GatewayDefaults = sch_defaults()
+    match sch_j_get(root, "defaults") {
+        .None => (),
+        .Some { value: dn } => {
+            if !(dn.val is .Obj { .. }) {
+                fail sch_issue_at(src, dn.start, "/defaults", "E_BAD_DEFAULTS", "defaults must be an object")
+            }
+            let dp: str = "/defaults"
+            match sch_opt_u64_field(dn.clone(), "startup_timeout_ms", src, dp.clone())? {
+                .Some { value: v } => d.startup_timeout_ms = v,
+                .None => (),
+            }
+            match sch_opt_u64_field(dn.clone(), "tool_timeout_ms", src, dp.clone())? {
+                .Some { value: v } => d.tool_timeout_ms = v,
+                .None => (),
+            }
+            match sch_opt_u64_field(dn.clone(), "initial_settle_ms", src, dp.clone())? {
+                .Some { value: v } => d.initial_settle_ms = v,
+                .None => (),
+            }
+            match sch_opt_u64_field(dn.clone(), "max_public_name_len", src, dp.clone())? {
+                .Some { value: v } => {
+                    if v == 0u64 || v > 1024u64 {
+                        fail sch_issue_at(src, dn.start, "/defaults/max_public_name_len", "E_BAD_DEFAULTS", "defaults.max_public_name_len must be 1..1024")
+                    }
+                    d.max_public_name_len = v
+                },
+                .None => (),
+            }
+        },
+    }
+    d
+}
+
+/// Parses and validates an `mcp.json` document strictly.
+pub fn parse_mcp_json(raw: str, source_path: str) -> Result<ParsedConfig, Vec<ConfigIssue>> {
+    let raw_bytes: [u8] = raw
+    let raw_sha: str = bexec.proto.sha256_hex(raw_bytes)
+    if raw_bytes.len > MAX_CONFIG_BYTES {
+        let issues: Vec<ConfigIssue> = Vec.with_capacity<ConfigIssue>(1u64)
+        issues.push(sch_make_issue("", source_path, 0u64, "", "E_CONFIG_TOO_LARGE", "configuration exceeds 2 MiB limit (${raw_bytes.len} bytes, max ${MAX_CONFIG_BYTES})"))
+        return Result.Err { error: issues }
+    }
+    let has_bom: bool = raw_bytes.len >= 3u64
+        && raw_bytes[0u64] == 0xEFu8
+        && raw_bytes[1u64] == 0xBBu8
+        && raw_bytes[2u64] == 0xBFu8
+    let body: str = if has_bom { raw[3u64..raw.len].clone() } else { raw.clone() }
+    let body_bytes: [u8] = body
+    match sch_validate_utf8(body_bytes) {
+        .Some { value: off } => {
+            let lossy: str = std.text.from_utf8_lossy(body_bytes)
+            let issue: ConfigIssue = sch_make_issue(lossy, source_path, off, "", "E_INVALID_UTF8", "configuration is not valid UTF-8 at byte offset ${off}")
+            let issues: Vec<ConfigIssue> = Vec.with_capacity<ConfigIssue>(1u64)
+            issues.push(issue)
+            return Result.Err { error: issues }
+        },
+        .None => (),
+    }
+    let src: Src = Src { raw: body.clone(), path: source_path.clone() }
+    let parsed_root: Result<JNode, JsonErr> = sch_parse_json(body)
+    let root: JNode = match parsed_root {
+        .Ok { value: n } => n,
+        .Err { error: e } => {
+            let issues: Vec<ConfigIssue> = Vec.with_capacity<ConfigIssue>(1u64)
+            issues.push(sch_json_err_to_issue(src, e))
+            return Result.Err { error: issues }
+        },
+    }
+    if !(root.val is .Obj { .. }) {
+        let issues: Vec<ConfigIssue> = Vec.with_capacity<ConfigIssue>(1u64)
+        issues.push(sch_issue_at(src, root.start, "", "E_ROOT_NOT_OBJECT", "configuration root must be a JSON object"))
+        return Result.Err { error: issues }
+    }
+    let defaults_res: Result<GatewayDefaults, ConfigIssue> = try {
+        Result.Ok { value: sch_parse_defaults(root.clone(), src)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let defaults: GatewayDefaults = match defaults_res {
+        .Ok { value: d } => d,
+        .Err { error: issue } => {
+            let issues: Vec<ConfigIssue> = Vec.with_capacity<ConfigIssue>(1u64)
+            issues.push(issue)
+            return Result.Err { error: issues }
+        },
+    }
+    let warnings: Vec<ConfigWarning> = Vec.new<ConfigWarning>()
+    let servers: Vec<ServerConfig> = Vec.new<ServerConfig>()
+    let issues: Vec<ConfigIssue> = Vec.new<ConfigIssue>()
+    match sch_j_get(root.clone(), "mcpServers") {
+        .None => (),
+        .Some { value: mn } => {
+            match sch_j_members(mn.clone()) {
+                .None => {
+                    issues.push(sch_issue_at(src, mn.start, "/mcpServers", "E_BAD_SCHEMA", "mcpServers must be an object"))
+                },
+                .Some { value: members } => {
+                    for i in 0..members.len() {
+                        let slug: str = members[i].key.clone()
+                        let ptr: str = sch_ptr_join("/mcpServers", slug)
+                        if !bexec.proto.is_valid_slug(slug) {
+                            issues.push(sch_issue_at(src, members[i].key_start, ptr, "E_INVALID_SLUG", "invalid server slug ${slug} (expected ^[a-z0-9][a-z0-9-]{0,15}$)"))
+                            continue
+                        }
+                        let r: Result<ServerConfig, ConfigIssue> = sch_parse_server_node(
+                            slug,
+                            members[i].value.clone(),
+                            defaults,
+                            ServerStyle.McpJson,
+                            src,
+                            ptr,
+                            mut warnings,
+                        )
+                        match r {
+                            .Ok { value: sc } => servers.push(sc),
+                            .Err { error: issue } => issues.push(issue),
+                        }
+                    }
+                },
+            }
+        },
+    }
+    if issues.len() > 0u64 {
+        return Result.Err { error: issues }
+    }
+    Result.Ok { value: ParsedConfig {
+        defaults: defaults,
+        servers: servers,
+        warnings: warnings,
+        raw_sha256_hex: raw_sha.clone(),
+    } }
+}
+
+pub fn load_config_file(path: str) -> Result<ParsedConfig, Vec<ConfigIssue>> needs { std.sys.Fs } {
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Fs.stat(path)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let st: std.sys.Stat = match stat_res {
+        .Ok { value: s } => s,
+        .Err { error } => {
+            if error.kind is .NotFound {
+                let empty_sha: str = bexec.proto.sha256_hex([])
+                return Result.Ok { value: sch_empty_config(empty_sha) }
+            }
+            let issues: Vec<ConfigIssue> = Vec.with_capacity<ConfigIssue>(1u64)
+            issues.push(sch_make_issue("", path, 0u64, "", "E_CONFIG_IO", "cannot access configuration file: ${error}"))
+            return Result.Err { error: issues }
+        },
+    }
+    if st.kind is .Dir {
+        let issues: Vec<ConfigIssue> = Vec.with_capacity<ConfigIssue>(1u64)
+        issues.push(sch_make_issue("", path, 0u64, "", "E_CONFIG_IS_DIR", "configuration path is a directory"))
+        return Result.Err { error: issues }
+    }
+    if st.len > MAX_CONFIG_BYTES {
+        let issues: Vec<ConfigIssue> = Vec.with_capacity<ConfigIssue>(1u64)
+        issues.push(sch_make_issue("", path, 0u64, "", "E_CONFIG_TOO_LARGE", "configuration exceeds 2 MiB limit (${st.len} bytes, max ${MAX_CONFIG_BYTES})"))
+        return Result.Err { error: issues }
+    }
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Fs.read(path)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let bytes: Vec<u8> = match read_res {
+        .Ok { value: b } => b,
+        .Err { error } => {
+            let issues: Vec<ConfigIssue> = Vec.with_capacity<ConfigIssue>(1u64)
+            issues.push(sch_make_issue("", path, 0u64, "", "E_CONFIG_IO", "cannot read configuration file: ${error}"))
+            return Result.Err { error: issues }
+        },
+    }
+    if bytes.len() > MAX_CONFIG_BYTES {
+        let issues: Vec<ConfigIssue> = Vec.with_capacity<ConfigIssue>(1u64)
+        issues.push(sch_make_issue("", path, 0u64, "", "E_CONFIG_TOO_LARGE", "configuration exceeds 2 MiB limit (${bytes.len()} bytes, max ${MAX_CONFIG_BYTES})"))
+        return Result.Err { error: issues }
+    }
+    let view_b: [u8] = bytes.view_of()
+    match sch_validate_utf8(view_b) {
+        .Some { value: off } => {
+            let lossy: str = std.text.from_utf8_lossy(view_b)
+            let issues: Vec<ConfigIssue> = Vec.with_capacity<ConfigIssue>(1u64)
+            issues.push(sch_make_issue(lossy, path, off, "", "E_INVALID_UTF8", "configuration is not valid UTF-8 at byte offset ${off}"))
+            return Result.Err { error: issues }
+        },
+        .None => (),
+    }
+    let text_res: Result<str, std.Malformed> = try {
+        Result.Ok { value: std.text.from_utf8(bytes)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let text: str = match text_res {
+        .Ok { value: t } => t,
+        .Err { error: e } => {
+            let issues: Vec<ConfigIssue> = Vec.with_capacity<ConfigIssue>(1u64)
+            issues.push(sch_make_issue("", path, 0u64, "", "E_INVALID_UTF8", "configuration is not valid UTF-8: ${e}"))
+            return Result.Err { error: issues }
+        },
+    }
+    if text.trim().len == 0u64 {
+        let raw_b: [u8] = text
+        let sha: str = bexec.proto.sha256_hex(raw_b)
+        return Result.Ok { value: sch_empty_config(sha) }
+    }
+    parse_mcp_json(text, path)
+}
+
+priv fn sch_push_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v { out.push_str("true") } else { out.push_str("false") }
+}
+
+priv fn sch_push_str_array(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i].clone())
+    }
+    out.push_byte(']')
+}
+
+priv fn sch_push_str_map(mut out: std.bytes.Bytes, pairs: Vec<(str, str)>) {
+    out.push_byte('{')
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, pairs[i].0.clone())
+        out.push_byte(':')
+        std.json.push_str(mut out, pairs[i].1.clone())
+    }
+    out.push_byte('}')
+}
+
+priv fn sch_render_server(mut out: std.bytes.Bytes, s: ServerConfig) {
+    out.push_str("    {\n")
+    out.push_str("      \"type\": ")
+    let tstr: str = match s.transport {
+        .Stdio => "stdio",
+        .Http => "http",
+        .Sse => "sse",
+    }
+    std.json.push_str(mut out, tstr)
+    out.push_str(",\n      \"command\": ")
+    std.json.push_str(mut out, s.command.clone())
+    out.push_str(",\n      \"args\": ")
+    sch_push_str_array(mut out, s.args.clone())
+    out.push_str(",\n      \"cwd\": ")
+    std.json.push_str(mut out, s.cwd.clone())
+    out.push_str(",\n      \"env\": ")
+    sch_push_str_map(mut out, s.env.clone())
+    out.push_str(",\n      \"url\": ")
+    std.json.push_str(mut out, s.url.clone())
+    out.push_str(",\n      \"headers\": ")
+    sch_push_str_map(mut out, s.headers.clone())
+    out.push_str(",\n      \"oauth\": ")
+    match s.oauth {
+        .None => out.push_str("null"),
+        .Some { value: o } => {
+            out.push_str("{\"client_id\":")
+            std.json.push_str(mut out, o.client_id.clone())
+            out.push_str(",\"client_secret\":")
+            std.json.push_str(mut out, o.client_secret.clone())
+            out.push_str(",\"scopes\":")
+            sch_push_str_array(mut out, o.scopes.clone())
+            out.push_str(",\"redirect_host\":")
+            std.json.push_str(mut out, o.redirect_host.clone())
+            out.push_str(",\"callback_port\":")
+            out.push_u64(o.callback_port.to_u64())
+            out.push_str(",\"auth_server_metadata_url\":")
+            std.json.push_str(mut out, o.auth_server_metadata_url.clone())
+            out.push_byte('}')
+        },
+    }
+    out.push_str(",\n      \"disabled\": ")
+    sch_push_bool(mut out, s.disabled)
+    out.push_str(",\n      \"timeout_ms\": ")
+    out.push_u64(s.timeout_ms)
+    out.push_str(",\n      \"startup_timeout_ms\": ")
+    out.push_u64(s.startup_timeout_ms)
+    out.push_str(",\n      \"protocol\": ")
+    let pstr: str = match s.protocol {
+        .Auto => "auto",
+        .Modern2026 => "modern-2026",
+        .Legacy => "legacy",
+    }
+    std.json.push_str(mut out, pstr)
+    out.push_str(",\n      \"allow_http\": ")
+    sch_push_bool(mut out, s.allow_http)
+    out.push_str(",\n      \"allow_private_ips\": ")
+    sch_push_bool(mut out, s.allow_private_ips)
+    out.push_str(",\n      \"pin_schemas\": ")
+    sch_push_bool(mut out, s.pin_schemas)
+    out.push_str(",\n      \"enabled_tools\": ")
+    sch_push_str_array(mut out, s.enabled_tools.clone())
+    out.push_str(",\n      \"disabled_tools\": ")
+    sch_push_str_array(mut out, s.disabled_tools.clone())
+    out.push_str("\n    }")
+}
+
+/// Renders a canonical, 2-space-indented `mcp.json` document.
+pub fn render_mcp_json(config: ParsedConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\n  \"mcpServers\": {")
+    if config.servers.len() > 0u64 {
+        out.push_byte('\n')
+        for i in 0..config.servers.len() {
+            if i > 0u64 {
+                out.push_str(",\n")
+            }
+            std.json.push_str(mut out, config.servers[i].slug.clone())
+            out.push_str(": ")
+            sch_render_server(mut out, config.servers[i].clone())
+        }
+        out.push_str("\n  }")
+    } else {
+        out.push_byte('}')
+    }
+    out.push_str(",\n  \"defaults\": {\n")
+    out.push_str("    \"startup_timeout_ms\": ")
+    out.push_u64(config.defaults.startup_timeout_ms)
+    out.push_str(",\n    \"tool_timeout_ms\": ")
+    out.push_u64(config.defaults.tool_timeout_ms)
+    out.push_str(",\n    \"initial_settle_ms\": ")
+    out.push_u64(config.defaults.initial_settle_ms)
+    out.push_str(",\n    \"max_public_name_len\": ")
+    out.push_u64(config.defaults.max_public_name_len)
+    out.push_str("\n  }\n}\n")
+    out.into_str_lossy()
+}
+
+priv fn sch_parent_path(path: str) -> str {
+    let b: [u8] = path
+    let end: u64 = b.len
+    if end == 0u64 {
+        return ""
+    }
+    let i: u64 = end
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' {
+            if i == 0u64 {
+                return "/"
+            }
+            return std.text.from_utf8_slice(b[0..i]) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn sch_ensure_dir_tree(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b: [u8] = dir
+    if b.len == 0u64 {
+        return
+    }
+    let i: u64 = 1u64
+    let end: u64 = b.len
+    while i <= end {
+        if i == end || b[i] == '/' {
+            let prefix: str = std.text.from_utf8_slice(b[0..i]) ?? ""
+            if prefix.len > 0u64 && prefix != "/" {
+                let exists_res: Result<bool, std.sys.IoError> = try {
+                    Result.Ok { value: std.sys.Fs.exists(prefix)? }
+                } catch {
+                    e => Result.Err { error: e },
+                }
+                let exists: bool = match exists_res {
+                    .Ok { value: e } => e,
+                    .Err { error } => fail error,
+                }
+                if !exists {
+                    let cr: Result<(), std.sys.IoError> = try {
+                        std.sys.Fs.create_dir_mode(prefix, 448u32)?
+                        Result.Ok { value: () }
+                    } catch {
+                        e => Result.Err { error: e },
+                    }
+                    match cr {
+                        .Ok { .. } => (),
+                        .Err { error } => {
+                            if error.kind is .Exists {
+                                let st: std.sys.Stat = std.sys.Fs.stat(prefix)?
+                                if !(st.kind is .Dir) {
+                                    fail std.sys.io(std.sys.IoKind.NotDir, prefix)
+                                }
+                            } else {
+                                fail error
+                            }
+                        },
+                    }
+                } else {
+                    let st: std.sys.Stat = std.sys.Fs.stat(prefix)?
+                    if !(st.kind is .Dir) {
+                        fail std.sys.io(std.sys.IoKind.NotDir, prefix)
+                    }
+                }
+            }
+            if i == end {
+                break
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Writes `cfg` to `path` as a `0600` durable atomic replacement, creating private parents.
+pub fn save_config_file(path: str, config: ParsedConfig) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = sch_parent_path(path)
+    if parent.len > 0u64 {
+        sch_ensure_dir_tree(parent)?
+    }
+    let text: str = render_mcp_json(config)
+    let af: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 384u32)?
+    let wr: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(af, text)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match wr {
+        .Ok { .. } => (),
+        .Err { error } => {
+            std.sys.AtomicFile.abort(move af)
+            fail error
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?
+}

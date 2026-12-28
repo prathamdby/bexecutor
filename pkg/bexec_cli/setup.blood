@@ -1,0 +1,228 @@
+/// Beginner-friendly `bexecutor setup` workflow: detects global coding-agent configs,
+/// imports and deduplicates MCP servers into global mcp.json, backs up originals (0600),
+/// and wires each detected agent to `<abs_bexecutor> serve`.
+namespace bexec.cli
+
+priv fn setup_filter_agents(all: Vec<bexec.config.DetectedAgent>, want: Vec<str>) -> Vec<bexec.config.DetectedAgent> {
+    if want.is_empty() {
+        let found: Vec<bexec.config.DetectedAgent> = []
+        for i in 0u64..all.len() {
+            if all[i].exists { found.push(all[i].clone()) }
+        }
+        return found
+    }
+    let out: Vec<bexec.config.DetectedAgent> = []
+    for i in 0u64..all.len() {
+        if want.contains(all[i].id) {
+            out.push(all[i].clone())
+        }
+    }
+    out
+}
+
+priv fn setup_prompt_confirm(modes: CliModes, target_desc: str) -> bool needs { std.sys.Stdio } {
+    if modes.yes { return true }
+    if !modes.interactive { return false }
+    let prompt: str = if modes.stderr_rich {
+        "? $target_desc (y/N): "
+    } else {
+        "$target_desc (y/N): "
+    }
+    let _ = std.sys.Stdio.write_err_bytes(prompt) ?? ()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let n: u64 = std.sys.Stdio.read_in_max(mut buf, 64u64) ?? 0u64
+    if n == 0u64 { return false }
+    let ans: str = (buf.to_str() ?? "").trim()
+    ans == "y" || ans == "Y" || ans == "yes" || ans == "YES"
+}
+
+pub fn cmd_setup(inv: ParsedInvocation, modes: CliModes, paths: bexec.config.AppPaths) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process }
+{
+    let detected_all: Vec<bexec.config.DetectedAgent> = bexec.config.detect_global_agents()
+    let selected: Vec<bexec.config.DetectedAgent> = setup_filter_agents(detected_all, inv.positionals)
+
+    let self_bin: str = std.sys.Process.self_path() ?? "bexecutor"
+
+    // Load existing global mcp.json if present
+    let existing_cfg: bexec.config.ParsedConfig = match bexec.config.load_config_file(paths.config_file) {
+        .Ok(c) => c,
+        .Err(_) => bexec.config.ParsedConfig {
+            defaults: bexec.config.GatewayDefaults {
+                startup_timeout_ms: bexec.config.DEFAULT_STARTUP_TIMEOUT_MS,
+                tool_timeout_ms: bexec.config.DEFAULT_TOOL_TIMEOUT_MS,
+                initial_settle_ms: bexec.config.DEFAULT_INITIAL_SETTLE_MS,
+                max_public_name_len: bexec.config.DEFAULT_MAX_PUBLIC_NAME_LEN,
+            },
+            servers: [],
+            warnings: [],
+            raw_sha256_hex: "",
+        },
+    }
+
+    let merged_raw: Vec<bexec.config.ServerConfig> = []
+    for i in 0u64..existing_cfg.servers.len() {
+        merged_raw.push(existing_cfg.servers[i].clone())
+    }
+    let imported_count: u64 = 0u64
+    for ai in 0u64..selected.len() {
+        let a: view bexec.config.DetectedAgent = selected.get_view(ai) ?? continue
+        for si in 0u64..a.servers_found.len() {
+            merged_raw.push(a.servers_found[si].clone())
+            imported_count += 1u64
+        }
+    }
+    let dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(merged_raw)
+
+    // Dry-run wins over --yes/--force, performs ZERO mutations or prompts!
+    if modes.dry_run {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"outcome\":\"planned\",\"configPath\":")
+        std.json.push_str(mut out, paths.config_file)
+        out.push_str(",\"binaryPath\":")
+        std.json.push_str(mut out, self_bin)
+        out.push_str(",\"importedServers\":")
+        out.push_u64(imported_count)
+        out.push_str(",\"uniqueServers\":")
+        out.push_u64(dedup.servers.len())
+        out.push_str(",\"duplicatesCollapsed\":")
+        out.push_u64(dedup.duplicates_collapsed)
+        out.push_str(",\"agents\":[")
+        for ai in 0u64..selected.len() {
+            if ai > 0u64 { out.push_byte(',') }
+            let a: view bexec.config.DetectedAgent = selected.get_view(ai) ?? continue
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, a.id)
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, a.display_name)
+            out.push_str(",\"configPath\":")
+            std.json.push_str(mut out, a.config_path)
+            out.push_str(",\"alreadyWired\":")
+            out.push_str(if a.already_wired { "true" } else { "false" })
+            out.push_str(",\"serversFound\":")
+            out.push_u64(a.servers_found.len())
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        if modes.json {
+            return emit_json_result(modes, out.to_str() ?? "{}", inv.fields)
+        }
+        emit_receipt(modes, "Planned", "setup (${selected.len()} agents, ${dedup.servers.len()} unique servers)", [
+            ("Config", paths.config_file.clone()),
+            ("Binary", self_bin),
+            ("Duplicates", "${dedup.duplicates_collapsed} collapsed"),
+        ])
+        if !selected.is_empty() {
+            let rows: Vec<Vec<str>> = []
+            for ai in 0u64..selected.len() {
+                let a: view bexec.config.DetectedAgent = selected.get_view(ai) ?? continue
+                rows.push([a.id.clone(), a.display_name.clone(), "${a.servers_found.len()}", if a.already_wired { "wired" } else { "will wire" }, a.config_path.clone()])
+            }
+            emit_table(modes, ["Agent", "Name", "Servers", "Status", "Config"], rows)
+        }
+        return EXIT_OK
+    }
+
+    // Destructive consent gate (edits external agent config files)
+    if !modes.yes {
+        if !modes.interactive {
+            let data_j: std.bytes.Bytes = std.bytes.Bytes.new()
+            data_j.push_str("{\"effects\":[\"Write global mcp.json (")
+            data_j.push_u64(dedup.servers.len())
+            data_j.push_str(" servers)\",\"Backup and wire ")
+            data_j.push_u64(selected.len())
+            data_j.push_str(" detected agent config(s)\"]}")
+            emit_error(modes, err_action_required(
+                "confirmation_required",
+                "Can't modify agent configs without confirmation in non-interactive mode.",
+                true,
+                data_j.to_str() ?? "{}",
+                [next_step("bexecutor setup --yes", ["bexecutor", "setup", "--yes"], "Only after a human approves updating global mcp.json and agent configs")],
+            ))
+            return EXIT_USAGE
+        }
+        write_stderr_line("  Config          ${paths.config_file}")
+        write_stderr_line("  Servers         ${dedup.servers.len()} unique (${dedup.duplicates_collapsed} duplicates collapsed)")
+        write_stderr_line("  Agents to wire  ${selected.len()} (0600 backups written to ${paths.backups_dir})")
+        if !setup_prompt_confirm(modes, "Import servers and wire ${selected.len()} agent config(s)?") {
+            if modes.json {
+                emit_error(modes, err_op(EXIT_CANCEL, "canceled", "Canceled.", "", false, []))
+            } else {
+                write_stderr_line("Canceled. Nothing was changed.")
+            }
+            return EXIT_CANCEL
+        }
+    }
+
+    // Save merged, deduplicated global mcp.json atomically (0600)
+    let final_servers: Vec<bexec.config.ServerConfig> = []
+    for i in 0u64..dedup.servers.len() {
+        final_servers.push(dedup.servers[i].config.clone())
+    }
+    let next_cfg: bexec.config.ParsedConfig = bexec.config.ParsedConfig {
+        defaults: existing_cfg.defaults,
+        servers: final_servers,
+        warnings: [],
+        raw_sha256_hex: "",
+    }
+    let save_res: Result<(), std.sys.IoError> = try {
+        bexec.config.save_config_file(paths.config_file, next_cfg)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    if save_res is .Err(ioe) {
+        emit_error(modes, err_op(EXIT_ERR, "config_write_failed", "Failed to save ${paths.config_file}.", "$ioe", false, []))
+        return EXIT_ERR
+    }
+
+    // Wire each selected agent config with 0600 backup
+    let succeeded: u64 = 0u64
+    let failed_n: u64 = 0u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"outcome\":\"configured\",\"configPath\":")
+    std.json.push_str(mut out, paths.config_file)
+    out.push_str(",\"uniqueServers\":")
+    out.push_u64(dedup.servers.len())
+    out.push_str(",\"duplicatesCollapsed\":")
+    out.push_u64(dedup.duplicates_collapsed)
+    out.push_str(",\"results\":[")
+    for ai in 0u64..selected.len() {
+        if ai > 0u64 { out.push_byte(',') }
+        let a: view bexec.config.DetectedAgent = selected.get_view(ai) ?? continue
+        match bexec.config.wire_agent_config(a.id, a.config_path, self_bin, paths.backups_dir, false) {
+            .Ok(note) => {
+                succeeded += 1u64
+                out.push_str("{\"id\":")
+                std.json.push_str(mut out, a.id)
+                out.push_str(",\"outcome\":\"wired\",\"detail\":")
+                std.json.push_str(mut out, note)
+                out.push_byte('}')
+            },
+            .Err(err_msg) => {
+                failed_n += 1u64
+                out.push_str("{\"id\":")
+                std.json.push_str(mut out, a.id)
+                out.push_str(",\"outcome\":\"failed\",\"error\":")
+                std.json.push_str(mut out, err_msg)
+                out.push_byte('}')
+            },
+        }
+    }
+    out.push_str("],\"summary\":{\"succeeded\":")
+    out.push_u64(succeeded)
+    out.push_str(",\"failed\":")
+    out.push_u64(failed_n)
+    out.push_str("}}")
+
+    if modes.json {
+        let rc: u8 = emit_json_result(modes, out.to_str() ?? "{}", inv.fields)
+        return if failed_n > 0u64 { EXIT_ERR } else { rc }
+    }
+    emit_receipt(modes, "Configured", "${paths.config_file}", [
+        ("Servers", "${dedup.servers.len()} unique (${dedup.duplicates_collapsed} duplicates collapsed)"),
+        ("Agents wired", "$succeeded of ${selected.len()}"),
+        ("Backups", paths.backups_dir.clone()),
+    ])
+    if failed_n > 0u64 { EXIT_ERR } else { EXIT_OK }
+}

@@ -1,0 +1,1010 @@
+// Zero-allocation single-pass JSON-RPC 2.0 scanner, raw-byte splicer, and stdio framing helpers.
+namespace bexec.proto
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum MsgKind {
+    Request
+    Notification
+    Response
+    ErrorResponse
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScanError {
+    BadJson
+    NotObject
+    BadJsonRpc
+    DuplicateKey
+    MissingMethodOrResult
+    InvalidId
+    TrailingData
+    BatchNotAllowed
+}
+
+/// Raw byte spans and classification extracted from one JSON-RPC 2.0 frame.
+/// Absent spans are represented by `start == end` (specifically `Span { start: 0, end: 0 }`).
+pub struct FrameMeta {
+    pub kind: MsgKind
+    pub has_id: bool
+    pub id_span: Span
+    pub id_is_str: bool
+    pub method_span: Span
+    pub params_span: Span
+    pub name_span: Span
+    pub uri_span: Span
+    pub request_id_span: Span
+    pub progress_token_span: Span
+    pub meta_span: Span
+    pub protocol_version_span: Span
+    pub result_span: Span
+    pub error_span: Span
+    pub request_state_span: Span
+    pub has_input_responses: bool
+    pub has_meta_protocol: bool
+}
+
+@derive(Copy, Eq)
+priv enum TopKind {
+    Jsonrpc
+    Id
+    Method
+    Params
+    Result
+    Error
+    Other
+}
+
+@derive(Copy, Eq)
+priv enum ParamKind {
+    Name
+    Uri
+    RequestId
+    Meta
+    RequestState
+    InputResponses
+    Other
+}
+
+@derive(Copy, Eq)
+priv enum MetaKind {
+    ProgressToken
+    ProtocolVersion
+    Other
+}
+
+priv struct Keys {
+    jsonrpc: std.json.KeyNeedle
+    id: std.json.KeyNeedle
+    method: std.json.KeyNeedle
+    params: std.json.KeyNeedle
+    result: std.json.KeyNeedle
+    error: std.json.KeyNeedle
+    name: std.json.KeyNeedle
+    uri: std.json.KeyNeedle
+    request_id: std.json.KeyNeedle
+    meta: std.json.KeyNeedle
+    request_state: std.json.KeyNeedle
+    input_responses: std.json.KeyNeedle
+    progress_token: std.json.KeyNeedle
+    protocol_version: std.json.KeyNeedle
+}
+
+priv fn keys_new() -> Keys {
+    Keys {
+        jsonrpc: std.json.KeyNeedle.new("jsonrpc"),
+        id: std.json.KeyNeedle.new("id"),
+        method: std.json.KeyNeedle.new("method"),
+        params: std.json.KeyNeedle.new("params"),
+        result: std.json.KeyNeedle.new("result"),
+        error: std.json.KeyNeedle.new("error"),
+        name: std.json.KeyNeedle.new("name"),
+        uri: std.json.KeyNeedle.new("uri"),
+        request_id: std.json.KeyNeedle.new("requestId"),
+        meta: std.json.KeyNeedle.new("_meta"),
+        request_state: std.json.KeyNeedle.new("requestState"),
+        input_responses: std.json.KeyNeedle.new("inputResponses"),
+        progress_token: std.json.KeyNeedle.new("progressToken"),
+        protocol_version: std.json.KeyNeedle.new(META_KEY_PROTOCOL_VERSION),
+    }
+}
+
+priv fn empty_span() -> Span {
+    Span { start: 0u64, end: 0u64 }
+}
+
+priv fn empty_meta() -> FrameMeta {
+    FrameMeta {
+        kind: .Notification,
+        has_id: false,
+        id_span: Span { start: 0u64, end: 0u64 },
+        id_is_str: false,
+        method_span: Span { start: 0u64, end: 0u64 },
+        params_span: Span { start: 0u64, end: 0u64 },
+        name_span: Span { start: 0u64, end: 0u64 },
+        uri_span: Span { start: 0u64, end: 0u64 },
+        request_id_span: Span { start: 0u64, end: 0u64 },
+        progress_token_span: Span { start: 0u64, end: 0u64 },
+        meta_span: Span { start: 0u64, end: 0u64 },
+        protocol_version_span: Span { start: 0u64, end: 0u64 },
+        result_span: Span { start: 0u64, end: 0u64 },
+        error_span: Span { start: 0u64, end: 0u64 },
+        request_state_span: Span { start: 0u64, end: 0u64 },
+        has_input_responses: false,
+        has_meta_protocol: false,
+    }
+}
+
+priv fn classify_top(k: Keys, raw: [u8]) -> TopKind {
+    if std.json.KeyNeedle.eq_raw(k.jsonrpc, raw) { return .Jsonrpc }
+    if std.json.KeyNeedle.eq_raw(k.id, raw) { return .Id }
+    if std.json.KeyNeedle.eq_raw(k.method, raw) { return .Method }
+    if std.json.KeyNeedle.eq_raw(k.params, raw) { return .Params }
+    if std.json.KeyNeedle.eq_raw(k.result, raw) { return .Result }
+    if std.json.KeyNeedle.eq_raw(k.error, raw) { return .Error }
+    .Other
+}
+
+priv fn classify_param(k: Keys, raw: [u8]) -> ParamKind {
+    if std.json.KeyNeedle.eq_raw(k.name, raw) { return .Name }
+    if std.json.KeyNeedle.eq_raw(k.uri, raw) { return .Uri }
+    if std.json.KeyNeedle.eq_raw(k.request_id, raw) { return .RequestId }
+    if std.json.KeyNeedle.eq_raw(k.meta, raw) { return .Meta }
+    if std.json.KeyNeedle.eq_raw(k.request_state, raw) { return .RequestState }
+    if std.json.KeyNeedle.eq_raw(k.input_responses, raw) { return .InputResponses }
+    .Other
+}
+
+priv fn classify_meta(k: Keys, raw: [u8]) -> MetaKind {
+    if std.json.KeyNeedle.eq_raw(k.progress_token, raw) { return .ProgressToken }
+    if std.json.KeyNeedle.eq_raw(k.protocol_version, raw) { return .ProtocolVersion }
+    .Other
+}
+
+priv fn pull_peek(p: std.json.Pull) -> std.json.Kind fails { ScanError } {
+    let out: std.json.Kind = try {
+        p.peek_kind()?
+    } catch {
+        std.json.Bad { .. } => fail ScanError.BadJson,
+    }
+    out
+}
+
+priv fn pull_enter_object(mut p: std.json.Pull) fails { ScanError } {
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { .. } => fail ScanError.BadJson,
+    }
+}
+
+priv fn pull_enter_array(mut p: std.json.Pull) fails { ScanError } {
+    try {
+        p.enter_array()?
+    } catch {
+        std.json.Bad { .. } => fail ScanError.BadJson,
+    }
+}
+
+priv fn pull_skip(mut p: std.json.Pull) fails { ScanError } {
+    try {
+        p.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail ScanError.BadJson,
+    }
+}
+
+
+priv fn pull_read_raw_span(mut p: std.json.Pull) -> Span fails { ScanError } {
+    let start: u64 = p.offset()
+    {
+        let raw: [u8] = try {
+            p.read_raw()?
+        } catch {
+            std.json.Bad { .. } => fail ScanError.BadJson,
+        }
+        let _ = raw.len()
+    }
+    let end: u64 = p.offset()
+    Span { start, end }
+}
+
+priv fn pull_read_str_span(mut p: std.json.Pull) -> Span fails { ScanError } {
+    let start: u64 = p.offset()
+    {
+        let raw: [u8] = try {
+            p.read_str_raw()?
+        } catch {
+            std.json.Bad { .. } => fail ScanError.BadJson,
+        }
+        let _ = raw.len()
+    }
+    let end: u64 = p.offset()
+    Span { start, end }
+}
+
+priv fn next_top_kind(mut p: std.json.Pull, keys: Keys) -> Option<TopKind> fails { ScanError } {
+    let out: Option<TopKind> = .None
+    {
+        let key_opt: Option<[u8]> = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => fail ScanError.BadJson,
+        }
+        match key_opt {
+            .None => out = .None,
+            .Some(raw) => out = .Some(classify_top(keys, raw)),
+        }
+    }
+    out
+}
+
+priv fn next_param_kind(mut p: std.json.Pull, keys: Keys) -> Option<ParamKind> fails { ScanError } {
+    let out: Option<ParamKind> = .None
+    {
+        let key_opt: Option<[u8]> = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => fail ScanError.BadJson,
+        }
+        match key_opt {
+            .None => out = .None,
+            .Some(raw) => out = .Some(classify_param(keys, raw)),
+        }
+    }
+    out
+}
+
+priv fn next_meta_kind(mut p: std.json.Pull, keys: Keys) -> Option<MetaKind> fails { ScanError } {
+    let out: Option<MetaKind> = .None
+    {
+        let key_opt: Option<[u8]> = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => fail ScanError.BadJson,
+        }
+        match key_opt {
+            .None => out = .None,
+            .Some(raw) => out = .Some(classify_meta(keys, raw)),
+        }
+    }
+    out
+}
+
+priv fn is_integer_token(raw: [u8]) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 { return false }
+    let i: u64 = 0u64
+    if raw[0u64] == '-' {
+        if n == 1u64 { return false }
+        i = 1u64
+    }
+    while i < n {
+        let b: u8 = raw[i]
+        if b < '0' || b > '9' { return false }
+        i += 1u64
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv struct IdInfo {
+    span: Span
+    is_str: bool
+    is_null: bool
+}
+
+priv fn pull_id_value(
+    mut p: std.json.Pull,
+    src: [u8],
+    allow_null: bool,
+    bad: ScanError,
+) -> IdInfo fails { ScanError } {
+    let k: std.json.Kind = pull_peek(p)?
+    match k {
+        .Str => {
+            let s: Span = pull_read_str_span(mut p)?
+            IdInfo { span: s, is_str: true, is_null: false }
+        },
+        .Number => {
+            let s: Span = pull_read_raw_span(mut p)?
+            if !is_integer_token(span_bytes(src, s)) { fail bad }
+            IdInfo { span: s, is_str: false, is_null: false }
+        },
+        .Null => {
+            let s: Span = pull_read_raw_span(mut p)?
+            if !allow_null { fail bad }
+            IdInfo { span: s, is_str: false, is_null: true }
+        },
+        _ => {
+            pull_skip(mut p)?
+            fail bad
+        },
+    }
+}
+
+/// Scans one JSON-RPC 2.0 object frame in a single zero-allocation pass.
+/// Rejects duplicate envelope keys, including Unicode-escaped duplicates, and skips
+/// `params.arguments` / `result` bodies without parsing them.
+pub fn scan_frame(src: [u8]) -> FrameMeta fails { ScanError } {
+    if src.len() == 0u64 { fail ScanError.BadJson }
+    let keys: Keys = keys_new()
+    let p: std.json.Pull = std.json.Pull.with_surrogates(src, .Reject)
+    let top: std.json.Kind = pull_peek(p)?
+    if top is .Array { fail ScanError.BatchNotAllowed }
+    if !(top is .Object) { fail ScanError.NotObject }
+    pull_enter_object(mut p)?
+
+    let meta: FrameMeta = empty_meta()
+    let has_jsonrpc: bool = false
+    let jsonrpc_ok: bool = false
+    let seen_id: bool = false
+    let id_present: bool = false
+    let id_is_str: bool = false
+    let id_is_null: bool = false
+    let seen_method: bool = false
+    let seen_params: bool = false
+    let seen_result: bool = false
+    let seen_error: bool = false
+
+    loop {
+        match next_top_kind(mut p, keys)? {
+            .None => break,
+            .Some(kind) => match kind {
+                .Jsonrpc => {
+                    if has_jsonrpc { fail ScanError.DuplicateKey }
+                    has_jsonrpc = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if !(vk is .Str) { fail ScanError.BadJsonRpc }
+                    let ok: bool = {
+                        let raw: [u8] = try {
+                            p.read_str_raw()?
+                        } catch {
+                            std.json.Bad { .. } => fail ScanError.BadJson,
+                        }
+                        std.json.key_eq(raw, "2.0")
+                    }
+                    if !ok { fail ScanError.BadJsonRpc }
+                    jsonrpc_ok = true
+                },
+                .Id => {
+                    if seen_id { fail ScanError.DuplicateKey }
+                    seen_id = true
+                    let info: IdInfo = pull_id_value(mut p, src, true, ScanError.InvalidId)?
+                    meta.id_span = info.span
+                    id_present = true
+                    id_is_str = info.is_str
+                    id_is_null = info.is_null
+                },
+                .Method => {
+                    if seen_method { fail ScanError.DuplicateKey }
+                    seen_method = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if !(vk is .Str) { fail ScanError.BadJsonRpc }
+                    let s: Span = pull_read_str_span(mut p)?
+                    meta.method_span = s
+                },
+                .Params => {
+                    if seen_params { fail ScanError.DuplicateKey }
+                    seen_params = true
+                    let pi: ParamScan = scan_params(mut p, keys, src)?
+                    meta.params_span = pi.span
+                    meta.name_span = pi.name
+                    meta.uri_span = pi.uri
+                    meta.request_id_span = pi.request_id
+                    meta.progress_token_span = pi.progress_token
+                    meta.meta_span = pi.meta
+                    meta.protocol_version_span = pi.protocol_version
+                    meta.request_state_span = pi.request_state
+                    meta.has_meta_protocol = pi.has_meta_protocol
+                    meta.has_input_responses = pi.has_input_responses
+                },
+                .Result => {
+                    if seen_result { fail ScanError.DuplicateKey }
+                    seen_result = true
+                    let s: Span = pull_read_raw_span(mut p)?
+                    meta.result_span = s
+                },
+                .Error => {
+                    if seen_error { fail ScanError.DuplicateKey }
+                    seen_error = true
+                    let s: Span = pull_read_raw_span(mut p)?
+                    meta.error_span = s
+                },
+                .Other => pull_skip(mut p)?,
+            },
+        }
+    }
+
+    if !p.at_end() { fail ScanError.TrailingData }
+    if !has_jsonrpc || !jsonrpc_ok { fail ScanError.BadJsonRpc }
+    if seen_result && seen_error { fail ScanError.BadJsonRpc }
+    if seen_method && (seen_result || seen_error) { fail ScanError.BadJsonRpc }
+    if seen_params && !seen_method { fail ScanError.BadJsonRpc }
+    if !seen_method && !seen_result && !seen_error { fail ScanError.MissingMethodOrResult }
+
+    if seen_method {
+        if id_present && id_is_null { fail ScanError.InvalidId }
+        meta.has_id = id_present
+        meta.id_is_str = id_present && id_is_str
+        meta.kind = if id_present { .Request } else { .Notification }
+    } else {
+        meta.has_id = id_present && !id_is_null
+        meta.id_is_str = id_present && id_is_str
+        meta.kind = if seen_error { .ErrorResponse } else { .Response }
+    }
+    meta
+}
+
+priv struct ParamScan {
+    span: Span
+    name: Span
+    uri: Span
+    request_id: Span
+    progress_token: Span
+    meta: Span
+    protocol_version: Span
+    request_state: Span
+    has_meta_protocol: bool
+    has_input_responses: bool
+}
+
+priv fn empty_param_scan() -> ParamScan {
+    ParamScan {
+        span: Span { start: 0u64, end: 0u64 },
+        name: Span { start: 0u64, end: 0u64 },
+        uri: Span { start: 0u64, end: 0u64 },
+        request_id: Span { start: 0u64, end: 0u64 },
+        progress_token: Span { start: 0u64, end: 0u64 },
+        meta: Span { start: 0u64, end: 0u64 },
+        protocol_version: Span { start: 0u64, end: 0u64 },
+        request_state: Span { start: 0u64, end: 0u64 },
+        has_meta_protocol: false,
+        has_input_responses: false,
+    }
+}
+
+priv fn scan_params(
+    mut p: std.json.Pull,
+    keys: Keys,
+    src: [u8],
+) -> ParamScan fails { ScanError } {
+    let out: ParamScan = empty_param_scan()
+    let start: u64 = p.offset()
+    let k: std.json.Kind = pull_peek(p)?
+    if k is .Array {
+        let s: Span = pull_read_raw_span(mut p)?
+        out.span = s
+        return out
+    }
+    if !(k is .Object) { fail ScanError.BadJson }
+    pull_enter_object(mut p)?
+
+    let seen_name: bool = false
+    let seen_uri: bool = false
+    let seen_request_id: bool = false
+    let seen_meta: bool = false
+    let seen_request_state: bool = false
+    let seen_input_responses: bool = false
+
+    loop {
+        match next_param_kind(mut p, keys)? {
+            .None => break,
+            .Some(kind) => match kind {
+                .Name => {
+                    if seen_name { fail ScanError.DuplicateKey }
+                    seen_name = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if !(vk is .Str) { fail ScanError.BadJson }
+                    out.name = pull_read_str_span(mut p)?
+                },
+                .Uri => {
+                    if seen_uri { fail ScanError.DuplicateKey }
+                    seen_uri = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if !(vk is .Str) { fail ScanError.BadJson }
+                    out.uri = pull_read_str_span(mut p)?
+                },
+                .RequestId => {
+                    if seen_request_id { fail ScanError.DuplicateKey }
+                    seen_request_id = true
+                    let info: IdInfo = pull_id_value(mut p, src, false, ScanError.InvalidId)?
+                    out.request_id = info.span
+                },
+                .Meta => {
+                    if seen_meta { fail ScanError.DuplicateKey }
+                    seen_meta = true
+                    let ms: MetaScan = scan_meta(mut p, keys, src)?
+                    out.meta = ms.span
+                    out.progress_token = ms.progress_token
+                    out.protocol_version = ms.protocol_version
+                    out.has_meta_protocol = ms.has_protocol
+                },
+                .RequestState => {
+                    if seen_request_state { fail ScanError.DuplicateKey }
+                    seen_request_state = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if !(vk is .Str) { fail ScanError.BadJson }
+                    out.request_state = pull_read_str_span(mut p)?
+                },
+                .InputResponses => {
+                    if seen_input_responses { fail ScanError.DuplicateKey }
+                    seen_input_responses = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if !(vk is .Object) { fail ScanError.BadJson }
+                    pull_skip(mut p)?
+                    out.has_input_responses = true
+                },
+                .Other => pull_skip(mut p)?,
+            },
+        }
+    }
+    let end: u64 = p.offset()
+    out.span = Span { start, end }
+    out
+}
+
+@derive(Copy)
+priv struct MetaScan {
+    span: Span
+    progress_token: Span
+    protocol_version: Span
+    has_protocol: bool
+}
+
+priv fn scan_meta(
+    mut p: std.json.Pull,
+    keys: Keys,
+    src: [u8],
+) -> MetaScan fails { ScanError } {
+    let start: u64 = p.offset()
+    let k: std.json.Kind = pull_peek(p)?
+    if !(k is .Object) { fail ScanError.BadJson }
+    pull_enter_object(mut p)?
+    let out: MetaScan = MetaScan {
+        span: Span { start: 0u64, end: 0u64 },
+        progress_token: Span { start: 0u64, end: 0u64 },
+        protocol_version: Span { start: 0u64, end: 0u64 },
+        has_protocol: false,
+    }
+    let seen_pt: bool = false
+    let seen_pv: bool = false
+    loop {
+        match next_meta_kind(mut p, keys)? {
+            .None => break,
+            .Some(kind) => match kind {
+                .ProgressToken => {
+                    if seen_pt { fail ScanError.DuplicateKey }
+                    seen_pt = true
+                    let info: IdInfo = pull_id_value(mut p, src, false, ScanError.InvalidId)?
+                    out.progress_token = info.span
+                },
+                .ProtocolVersion => {
+                    if seen_pv { fail ScanError.DuplicateKey }
+                    seen_pv = true
+                    let vk: std.json.Kind = pull_peek(p)?
+                    if !(vk is .Str) { fail ScanError.BadJson }
+                    out.protocol_version = pull_read_str_span(mut p)?
+                    out.has_protocol = true
+                },
+                .Other => pull_skip(mut p)?,
+            },
+        }
+    }
+    let end: u64 = p.offset()
+    out.span = Span { start, end }
+    out
+}
+
+/// Borrows bytes for `s`, returning an empty slice when the span is absent or out of bounds.
+pub fn span_bytes(src: [u8], s: Span) -> [u8] from { src } {
+    if s.end <= s.start || s.start > src.len() || s.end > src.len() {
+        return src[0..0]
+    }
+    src[s.start..s.end]
+}
+
+/// Decodes a JSON string span (including its surrounding quotes) into an owned string.
+pub fn decode_str_span(src: [u8], s: Span) -> str fails { ScanError } {
+    if s.end <= s.start || s.start > src.len() || s.end > src.len() {
+        fail ScanError.BadJson
+    }
+    let raw: [u8] = src[s.start..s.end]
+    if raw.len() < 2u64 || raw[0u64] != '"' || raw[raw.len() - 1u64] != '"' {
+        fail ScanError.BadJson
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(raw, .Reject)
+    let k: std.json.Kind = try {
+        p.peek_kind()?
+    } catch {
+        std.json.Bad { .. } => fail ScanError.BadJson,
+    }
+    if !(k is .Str) { fail ScanError.BadJson }
+    let out: str = try {
+        p.read_str()?
+    } catch {
+        std.json.Bad { .. } => fail ScanError.BadJson,
+    }
+    out
+}
+
+/// Splits a legacy JSON-RPC frame into raw JSON object strings.
+/// Accepts either one object or an array batch of up to `max_items` objects.
+pub fn unpack_legacy_batch(src: [u8], max_items: u64) -> Vec<str> fails { ScanError } {
+    if max_items == 0u64 { fail ScanError.BatchNotAllowed }
+    if src.len() == 0u64 { fail ScanError.BadJson }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(src, .Reject)
+    let top: std.json.Kind = pull_peek(p)?
+    if top is .Object {
+        let s: Span = pull_read_raw_span(mut p)?
+        if !p.at_end() { fail ScanError.TrailingData }
+        let raw: [u8] = span_bytes(src, s)
+        let text: str = try {
+            std.bytes.to_str(raw)?
+        } catch {
+            std.Malformed { .. } => fail ScanError.BadJson,
+        }
+        return [text]
+    }
+    if !(top is .Array) { fail ScanError.NotObject }
+    pull_enter_array(mut p)?
+    let out: Vec<str> = []
+    loop {
+        let elem: Option<std.json.Kind> = try {
+            p.next_elem_kind()?
+        } catch {
+            std.json.Bad { .. } => fail ScanError.BadJson,
+        }
+        match elem {
+            .None => break,
+            .Some(k) => {
+                if !(k is .Object) { fail ScanError.NotObject }
+                if out.len() >= max_items { fail ScanError.BatchNotAllowed }
+                let s: Span = pull_read_raw_span(mut p)?
+                let raw: [u8] = span_bytes(src, s)
+                let text: str = try {
+                    std.bytes.to_str(raw)?
+                } catch {
+                    std.Malformed { .. } => fail ScanError.BadJson,
+                }
+                out.push(text)
+            },
+        }
+    }
+    if !p.at_end() { fail ScanError.TrailingData }
+    out
+}
+
+priv fn valid_json_value(bytes: [u8]) -> bool {
+    if bytes.len() == 0u64 { return false }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(bytes, .Reject)
+    let k: std.json.Kind = try {
+        p.peek_kind()?
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let _ = k
+    let _raw: [u8] = try {
+        {
+            let r: [u8] = p.read_raw()?
+            r
+        }
+    } catch {
+        std.json.Bad { .. } => return false,
+    }
+    p.at_end()
+}
+
+priv fn valid_id_raw(raw: [u8], allow_null: bool) -> bool {
+    if raw.len() == 0u64 { return false }
+    if raw.len() == 4u64 && raw[0u64] == 'n' && raw[1u64] == 'u' && raw[2u64] == 'l' && raw[3u64] == 'l' {
+        return allow_null
+    }
+    if is_integer_token(raw) { return true }
+    if raw[0u64] == '"' {
+        return valid_json_value(raw)
+    }
+    false
+}
+
+priv fn checked_span(src: [u8], s: Span) -> bool {
+    s.start < s.end && s.start <= src.len() && s.end <= src.len()
+}
+
+priv fn push_copy(src: [u8], mut out: std.bytes.Bytes, from: u64, to: u64) {
+    if to > from {
+        out.push_bytes(src[from..to])
+    }
+}
+
+priv fn write_u64_decimal(mut buf: [u8; 24], value: u64) -> Span {
+    if value == 0u64 {
+        buf[0u64] = '0'
+        return Span { start: 0u64, end: 1u64 }
+    }
+    let digits: [u8; 24] = [0u8; 24]
+    let n: u64 = 0u64
+    let v: u64 = value
+    while v > 0u64 {
+        digits[n] = '0' + (v % 10u64).to_u8()
+        n += 1u64
+        v /= 10u64
+    }
+    let i: u64 = 0u64
+    while i < n {
+        buf[i] = digits[n - 1u64 - i]
+        i += 1u64
+    }
+    Span { start: 0u64, end: n }
+}
+
+/// Reusable raw-JSON splicer that copies untouched bytes (including multi-MiB bodies) raw.
+pub struct Splicer {
+    pub next_id: u64
+    pub buf: std.bytes.Bytes
+}
+
+pub fn Splicer.new() -> Splicer {
+    Splicer { next_id: 1u64, buf: std.bytes.Bytes.new() }
+}
+
+priv fn splicer_output(mut s: Splicer) -> str fails { ScanError } {
+    let out: str = try {
+        std.bytes.to_str(s.buf.view_of())?
+    } catch {
+        std.Malformed { .. } => fail ScanError.BadJson,
+    }
+    out
+}
+
+/// Re-writes the frame's id span to `new_id_raw`, or to this splicer's next decimal id
+/// when `new_id_raw` is empty. When the frame has no id, the frame is copied unchanged.
+pub fn Splicer.rewrite_id(
+    mut s: Splicer,
+    src: [u8],
+    meta: FrameMeta,
+    new_id_raw: [u8],
+) -> str fails { ScanError } {
+    s.buf.clear()
+    s.buf.reserve(src.len() + new_id_raw.len + 32u64)
+    if !meta.has_id {
+        push_copy(src, mut s.buf, 0u64, src.len())
+        return splicer_output(mut s)?
+    }
+    let id_s: Span = meta.id_span
+    if !checked_span(src, id_s) { fail ScanError.BadJson }
+    if new_id_raw.len > 0u64 {
+        if !valid_id_raw(new_id_raw, true) { fail ScanError.InvalidId }
+        push_copy(src, mut s.buf, 0u64, id_s.start)
+        s.buf.push_bytes(new_id_raw)
+        push_copy(src, mut s.buf, id_s.end, src.len())
+        return splicer_output(mut s)?
+    }
+    let dec: [u8; 24] = [0u8; 24]
+    let ds: Span = write_u64_decimal(mut dec, s.next_id)
+    if s.next_id == 0xffff_ffff_ffff_ffffu64 {
+        fail ScanError.InvalidId
+    }
+    s.next_id += 1u64
+    push_copy(src, mut s.buf, 0u64, id_s.start)
+    s.buf.push_bytes(dec[ds.start..ds.end])
+    push_copy(src, mut s.buf, id_s.end, src.len())
+    splicer_output(mut s)?
+}
+
+/// Re-writes an id span (when non-empty) and a JSON string field span in one pass.
+pub fn Splicer.rewrite_id_and_str_field(
+    mut s: Splicer,
+    src: [u8],
+    id_span: Span,
+    new_id_raw: [u8],
+    field_span: Span,
+    new_str_val: str,
+) -> str fails { ScanError } {
+    if !checked_span(src, field_span) { fail ScanError.BadJson }
+    if src[field_span.start] != '"' || src[field_span.end - 1u64] != '"' {
+        fail ScanError.BadJson
+    }
+    let has_id_span: bool = id_span.end > id_span.start
+    if has_id_span {
+        if !checked_span(src, id_span) { fail ScanError.BadJson }
+        if id_span.start < field_span.end && field_span.start < id_span.end {
+            fail ScanError.BadJson
+        }
+        if new_id_raw.len > 0u64 && !valid_id_raw(new_id_raw, true) {
+            fail ScanError.InvalidId
+        }
+    }
+    s.buf.clear()
+    s.buf.reserve(src.len() + new_id_raw.len + new_str_val.len() + 32u64)
+
+    let apply_id: bool = has_id_span && (new_id_raw.len > 0u64 || id_span.end > id_span.start)
+    let dec: [u8; 24] = [0u8; 24]
+    let dec_span: Span = Span { start: 0u64, end: 0u64 }
+    let id_bytes: [u8] = if apply_id {
+        if new_id_raw.len > 0u64 {
+            new_id_raw
+        } else {
+            dec_span = write_u64_decimal(mut dec, s.next_id)
+            if s.next_id == 0xffff_ffff_ffff_ffffu64 {
+                fail ScanError.InvalidId
+            }
+            s.next_id += 1u64
+            dec[dec_span.start..dec_span.end]
+        }
+    } else {
+        new_id_raw
+    }
+
+    if apply_id && id_span.start < field_span.start {
+        push_copy(src, mut s.buf, 0u64, id_span.start)
+        s.buf.push_bytes(id_bytes)
+        push_copy(src, mut s.buf, id_span.end, field_span.start)
+        push_json_string(mut s.buf, new_str_val)
+        push_copy(src, mut s.buf, field_span.end, src.len())
+    } else if apply_id {
+        push_copy(src, mut s.buf, 0u64, field_span.start)
+        push_json_string(mut s.buf, new_str_val)
+        push_copy(src, mut s.buf, field_span.end, id_span.start)
+        s.buf.push_bytes(id_bytes)
+        push_copy(src, mut s.buf, id_span.end, src.len())
+    } else {
+        push_copy(src, mut s.buf, 0u64, field_span.start)
+        push_json_string(mut s.buf, new_str_val)
+        push_copy(src, mut s.buf, field_span.end, src.len())
+    }
+    splicer_output(mut s)?
+}
+
+priv fn hex_lower(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+/// Builds a JSON-RPC 2.0 error response object. Invalid raw ids fall back to `null`,
+/// and invalid `data_json` is omitted rather than injecting malformed JSON.
+pub fn build_error_json(id_raw: str, code: i64, message: str, data_json: Option<str>) -> str {
+    let idb: [u8] = id_raw
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        id_raw.len() + message.len() + 96u64,
+    )
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    if valid_id_raw(idb, true) {
+        out.push_str(id_raw)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    match data_json {
+        .Some(data) => {
+            let db: [u8] = data
+            if valid_json_value(db) {
+                out.push_str(",\"data\":")
+                out.push_bytes(db)
+            }
+        },
+        .None => (),
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+/// Builds a JSON-RPC 2.0 success response object around a raw result JSON value.
+pub fn build_result_json(id_raw: str, result_body_json: str) -> str {
+    let idb: [u8] = id_raw
+    let bodyb: [u8] = result_body_json
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        id_raw.len() + result_body_json.len() + 64u64,
+    )
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    if valid_id_raw(idb, true) {
+        out.push_str(id_raw)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"result\":")
+    if valid_json_value(bodyb) {
+        out.push_str(result_body_json)
+    } else {
+        out.push_str("null")
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Default stdio/newline frame cap (16 MiB).
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 16_777_216u64
+
+/// Bounded newline-delimited framer wrapping `mcp.LineFramer` with the gateway's 16 MiB cap.
+pub struct LineFramer {
+    priv inner: mcp.LineFramer
+}
+
+/// Creates a framer with the 16 MiB default line cap.
+pub fn LineFramer.new() -> Result<LineFramer, mcp.Error> {
+    let created: Result<mcp.LineFramer, mcp.Error> = try {
+        Result.Ok { value: mcp.LineFramer.new(DEFAULT_MAX_FRAME_BYTES)? }
+    } catch { e => Result.Err { error: e } }
+    match move created {
+        .Ok { value } => Result.Ok { value: LineFramer { inner: value } },
+        .Err { error } => Result.Err { error: error },
+    }
+}
+
+/// Creates a framer with an explicit non-zero line cap.
+pub fn LineFramer.with_max(max_line_bytes: u64) -> Result<LineFramer, mcp.Error> {
+    let created: Result<mcp.LineFramer, mcp.Error> = try {
+        Result.Ok { value: mcp.LineFramer.new(max_line_bytes)? }
+    } catch { e => Result.Err { error: e } }
+    match move created {
+        .Ok { value } => Result.Ok { value: LineFramer { inner: value } },
+        .Err { error } => Result.Err { error: error },
+    }
+}
+
+/// Returns the configured maximum line length.
+pub fn LineFramer.max_line_bytes(f: LineFramer) -> u64 {
+    f.inner.max_line_bytes()
+}
+
+/// Feeds one chunk into the framer.
+pub fn LineFramer.feed(
+    mut f: LineFramer,
+    chunk: [u8],
+    mut out: std.bytes.Bytes,
+) -> mcp.LineFramer.Step {
+    f.inner.feed(chunk, mut out)
+}
+
+/// Flushes any trailing EOF line.
+pub fn LineFramer.finish_into(mut f: LineFramer, mut out: std.bytes.Bytes) -> mcp.LineFramer.End {
+    f.inner.finish_into(mut out)
+}
+
+priv fn trim_ws_bounds(line: [u8]) -> Span {
+    let start: u64 = 0u64
+    let end: u64 = line.len()
+    while start < end {
+        let b: u8 = line[start]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { start += 1u64 } else { break }
+    }
+    while end > start {
+        let b: u8 = line[end - 1u64]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { end -= 1u64 } else { break }
+    }
+    Span { start, end }
+}
+
+/// True when `line` is a blank line or a valid JSON-RPC object/array JSON frame.
+pub fn is_json_stdout_line(line: [u8]) -> bool {
+    let s: Span = trim_ws_bounds(line)
+    if s.end <= s.start { return false }
+    let first: u8 = line[s.start]
+    if first != '{' && first != '[' { return false }
+    valid_json_value(line[s.start..s.end])
+}
+
+/// True when `line` is non-blank stdout that is not a JSON-RPC frame.
+pub fn is_stray_stdout_line(line: [u8]) -> bool {
+    let s: Span = trim_ws_bounds(line)
+    if s.end <= s.start { return false }
+    !is_json_stdout_line(line)
+}
+
+/// Returns the trimmed stray stdout text for diagnostics, or `.None` for blank/JSON lines.
+pub fn stray_stdout_text(line: [u8]) -> Option<str> {
+    if !is_stray_stdout_line(line) { return .None }
+    let s: Span = trim_ws_bounds(line)
+    .Some(std.text.from_utf8_lossy(line[s.start..s.end]))
+}

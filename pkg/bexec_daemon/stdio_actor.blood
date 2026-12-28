@@ -1,0 +1,972 @@
+// Per-upstream STDIO child supervisor: env building, era probe, full discovery,
+// non-deadlocking stderr drain, stray-banner tolerance, and bounded group shutdown.
+namespace bexec.daemon
+
+pub const PROBE_TIMEOUT_NS: u64 = 3_000_000_000u64
+pub const SHUTDOWN_GRACE_NS: u64 = 1_500_000_000u64
+pub const STDIO_DEFAULT_TIMEOUT_MS: u64 = 60_000u64
+pub const STDIO_DEFAULT_STARTUP_MS: u64 = 30_000u64
+pub const FAILURE_NONE: u8 = 0u8
+pub const FAILURE_TRANSPORT: u8 = 1u8
+pub const FAILURE_EXIT: u8 = 2u8
+pub const FAILURE_TIMEOUT: u8 = 3u8
+pub const FAILURE_HTTP5XX: u8 = 4u8
+pub const FAILURE_RATE429: u8 = 5u8
+pub const FAILURE_AUTH401: u8 = 6u8
+pub const FAILURE_SCOPE403: u8 = 7u8
+pub const FAILURE_PROTOCOL: u8 = 8u8
+pub const FAILURE_IGNORE: u8 = 9u8
+
+/// Full catalog discovered from one upstream during handshake/initialization.
+pub struct DiscoveredCatalog {
+    pub era: bexec.proto.Era,
+    pub version: bexec.proto.ProtoVersion,
+    pub server_name: str,
+    pub instructions: str,
+    pub has_skills: bool,
+    pub tools: Vec<bexec.proto.RouteEntry>,
+    pub resources: Vec<bexec.proto.RouteEntry>,
+    pub templates: Vec<bexec.proto.RouteEntry>,
+    pub prompts: Vec<bexec.proto.RouteEntry>,
+    pub skills: Vec<bexec.proto.RouteEntry>,
+    pub ttl_ms: u64,
+    pub is_private: bool,
+}
+
+pub fn catalog_empty() -> DiscoveredCatalog {
+    DiscoveredCatalog {
+        era: bexec.proto.Era.Legacy,
+        version: bexec.proto.ProtoVersion.latest_legacy(),
+        server_name: "",
+        instructions: "",
+        has_skills: false,
+        tools: Vec.new<bexec.proto.RouteEntry>(),
+        resources: Vec.new<bexec.proto.RouteEntry>(),
+        templates: Vec.new<bexec.proto.RouteEntry>(),
+        prompts: Vec.new<bexec.proto.RouteEntry>(),
+        skills: Vec.new<bexec.proto.RouteEntry>(),
+        ttl_ms: 0u64,
+        is_private: true,
+    }
+}
+
+pub fn exit_value(exit: std.sys.Exit) -> i64 {
+    match exit {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 0i64 - number.to_i64(),
+        std.sys.Exit.Unknown => -1i64,
+    }
+}
+
+priv fn kill_process_group(pgid: u32, sig: i32) needs { std.sys.ProcSys } {
+    if pgid == 0u32 { return }
+    let _rc: i32 = std.sys.ProcSys.kill(0i32 - pgid.to_i32(), sig)
+}
+
+/// Bounded anti-orphan shutdown: close stdin, 1500ms wait, TERM group, 1500ms wait,
+/// KILL group, 1500ms wait, then reap via close or abort. Returns exit code (or negative signal).
+priv fn shutdown_child(move child: std.sys.IoChild, pgid: u32) -> i64
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    std.sys.IoChild.close_stdin(mut child)
+    let r1: Option<std.sys.Exit> = try {
+        std.sys.IoChild.wait_within(mut child, SHUTDOWN_GRACE_NS)?
+    } catch { std.sys.IoError { .. } => Option.None {} }
+    match r1 {
+        .Some { value: ex } => {
+            let code: i64 = exit_value(ex)
+            let closed: Result<std.sys.Output, std.sys.IoError> = try {
+                Result.Ok { value: std.sys.IoChild.close(move child)? }
+            } catch { e => Result.Err { error: e } }
+            match closed {
+                .Ok { .. } => code,
+                .Err { .. } => code,
+            }
+        },
+        .None => {
+            kill_process_group(pgid, 15i32)
+            let r2: Option<std.sys.Exit> = try {
+                std.sys.IoChild.wait_within(mut child, SHUTDOWN_GRACE_NS)?
+            } catch { std.sys.IoError { .. } => Option.None {} }
+            match r2 {
+                .Some { value: ex2 } => {
+                    let code2: i64 = exit_value(ex2)
+                    let closed2: Result<std.sys.Output, std.sys.IoError> = try {
+                        Result.Ok { value: std.sys.IoChild.close(move child)? }
+                    } catch { e => Result.Err { error: e } }
+                    match closed2 {
+                        .Ok { .. } => code2,
+                        .Err { .. } => code2,
+                    }
+                },
+                .None => {
+                    kill_process_group(pgid, 9i32)
+                    let r3: Option<std.sys.Exit> = try {
+                        std.sys.IoChild.wait_within(mut child, SHUTDOWN_GRACE_NS)?
+                    } catch { std.sys.IoError { .. } => Option.None {} }
+                    match r3 {
+                        .Some { value: ex3 } => {
+                            let code3: i64 = exit_value(ex3)
+                            let closed3: Result<std.sys.Output, std.sys.IoError> = try {
+                                Result.Ok { value: std.sys.IoChild.close(move child)? }
+                            } catch { e => Result.Err { error: e } }
+                            match closed3 {
+                                .Ok { .. } => code3,
+                                .Err { .. } => code3,
+                            }
+                        },
+                        .None => {
+                            std.sys.IoChild.abort(move child)
+                            -9i64
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+pub struct SpawnedStdio {
+    pub child: Option<std.sys.IoChild>,
+    pub error: str,
+}
+
+pub fn spawn_stdio_child(cfg: bexec.config.ServerConfig, secrets: Vec<(str, str)>) -> SpawnedStdio
+    needs { std.sys.Process, std.sys.Env } {
+    let (pairs, _warnings) = bexec.config.build_child_env(cfg.env.clone(), secrets.clone())
+    let env_vec: Vec<str> = Vec.with_capacity<str>(pairs.len())
+    for i in 0..pairs.len() {
+        let k: str = pairs[i].0.clone()
+        let v: str = pairs[i].1.clone()
+        env_vec.push("${k}=${v}")
+    }
+    let cmd: std.sys.Command = std.sys.command(cfg.command.clone())
+    for i in 0..cfg.args.len() {
+        std.sys.arg(mut cmd, cfg.args[i].clone())
+    }
+    if cfg.cwd.len > 0u64 {
+        std.sys.in_dir(mut cmd, cfg.cwd.clone())
+    }
+    cmd.env = Option.Some { value: env_vec }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.spawn_io(cmd, opts)? }
+    } catch { e => Result.Err { error: e } }
+    match spawned {
+        .Ok { value: child } => SpawnedStdio {
+            child: Option.Some { value: child },
+            error: "",
+        },
+        .Err { error: e } => SpawnedStdio {
+            child: Option.None {},
+            error: "spawn failed: ${e}",
+        },
+    }
+}
+
+priv fn append_json_line(mut out: std.bytes.Bytes, s: str) {
+    out.push_bytes(s)
+    out.push_byte('\n')
+}
+
+priv fn write_all_or_false(mut child: std.sys.IoChild, bytes: std.bytes.Bytes) -> bool {
+    let res: Result<(), std.sys.IoError> = try {
+        std.sys.IoChild.write_all(mut child, bytes.view_of())?
+        Result.Ok { value: () }
+    } catch { std.sys.IoError { .. } => Result.Err { error: std.sys.io(.Other { code: 0i32 }, "write") } }
+    match res {
+        .Ok { .. } => true,
+        .Err { .. } => false,
+    }
+}
+
+pub fn build_rpc_request(id: u64, method: str, params_json: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(method.len + params_json.len + 96u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str(",\"params\":")
+    if params_json.len == 0u64 {
+        out.push_str("{}")
+    } else {
+        out.push_str(params_json)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn build_notification(method: str, params_json: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(method.len + params_json.len + 64u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    std.json.push_str(mut out, method)
+    out.push_str(",\"params\":")
+    if params_json.len == 0u64 {
+        out.push_str("{}")
+    } else {
+        out.push_str(params_json)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn build_initialize_params(ver: str) -> str {
+    "{\"protocolVersion\":\"${ver}\",\"capabilities\":{\"roots\":{\"listChanged\":true},\"sampling\":{},\"elicitation\":{}},\"clientInfo\":{\"name\":\"bexecutor\",\"version\":\"0.1.0\"}}"
+}
+
+pub fn build_modern_discover_params() -> str {
+    "{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"bexecutor\",\"version\":\"0.1.0\"},\"io.modelcontextprotocol/clientCapabilities\":{}}}"
+}
+
+pub struct RpcWait {
+    pub got: bool,
+    pub is_error: bool,
+    pub result_json: str,
+    pub err_code: i64,
+    pub err_object_json: str,
+    pub timed_out: bool,
+    pub dead: bool,
+    pub exit_code: i64,
+    pub transport_error: str,
+}
+
+pub fn rpc_wait_new() -> RpcWait {
+    RpcWait {
+        got: false,
+        is_error: false,
+        result_json: "",
+        err_code: 0i64,
+        err_object_json: "",
+        timed_out: false,
+        dead: false,
+        exit_code: 0i64,
+        transport_error: "",
+    }
+}
+
+priv fn line_to_str(line: [u8]) -> str {
+    std.text.from_utf8_slice(line) ?? ""
+}
+
+pub fn json_doc_int(doc: std.json.DocNode, field: str) -> i64 {
+    match doc.get(field) {
+        .Some { value: v } => v.as_i64() ?? 0i64,
+        .None => 0i64,
+    }
+}
+
+pub fn json_doc_str(doc: std.json.DocNode, field: str) -> str {
+    match doc.get(field) {
+        .Some { value: v } => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+pub fn json_doc_u64(doc: std.json.DocNode, field: str) -> u64 {
+    match doc.get(field) {
+        .Some { value: v } => v.as_u64() ?? 0u64,
+        .None => 0u64,
+    }
+}
+
+priv fn is_timeout_error(e: std.sys.IoError) -> bool {
+    e.kind is std.sys.IoKind.TimedOut || e.kind is std.sys.IoKind.WouldBlock
+}
+
+priv fn rpc_wait_error_message(w: RpcWait) -> str {
+    if w.timed_out {
+        return "timeout: ${w.transport_error}"
+    }
+    if w.dead {
+        return "transport: ${w.transport_error}"
+    }
+    if w.got && w.is_error {
+        if w.err_code == bexec.proto.ERR_HEADER_MISMATCH {
+            return "header_mismatch: ${w.err_object_json}"
+        }
+        return "rpc_error ${w.err_code}: ${w.err_object_json}"
+    }
+    "protocol: no response"
+}
+
+priv fn stdio_handle_line(
+    mut w: RpcWait,
+    line: [u8],
+    expected_id: u64,
+    slug: str,
+    mut logs: LogRing,
+    mut ring: StderrRing,
+    secrets: [str],
+) -> bool needs { std.sys.Clock } {
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let check: Result<bexec.proto.FrameMeta, bexec.proto.ScanError> = try {
+        Result.Ok { value: bexec.proto.scan_frame(line)? }
+    } catch { e => Result.Err { error: e } }
+    let meta: bexec.proto.FrameMeta = match check {
+        .Ok { value: m } => m,
+        .Err { .. } => {
+            ring.push_bytes(line)
+            ring.push_bytes("\n")
+            logs.push(now_ms, "warn", slug.clone(), "stray stdout: ${line_to_str(line)}", secrets)
+            return false
+        },
+    }
+    if meta.kind is bexec.proto.MsgKind.Notification {
+        logs.push(now_ms, "debug", slug.clone(), "upstream notification: ${line_to_str(line)}", secrets)
+        return false
+    }
+    if meta.kind is bexec.proto.MsgKind.Request {
+        logs.push(now_ms, "debug", slug.clone(), "upstream request ignored: ${line_to_str(line)}", secrets)
+        return false
+    }
+    if meta.kind is bexec.proto.MsgKind.Response || meta.kind is bexec.proto.MsgKind.ErrorResponse {
+        if !meta.has_id { return false }
+        let id_bytes: [u8] = bexec.proto.span_bytes(line, meta.id_span)
+        let want: str = "${expected_id}"
+        let got_id: str = line_to_str(id_bytes)
+        if got_id != want { return false }
+        if meta.kind is bexec.proto.MsgKind.Response {
+            let res_bytes: [u8] = bexec.proto.span_bytes(line, meta.result_span)
+            w.result_json = line_to_str(res_bytes)
+            w.is_error = false
+            return true
+        }
+        let err_bytes: [u8] = bexec.proto.span_bytes(line, meta.error_span)
+        w.err_object_json = line_to_str(err_bytes)
+        w.is_error = true
+        let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+            Result.Ok { value: std.json.Doc.parse(w.err_object_json.clone())? }
+        } catch { std.json.Bad { .. } => Result.Err { error: std.json.Bad { at: 0u64, expected: "json", found: std.json.Token.End } } }
+        match doc_res {
+            .Ok { value: doc } => w.err_code = json_doc_int(doc.root(), "code"),
+            .Err { .. } => w.err_code = -32603i64,
+        }
+        return true
+    }
+    false
+}
+
+pub fn discovery_empty_for(method: str) -> str {
+    if method == "tools/list" {
+        "{\"tools\":[]}"
+    } else if method == "prompts/list" {
+        "{\"prompts\":[]}"
+    } else if method == "resources/list" {
+        "{\"resources\":[]}"
+    } else if method == "resources/templates/list" {
+        "{\"resourceTemplates\":[]}"
+    } else {
+        "{\"skills\":[]}"
+    }
+}
+
+pub fn extract_server_info(result_json: str) -> (str, str) {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        Result.Ok { value: std.json.Doc.parse(result_json)? }
+    } catch { _ => Result.Err { error: std.json.Bad { at: 0u64, expected: "json", found: std.json.Token.End } } }
+    match doc_res {
+        .Ok { value: doc } => {
+            let root: std.json.DocNode = doc.root()
+            match root.get("_meta") {
+                .Some { value: meta } => match meta.get(bexec.proto.META_KEY_SERVER_INFO) {
+                    .Some { value: info } => (json_doc_str(info, "name"), json_doc_str(info, "version")),
+                    .None => match root.get("serverInfo") {
+                        .Some { value: info2 } => (json_doc_str(info2, "name"), json_doc_str(info2, "version")),
+                        .None => ("", ""),
+                    },
+                },
+                .None => match root.get("serverInfo") {
+                    .Some { value: info3 } => (json_doc_str(info3, "name"), json_doc_str(info3, "version")),
+                    .None => ("", ""),
+                },
+            }
+        },
+        .Err { .. } => ("", ""),
+    }
+}
+
+pub fn extract_instructions(result_json: str) -> str {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        Result.Ok { value: std.json.Doc.parse(result_json)? }
+    } catch { _ => Result.Err { error: std.json.Bad { at: 0u64, expected: "json", found: std.json.Token.End } } }
+    match doc_res {
+        .Ok { value: doc } => json_doc_str(doc.root(), "instructions"),
+        .Err { .. } => "",
+    }
+}
+
+pub fn catalog_has_skills(result_json: str) -> bool {
+    if result_json.contains(bexec.proto.SKILLS_EXTENSION_ID) {
+        return true
+    }
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        Result.Ok { value: std.json.Doc.parse(result_json)? }
+    } catch { std.json.Bad { .. } => return false }
+    let doc: std.json.Doc = match doc_res {
+        .Ok { value: d } => d,
+        .Err { .. } => return false,
+    }
+    let root: std.json.DocNode = doc.root()
+    match root.get("capabilities") {
+        .Some { value: caps } => {
+            if caps.get("skills").is_some() { return true }
+            match caps.get("extensions") {
+                .Some { value: ext } => {
+                    if ext.get(bexec.proto.SKILLS_EXTENSION_ID).is_some() { return true }
+                },
+                .None => (),
+            }
+            match caps.get("experimental") {
+                .Some { value: exp } => {
+                    if exp.get(bexec.proto.SKILLS_EXTENSION_ID).is_some() { return true }
+                },
+                .None => (),
+            }
+            false
+        },
+        .None => false,
+    }
+}
+
+pub fn catalog_parse_protocol_version(result_json: str) -> Option<bexec.proto.ProtoVersion> {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        Result.Ok { value: std.json.Doc.parse(result_json)? }
+    } catch { std.json.Bad { .. } => return Option.None {} }
+    let doc: std.json.Doc = match doc_res {
+        .Ok { value: d } => d,
+        .Err { .. } => return Option.None {},
+    }
+    let root: std.json.DocNode = doc.root()
+    match root.get("protocolVersion") {
+        .Some { value: v } => match v.as_str() {
+            .Some { value: s } => bexec.proto.ProtoVersion.parse(s.clone()),
+            .None => Option.None {},
+        },
+        .None => Option.None {},
+    }
+}
+
+pub fn catalog_parse_cache_hints(result_json: str) -> (u64, bool) {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        Result.Ok { value: std.json.Doc.parse(result_json)? }
+    } catch { std.json.Bad { .. } => return (0u64, true) }
+    let doc: std.json.Doc = match doc_res {
+        .Ok { value: d } => d,
+        .Err { .. } => return (0u64, true),
+    }
+    let root: std.json.DocNode = doc.root()
+    let ttl: u64 = json_doc_u64(root, "ttlMs")
+    let scope: str = json_doc_str(root, "cacheScope")
+    let is_private: bool = !(scope == "public")
+    (ttl, is_private)
+}
+
+pub const CATALOG_KIND_TOOL: u8 = 0u8
+pub const CATALOG_KIND_RESOURCE: u8 = 1u8
+pub const CATALOG_KIND_TEMPLATE: u8 = 2u8
+pub const CATALOG_KIND_PROMPT: u8 = 3u8
+pub const CATALOG_KIND_SKILL: u8 = 4u8
+
+priv fn catalog_item_name(item: std.json.DocNode, kind: u8) -> str {
+    if kind == CATALOG_KIND_RESOURCE {
+        let uri: str = json_doc_str(item, "uri")
+        if uri.len > 0u64 { return uri }
+        return json_doc_str(item, "name")
+    }
+    if kind == CATALOG_KIND_TEMPLATE {
+        let tpl: str = json_doc_str(item, "uriTemplate")
+        if tpl.len > 0u64 { return tpl }
+        let uri: str = json_doc_str(item, "uri")
+        if uri.len > 0u64 { return uri }
+        return json_doc_str(item, "name")
+    }
+    if kind == CATALOG_KIND_SKILL {
+        let uri: str = json_doc_str(item, "uri")
+        if uri.len > 0u64 { return uri }
+        return json_doc_str(item, "name")
+    }
+    json_doc_str(item, "name")
+}
+
+pub fn catalog_parse_list(result_json: str, array_key: str, server: str, kind: u8) -> Vec<bexec.proto.RouteEntry> {
+    let out: Vec<bexec.proto.RouteEntry> = Vec.new<bexec.proto.RouteEntry>()
+    if result_json.len == 0u64 { return out }
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        Result.Ok { value: std.json.Doc.parse(result_json)? }
+    } catch { std.json.Bad { .. } => return out }
+    let doc: std.json.Doc = match doc_res {
+        .Ok { value: d } => d,
+        .Err { .. } => return out,
+    }
+    let root: std.json.DocNode = doc.root()
+    match root.get(array_key) {
+        .Some { value: arr } => {
+            if !arr.is_array() { return out }
+            for i in 0..arr.len() {
+                match arr.at(i) {
+                    .Some { value: item } => {
+                        if !item.is_object() { continue }
+                        let raw_name: str = catalog_item_name(item, kind)
+                        if raw_name.len == 0u64 { continue }
+                        let public_name: str = if kind == CATALOG_KIND_TOOL || kind == CATALOG_KIND_PROMPT {
+                            bexec.proto.prefix_name(server, raw_name, bexec.proto.DEFAULT_MAX_PUBLIC_NAME)
+                        } else {
+                            bexec.proto.prefix_resource_uri(server, raw_name)
+                        }
+                        let raw_json: str = item.encode()
+                        let h: str = bexec.proto.schema_hash(raw_json.clone())
+                        out.push(bexec.proto.RouteEntry {
+                            server: server.clone(),
+                            raw_name: raw_name.clone(),
+                            public_name: public_name.clone(),
+                            raw_json: raw_json.clone(),
+                            schema_hash: h.clone(),
+                        })
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    out
+}
+
+pub fn catalog_from_results(
+    era: bexec.proto.Era,
+    version: bexec.proto.ProtoVersion,
+    server_slug: str,
+    init_result_json: str,
+    tools_result_json: str,
+    prompts_result_json: str,
+    resources_result_json: str,
+    templates_result_json: str,
+    skills_result_json: str,
+    has_skills: bool,
+) -> DiscoveredCatalog {
+    let (server_name, _server_ver) = extract_server_info(init_result_json)
+    let instructions: str = extract_instructions(init_result_json)
+    let (ttl_ms, is_private) = catalog_parse_cache_hints(init_result_json)
+    DiscoveredCatalog {
+        era: era,
+        version: version,
+        server_name: server_name.clone(),
+        instructions: instructions.clone(),
+        has_skills: has_skills,
+        tools: catalog_parse_list(tools_result_json, "tools", server_slug.clone(), CATALOG_KIND_TOOL),
+        resources: catalog_parse_list(resources_result_json, "resources", server_slug.clone(), CATALOG_KIND_RESOURCE),
+        templates: catalog_parse_list(templates_result_json, "resourceTemplates", server_slug.clone(), CATALOG_KIND_TEMPLATE),
+        prompts: catalog_parse_list(prompts_result_json, "prompts", server_slug.clone(), CATALOG_KIND_PROMPT),
+        skills: catalog_parse_list(skills_result_json, "skills", server_slug.clone(), CATALOG_KIND_SKILL),
+        ttl_ms: ttl_ms,
+        is_private: is_private,
+    }
+}
+
+/// A live STDIO upstream actor: owns the child process, framer, discovery era and stderr ring.
+pub linear struct StdioUpstream {
+    pub child: std.sys.IoChild,
+    pub framer: bexec.proto.LineFramer,
+    pub era: bexec.proto.Era,
+    pub version: bexec.proto.ProtoVersion,
+    pub stderr_ring: StderrRing,
+    pub next_id: u64,
+    pub pgid: u32,
+    pub slug: str,
+    pub secrets: Vec<str>,
+    pub out_buf: std.bytes.Bytes,
+    pub err_buf: std.bytes.Bytes,
+    pub line_buf: std.bytes.Bytes,
+}
+
+/// Drains any buffered stderr bytes from the child pipe into the bounded ring. Returns bytes read.
+pub fn stdio_drain_stderr(mut u: StdioUpstream) -> u64 needs { std.sys.Process } {
+    let total: u64 = 0u64
+    loop {
+        u.err_buf.clear()
+        let r: Result<u64, std.sys.IoError> = try {
+            Result.Ok { value: std.sys.IoChild.read_stderr_within(mut u.child, mut u.err_buf, 0u64)? }
+        } catch { e => Result.Err { error: e } }
+        match r {
+            .Ok { value: n } => {
+                if n == 0u64 { break }
+                total += n
+                let bytes: [u8] = u.err_buf.view_of()
+                u.stderr_ring.push_bytes(bytes)
+            },
+            .Err { .. } => break,
+        }
+    }
+    total
+}
+
+/// Sends one pre-serialized JSON-RPC notification line. Returns true when written.
+pub fn stdio_send_notification(mut u: StdioUpstream, body_json: str) -> bool needs { std.sys.Process } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_json.len + 1u64)
+    append_json_line(mut bytes, body_json)
+    write_all_or_false(mut u.child, bytes)
+}
+
+priv fn stdio_rpc_exchange(
+    mut u: StdioUpstream,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+    mut logs: LogRing,
+) -> RpcWait needs { std.sys.Process, std.sys.Clock } {
+    let w: RpcWait = rpc_wait_new()
+    let id: u64 = u.next_id
+    u.next_id += 1u64
+    let req: str = build_rpc_request(id, method.clone(), params_json)
+    let req_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(req.len + 1u64)
+    append_json_line(mut req_bytes, req)
+    if !write_all_or_false(mut u.child, req_bytes) {
+        w.dead = true
+        w.transport_error = "write failed"
+        return w
+    }
+    let use_ms: u64 = if timeout_ms == 0u64 { STDIO_DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let deadline: u64 = std.sys.Clock.now() + use_ms * 1_000_000u64
+    let poll_tick: u64 = 0u64
+    while !w.got {
+        let _drained: u64 = stdio_drain_stderr(mut u)
+        let ores: Result<u64, std.sys.IoError> = try {
+            u.out_buf.clear()
+            Result.Ok { value: std.sys.IoChild.read_stdout_within(mut u.child, mut u.out_buf, 0u64)? }
+        } catch { e => Result.Err { error: e } }
+        match ores {
+            .Ok { value: on } => {
+                if on > 0u64 {
+                    let chunk: [u8] = u.out_buf.view_of()
+                    let n: u64 = chunk.len
+                    let pos: u64 = 0u64
+                    while pos < n && !w.got {
+                        let step = u.framer.feed(chunk[pos..n], mut u.line_buf)
+                        match step {
+                            .Line { consumed } => {
+                                let line_b: [u8] = u.line_buf.view_of()
+                                let done: bool = stdio_handle_line(
+                                    mut w,
+                                    line_b,
+                                    id,
+                                    u.slug.clone(),
+                                    mut logs,
+                                    mut u.stderr_ring,
+                                    u.secrets.view_of(),
+                                )
+                                u.line_buf.clear()
+                                if done {
+                                    w.got = true
+                                    break
+                                }
+                                if consumed == 0u64 { break }
+                                pos += consumed
+                            },
+                            .TooLong { consumed } => {
+                                let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                                logs.push(now_ms, "warn", u.slug.clone(), "stdout overlong line discarded", u.secrets.view_of())
+                                if consumed == 0u64 { break }
+                                pos += consumed
+                            },
+                            .NeedMore => break,
+                        }
+                    }
+                }
+            },
+            .Err { error: e } => {
+                if !is_timeout_error(e) {
+                    w.dead = true
+                    w.transport_error = "stdout read failed: ${e}"
+                    break
+                }
+            },
+        }
+        poll_tick += 1u64
+        if poll_tick % 4u64 == 0u64 {
+            let wait_res: Result<Option<std.sys.Exit>, std.sys.IoError> = try {
+                Result.Ok { value: std.sys.IoChild.try_wait(mut u.child)? }
+            } catch { std.sys.IoError { .. } => Result.Ok { value: Option.None {} } }
+            match wait_res {
+                .Ok { value: ex_opt } => match ex_opt {
+                    .Some { value: ex } => {
+                        w.dead = true
+                        w.exit_code = exit_value(ex)
+                        w.transport_error = "child exited code ${w.exit_code}"
+                        break
+                    },
+                    .None => (),
+                },
+                .Err { .. } => (),
+            }
+        }
+        if std.sys.Clock.now() >= deadline {
+            w.timed_out = true
+            w.transport_error = "rpc timeout after ${use_ms}ms"
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    let _final_drain: u64 = stdio_drain_stderr(mut u)
+    w
+}
+
+/// Sends one JSON-RPC request; `body_json` is the JSON params object (e.g. `"{}"`).
+/// Returns the raw `result` JSON on success or a classified error string on failure.
+pub fn stdio_send_request(
+    mut u: StdioUpstream,
+    method: str,
+    body_json: str,
+    timeout_ms: u64,
+    mut logs: LogRing,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    let w: RpcWait = stdio_rpc_exchange(mut u, method, body_json, timeout_ms, mut logs)
+    if w.got && !w.is_error {
+        return Result.Ok { value: w.result_json.clone() }
+    }
+    Result.Err { error: rpc_wait_error_message(w) }
+}
+
+priv fn stdio_discover(mut u: StdioUpstream, method: str, timeout_ms: u64, mut logs: LogRing) -> Result<str, str>
+    needs { std.sys.Process, std.sys.Clock } {
+    let w: RpcWait = stdio_rpc_exchange(mut u, method.clone(), "{}", timeout_ms, mut logs)
+    if w.got && !w.is_error {
+        return Result.Ok { value: w.result_json.clone() }
+    }
+    if w.got && w.is_error && w.err_code == bexec.proto.ERR_METHOD_NOT_FOUND {
+        return Result.Ok { value: "" }
+    }
+    Result.Err { error: rpc_wait_error_message(w) }
+}
+
+priv fn is_fatal_stdio_error(msg: str) -> bool {
+    msg.starts_with("timeout:")
+        || msg.starts_with("transport:")
+        || msg.starts_with("protocol:")
+        || msg.starts_with("header_mismatch:")
+}
+
+/// Spawns a STDIO upstream child, probes the protocol era, performs full discovery,
+/// and returns the live upstream handle plus its catalog.
+pub fn stdio_spawn_and_discover(
+    cfg: bexec.config.ServerConfig,
+    secrets: Vec<(str, str)>,
+    timeout_ms: u64,
+    mut logs: LogRing,
+) -> Result<(StdioUpstream, DiscoveredCatalog), str>
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env } {
+    let slug: str = cfg.slug.clone()
+    let startup_ms: u64 = if timeout_ms > 0u64 {
+        timeout_ms
+    } else if cfg.startup_timeout_ms > 0u64 {
+        cfg.startup_timeout_ms
+    } else {
+        STDIO_DEFAULT_STARTUP_MS
+    }
+    let secret_values: Vec<str> = Vec.with_capacity<str>(secrets.len())
+    for i in 0..secrets.len() {
+        secret_values.push(secrets[i].1.clone())
+    }
+    let spawned: SpawnedStdio = spawn_stdio_child(cfg, secrets)
+    let SpawnedStdio { child: child_opt, error: spawn_error } = spawned
+    let child: std.sys.IoChild = match child_opt {
+        .Some { value: c } => c,
+        .None => return Result.Err { error: spawn_error.clone() },
+    }
+    let pgid: u32 = child.pid()
+    let framer_res = bexec.proto.LineFramer.new()
+    let framer = match framer_res {
+        .Ok { value: f } => f,
+        .Err { .. } => {
+            let _code: i64 = shutdown_child(move child, pgid)
+            return Result.Err { error: "protocol: line framer init failed" }
+        },
+    }
+    let u: StdioUpstream = StdioUpstream {
+        child: move child,
+        framer: move framer,
+        era: bexec.proto.Era.Legacy,
+        version: bexec.proto.ProtoVersion.latest_legacy(),
+        stderr_ring: StderrRing.new(),
+        next_id: 1u64,
+        pgid: pgid,
+        slug: slug.clone(),
+        secrets: secret_values,
+        out_buf: std.bytes.Bytes.new(),
+        err_buf: std.bytes.Bytes.new(),
+        line_buf: std.bytes.Bytes.new(),
+    }
+    let prefer_modern: bool = cfg.protocol is bexec.config.ProtocolPref.Modern2026
+    let force_legacy: bool = cfg.protocol is bexec.config.ProtocolPref.Legacy
+    let probe_ms: u64 = if startup_ms > PROBE_TIMEOUT_NS / 1_000_000u64 {
+        PROBE_TIMEOUT_NS / 1_000_000u64
+    } else {
+        startup_ms
+    }
+    let init_result: str = ""
+    let modern_ok: bool = false
+    if !force_legacy {
+        let w_disc: RpcWait = stdio_rpc_exchange(
+            mut u,
+            "server/discover",
+            build_modern_discover_params(),
+            probe_ms,
+            mut logs,
+        )
+        if w_disc.got && !w_disc.is_error {
+            modern_ok = true
+            init_result = w_disc.result_json.clone()
+        } else if w_disc.dead {
+            let dead_msg: str = "transport: ${w_disc.transport_error}"
+            let _code: i64 = stdio_shutdown(move u)
+            return Result.Err { error: dead_msg }
+        } else if prefer_modern && w_disc.timed_out {
+            let _code: i64 = stdio_shutdown(move u)
+            return Result.Err { error: "timeout: server/discover timed out" }
+        } else if prefer_modern && w_disc.got && w_disc.is_error {
+            let err_msg: str = "rpc_error ${w_disc.err_code}: ${w_disc.err_object_json}"
+            let _code: i64 = stdio_shutdown(move u)
+            return Result.Err { error: err_msg }
+        }
+    }
+    let has_skills: bool = false
+    if modern_ok {
+        u.era = bexec.proto.Era.Modern
+        u.version = bexec.proto.ProtoVersion.latest()
+        match catalog_parse_protocol_version(init_result) {
+            .Some { value: pv } => {
+                if pv.era() is bexec.proto.Era.Modern {
+                    u.version = pv
+                }
+            },
+            .None => (),
+        }
+        has_skills = catalog_has_skills(init_result)
+    } else {
+        u.era = bexec.proto.Era.Legacy
+        u.version = bexec.proto.ProtoVersion.latest_legacy()
+        let init_params: str = build_initialize_params(u.version.to_str())
+        let w_init: RpcWait = stdio_rpc_exchange(
+            mut u,
+            "initialize",
+            init_params,
+            startup_ms,
+            mut logs,
+        )
+        if !(w_init.got && !w_init.is_error) {
+            let err_msg: str = rpc_wait_error_message(w_init)
+            let _code: i64 = stdio_shutdown(move u)
+            return Result.Err { error: err_msg }
+        }
+        init_result = w_init.result_json.clone()
+        match catalog_parse_protocol_version(init_result) {
+            .Some { value: pv2 } => {
+                u.version = pv2
+                u.era = pv2.era()
+            },
+            .None => (),
+        }
+        has_skills = catalog_has_skills(init_result)
+        let note: str = build_notification("notifications/initialized", "{}")
+        let _ = stdio_send_notification(mut u, note)
+    }
+    let discovery_ms: u64 = startup_ms
+    let tools_json: str = ""
+    let prompts_json: str = ""
+    let resources_json: str = ""
+    let templates_json: str = ""
+    let skills_json: str = ""
+    match stdio_discover(mut u, "tools/list", discovery_ms, mut logs) {
+        .Ok { value: r } => tools_json = r.clone(),
+        .Err { error: msg } => {
+            if is_fatal_stdio_error(msg.clone()) {
+                let fatal: str = msg.clone()
+                let _code: i64 = stdio_shutdown(move u)
+                return Result.Err { error: fatal }
+            }
+            let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+            logs.push(now_ms, "warn", slug.clone(), "tools/list failed: ${msg}", u.secrets.view_of())
+            tools_json = discovery_empty_for("tools/list")
+        },
+    }
+    match stdio_discover(mut u, "prompts/list", discovery_ms, mut logs) {
+        .Ok { value: r } => prompts_json = r.clone(),
+        .Err { error: msg } => {
+            if is_fatal_stdio_error(msg.clone()) {
+                let fatal: str = msg.clone()
+                let _code: i64 = stdio_shutdown(move u)
+                return Result.Err { error: fatal }
+            }
+            let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+            logs.push(now_ms, "warn", slug.clone(), "prompts/list failed: ${msg}", u.secrets.view_of())
+            prompts_json = discovery_empty_for("prompts/list")
+        },
+    }
+    match stdio_discover(mut u, "resources/list", discovery_ms, mut logs) {
+        .Ok { value: r } => resources_json = r.clone(),
+        .Err { error: msg } => {
+            if is_fatal_stdio_error(msg.clone()) {
+                let fatal: str = msg.clone()
+                let _code: i64 = stdio_shutdown(move u)
+                return Result.Err { error: fatal }
+            }
+            let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+            logs.push(now_ms, "warn", slug.clone(), "resources/list failed: ${msg}", u.secrets.view_of())
+            resources_json = discovery_empty_for("resources/list")
+        },
+    }
+    match stdio_discover(mut u, "resources/templates/list", discovery_ms, mut logs) {
+        .Ok { value: r } => templates_json = r.clone(),
+        .Err { error: msg } => {
+            if is_fatal_stdio_error(msg.clone()) {
+                let fatal: str = msg.clone()
+                let _code: i64 = stdio_shutdown(move u)
+                return Result.Err { error: fatal }
+            }
+            let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+            logs.push(now_ms, "warn", slug.clone(), "resources/templates/list failed: ${msg}", u.secrets.view_of())
+            templates_json = discovery_empty_for("resources/templates/list")
+        },
+    }
+    if has_skills {
+        match stdio_discover(mut u, "skills/list", discovery_ms, mut logs) {
+            .Ok { value: r } => skills_json = r.clone(),
+            .Err { error: msg } => {
+                if is_fatal_stdio_error(msg.clone()) {
+                    let fatal: str = msg.clone()
+                    let _code: i64 = stdio_shutdown(move u)
+                    return Result.Err { error: fatal }
+                }
+                let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                logs.push(now_ms, "warn", slug.clone(), "skills/list failed: ${msg}", u.secrets.view_of())
+                skills_json = discovery_empty_for("skills/list")
+            },
+        }
+    }
+    let catalog: DiscoveredCatalog = catalog_from_results(
+        u.era,
+        u.version,
+        slug.clone(),
+        init_result,
+        tools_json,
+        prompts_json,
+        resources_json,
+        templates_json,
+        skills_json,
+        has_skills,
+    )
+    Result.Ok { value: (u, catalog) }
+}
+
+/// Consumes the upstream handle and performs bounded process-group teardown.
+/// Returns the exit code, negative signal, or -9 after abort.
+pub fn stdio_shutdown(move u: StdioUpstream) -> i64
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let StdioUpstream { child, pgid, .. } = move u
+    shutdown_child(move child, pgid)
+}

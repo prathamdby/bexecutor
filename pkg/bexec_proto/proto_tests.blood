@@ -1,0 +1,735 @@
+namespace bexec.proto
+
+priv fn bstr(raw: [u8]) -> str {
+    std.text.from_utf8_slice(raw) ?? ""
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    std.bytes.cmp(a, b) == .Equal
+}
+
+priv fn scan_err(src: [u8], want: ScanError) -> bool {
+    let r: Result<FrameMeta, ScanError> = try {
+        .Ok(scan_frame(src)?)
+    } catch {
+        e => .Err(e),
+    }
+    match r {
+        .Err(e) => e == want,
+        .Ok(_) => false,
+    }
+}
+
+priv fn push_filler(mut out: std.bytes.Bytes, total: u64) {
+    let chunk = "0123456789\\n\\\"\\\\abcdefghijklmnopqrstuvwxyz"
+    let at: u64 = 0u64
+    while at + chunk.len <= total {
+        out.push_str(chunk)
+        at += chunk.len
+    }
+    while at < total {
+        out.push_byte('a')
+        at += 1u64
+    }
+}
+
+priv fn route(
+    server: str,
+    raw_name: str,
+    public_name: str,
+    raw_json: str,
+) -> RouteEntry {
+    RouteEntry {
+        server: server.clone(),
+        raw_name: raw_name.clone(),
+        public_name: public_name.clone(),
+        raw_json: raw_json.clone(),
+        schema_hash: schema_hash(raw_json),
+    }
+}
+
+priv fn item(server: str, raw_name: str, public_name: str, raw_json: str) -> CatalogItem {
+    CatalogItem {
+        server: server.clone(),
+        raw_name: raw_name.clone(),
+        public_name: public_name.clone(),
+        raw_json: raw_json.clone(),
+        schema_hash: schema_hash(raw_json),
+    }
+}
+
+test "versions parse, stringify, era, latest and error constants" {
+    assert ProtoVersion.V2024_11_05.to_str() == "2024-11-05"
+    assert ProtoVersion.V2025_03_26.to_str() == "2025-03-26"
+    assert ProtoVersion.V2025_06_18.to_str() == "2025-06-18"
+    assert ProtoVersion.V2025_11_25.to_str() == "2025-11-25"
+    assert ProtoVersion.V2026_07_28.to_str() == "2026-07-28"
+    assert ProtoVersion.parse("2024-11-05") == .Some(.V2024_11_05)
+    assert ProtoVersion.parse("2025-03-26") == .Some(.V2025_03_26)
+    assert ProtoVersion.parse("2025-06-18") == .Some(.V2025_06_18)
+    assert ProtoVersion.parse("2025-11-25") == .Some(.V2025_11_25)
+    assert ProtoVersion.parse("2026-07-28") == .Some(.V2026_07_28)
+    assert ProtoVersion.parse("2099-01-01") is .None
+    assert ProtoVersion.V2024_11_05.era() is .Legacy
+    assert ProtoVersion.V2025_11_25.era() is .Legacy
+    assert ProtoVersion.V2026_07_28.era() is .Modern
+    assert ProtoVersion.latest() == .V2026_07_28
+    assert ProtoVersion.latest_legacy() == .V2025_11_25
+    assert SUPPORTED_VERSIONS_JSON == "[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\",\"2024-11-05\"]"
+    assert ERR_PARSE_ERROR == -32700 && ERR_INVALID_REQUEST == -32600
+    assert ERR_METHOD_NOT_FOUND == -32601 && ERR_INVALID_PARAMS == -32602
+    assert ERR_INTERNAL_ERROR == -32603
+    assert ERR_RESOURCE_NOT_FOUND == -32002
+    assert ERR_HEADER_MISMATCH == -32020
+    assert ERR_MISSING_REQUIRED_CLIENT_CAPABILITY == -32021
+    assert ERR_UNSUPPORTED_PROTOCOL_VERSION == -32022
+}
+
+test "scan_frame extracts out-of-order spans and classifies request/notification/response" {
+    let src = "{\"params\":{\"_meta\":{\"progressToken\":\"pt-1\",\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"},\"requestState\":\"rs\",\"requestId\":\"req-1\",\"inputResponses\":{},\"uri\":\"file:///a\",\"name\":\"github__list_issues\"},\"method\":\"tools/call\",\"id\":1,\"jsonrpc\":\"2.0\"}"
+    let b: [u8] = src
+    let m: FrameMeta = scan_frame(b)?
+    assert m.kind is .Request && m.has_id && !m.id_is_str
+    assert bstr(span_bytes(b, m.id_span)) == "1"
+    assert decode_str_span(b, m.method_span)? == "tools/call"
+    assert decode_str_span(b, m.name_span)? == "github__list_issues"
+    assert decode_str_span(b, m.uri_span)? == "file:///a"
+    assert bstr(span_bytes(b, m.request_id_span)) == "\"req-1\""
+    assert decode_str_span(b, m.progress_token_span)? == "pt-1"
+    assert decode_str_span(b, m.protocol_version_span)? == "2026-07-28"
+    assert m.has_meta_protocol && m.has_input_responses
+    assert decode_str_span(b, m.request_state_span)? == "rs"
+    assert m.result_span.end == m.result_span.start
+    assert m.error_span.end == m.error_span.start
+
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":9007199254740995}}"
+    let nb: [u8] = note
+    let nm: FrameMeta = scan_frame(nb)?
+    assert nm.kind is .Notification && !nm.has_id
+    assert bstr(span_bytes(nb, nm.request_id_span)) == "9007199254740995"
+
+    let resp = "{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"content\":[]}}"
+    let rb: [u8] = resp
+    let rm: FrameMeta = scan_frame(rb)?
+    assert rm.kind is .Response && rm.has_id && rm.result_span.end > rm.result_span.start
+    assert bstr(span_bytes(rb, rm.id_span)) == "42"
+
+    let err = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32602,\"message\":\"bad\"}}"
+    let eb: [u8] = err
+    let em: FrameMeta = scan_frame(eb)?
+    assert em.kind is .ErrorResponse && em.error_span.end > em.error_span.start
+}
+
+test "duplicate keys including unicode-escaped duplicates are rejected" {
+    assert scan_err("\"hello\"", .NotObject)
+    assert scan_err("[{}]", .BatchNotAllowed)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\"} trailing", .TrailingData)
+    assert scan_err("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"x\"}", .BadJsonRpc)
+    assert scan_err("{\"id\":1,\"method\":\"x\"}", .BadJsonRpc)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":1}", .MissingMethodOrResult)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1,\"error\":{}}", .BadJsonRpc)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"x\"}", .DuplicateKey)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"method\":\"y\"}", .DuplicateKey)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\",\"params\":{},\"params\":{}}", .DuplicateKey)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":1,\"result\":2}", .DuplicateKey)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":1,\"\\u0069d\":2,\"method\":\"x\"}", .DuplicateKey)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"\\u006eame\":\"a\",\"name\":\"b\"}}", .DuplicateKey)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"a\",\"_meta\":{\"\\u0070rogressToken\":1,\"progressToken\":2}}}", .DuplicateKey)
+    let ok = "{\"jsonrpc\":\"2.0\",\"\\u0069d\":123,\"\\u006dethod\":\"tools/call\",\"\\u0070arams\":{}}"
+    let ob: [u8] = ok
+    let om: FrameMeta = scan_frame(ob)?
+    assert bstr(span_bytes(ob, om.id_span)) == "123"
+    assert decode_str_span(ob, om.method_span)? == "tools/call"
+}
+
+test "raw ids preserve >2^53 integers and escaped string tokens and reject invalid ids" {
+    let src = "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"tools/call\"}"
+    let b: [u8] = src
+    let m: FrameMeta = scan_frame(b)?
+    assert !m.id_is_str && bstr(span_bytes(b, m.id_span)) == "9007199254740993"
+
+    let huge = "{\"jsonrpc\":\"2.0\",\"id\":18446744073709551617,\"method\":\"tools/call\"}"
+    let hb: [u8] = huge
+    let hm: FrameMeta = scan_frame(hb)?
+    assert bstr(span_bytes(hb, hm.id_span)) == "18446744073709551617"
+
+    let neg = "{\"jsonrpc\":\"2.0\",\"id\":-9007199254740993,\"method\":\"tools/call\"}"
+    let nb: [u8] = neg
+    let nm: FrameMeta = scan_frame(nb)?
+    assert bstr(span_bytes(nb, nm.id_span)) == "-9007199254740993"
+
+    let sid = "{\"jsonrpc\":\"2.0\",\"id\":\"caf\\u00e9 \\/ \\\"q\\\"\",\"method\":\"tools/call\"}"
+    let sb: [u8] = sid
+    let sm: FrameMeta = scan_frame(sb)?
+    assert sm.id_is_str && bstr(span_bytes(sb, sm.id_span)) == "\"caf\\u00e9 \\/ \\\"q\\\"\""
+    assert decode_str_span(sb, sm.id_span)? == "café / \"q\""
+
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"x\"}", .InvalidId)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":1e3,\"method\":\"x\"}", .InvalidId)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"x\"}", .InvalidId)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"x\"}", .InvalidId)
+    assert scan_err("{\"jsonrpc\":\"2.0\",\"id\":\"\\ud800\",\"method\":\"x\"}", .BadJson)
+}
+
+test "Splicer rewrites ids and string fields preserving untouched bytes" {
+    let src = "{\"params\":{\"name\":\"github__list_issues\"},\"id\":9007199254740993,\"method\":\"tools/call\",\"jsonrpc\":\"2.0\"}"
+    let b: [u8] = src
+    let m: FrameMeta = scan_frame(b)?
+    let sp: Splicer = Splicer.new()
+    let out: str = sp.rewrite_id(b, m, [])?
+    assert out == "{\"params\":{\"name\":\"github__list_issues\"},\"id\":1,\"method\":\"tools/call\",\"jsonrpc\":\"2.0\"}"
+    assert sp.next_id == 2u64
+    let out2: str = sp.rewrite_id(b, m, [])?
+    assert out2 == "{\"params\":{\"name\":\"github__list_issues\"},\"id\":2,\"method\":\"tools/call\",\"jsonrpc\":\"2.0\"}"
+    let raw_id: [u8] = "\"abc\""
+    let out3: str = sp.rewrite_id(b, m, raw_id)?
+    assert out3 == "{\"params\":{\"name\":\"github__list_issues\"},\"id\":\"abc\",\"method\":\"tools/call\",\"jsonrpc\":\"2.0\"}"
+
+    let rr: str = sp.rewrite_id_and_str_field(b, m.id_span, [], m.name_span, "list_issues")?
+    assert rr == "{\"params\":{\"name\":\"list_issues\"},\"id\":3,\"method\":\"tools/call\",\"jsonrpc\":\"2.0\"}"
+
+    let src2 = "{\"id\":5,\"method\":\"prompts/get\",\"params\":{\"name\":\"sv__greet\"},\"jsonrpc\":\"2.0\"}"
+    let b2: [u8] = src2
+    let m2: FrameMeta = scan_frame(b2)?
+    let rid7: [u8] = "7"
+    let rr2: str = sp.rewrite_id_and_str_field(b2, m2.id_span, rid7, m2.name_span, "greet")?
+    assert rr2 == "{\"id\":7,\"method\":\"prompts/get\",\"params\":{\"name\":\"greet\"},\"jsonrpc\":\"2.0\"}"
+
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\"}"
+    let nb: [u8] = note
+    let nm: FrameMeta = scan_frame(nb)?
+    let same: str = sp.rewrite_id(nb, nm, [])?
+    assert same == note
+}
+
+test "2 MiB frame scan/splice roundtrip is exact and zero-alloc on reuse" {
+    let target: u64 = 2u64 * 1024u64 * 1024u64
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target + 64u64)
+    let header = "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"tools/call\",\"params\":{\"name\":\"github__list_issues\",\"arguments\":{\"blob\":\""
+    let suffix = "\"}}}"
+    payload.push_str(header)
+    push_filler(mut payload, target - header.len - suffix.len)
+    payload.push_str(suffix)
+    let b: [u8] = payload.view_of()
+    assert b.len == target
+    let m: FrameMeta = scan_frame(b)?
+    assert bstr(span_bytes(b, m.id_span)) == "9007199254740993"
+    assert decode_str_span(b, m.name_span)? == "github__list_issues"
+
+    let sp: Splicer = Splicer.new()
+    let rid42: [u8] = "42"
+    let warm: str = sp.rewrite_id_and_str_field(b, m.id_span, rid42, m.name_span, "list_issues")?
+    assert warm.len > target - 64u64
+    let alloc_before: u64 = std.perf.heap_allocs()
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let mm: FrameMeta = scan_frame(b)?
+        assert decode_str_span(b, mm.name_span)? == "github__list_issues"
+        i += 1u64
+    }
+    let alloc_after: u64 = std.perf.heap_allocs()
+    assert alloc_after == alloc_before
+    let rid99: [u8] = "99"
+    let final_out: str = sp.rewrite_id_and_str_field(b, m.id_span, rid99, m.name_span, "list_issues")?
+    assert final_out.starts_with("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/call\",\"params\":{\"name\":\"list_issues\"")
+}
+
+test "build_error_json and build_result_json validate id and payload" {
+    assert build_error_json("7", -32602, "bad \"x\"", .Some("{\"uri\":\"ui://a\"}")) == "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32602,\"message\":\"bad \\\"x\\\"\",\"data\":{\"uri\":\"ui://a\"}}}"
+    assert build_error_json("not-json", -32603, "oops", .None) == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"oops\"}}"
+    assert build_error_json("\"a\\u0062\"", -32020, "mismatch", .Some("{bad")) == "{\"jsonrpc\":\"2.0\",\"id\":\"a\\u0062\",\"error\":{\"code\":-32020,\"message\":\"mismatch\"}}"
+    assert build_result_json("9007199254740993", "{\"ok\":true}") == "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"result\":{\"ok\":true}}"
+    assert build_result_json("bad id", "{\"ok\":true}") == "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{\"ok\":true}}"
+    assert build_result_json("1", "not json") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null}"
+}
+
+test "unpack_legacy_batch accepts single object and bounded arrays" {
+    let single: Vec<str> = unpack_legacy_batch("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", 64u64)?
+    assert single.len() == 1u64
+    assert single.get_cloned(0u64) == .Some("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")
+    let batch: Vec<str> = unpack_legacy_batch("[{\"id\":1}, {\"id\":2}]", 2u64)?
+    assert batch.len() == 2u64
+    assert batch.get_cloned(0u64) == .Some("{\"id\":1}")
+    assert batch.get_cloned(1u64) == .Some("{\"id\":2}")
+    let r: Result<Vec<str>, ScanError> = try {
+        .Ok(unpack_legacy_batch("[{\"id\":1},{\"id\":2}]", 1u64)?)
+    } catch { e => .Err(e) }
+    match r {
+        .Err(e) => assert e is .BatchNotAllowed,
+        .Ok(_) => assert false,
+    }
+    let r2: Result<Vec<str>, ScanError> = try {
+        .Ok(unpack_legacy_batch("[1]", 64u64)?)
+    } catch { e => .Err(e) }
+    match r2 {
+        .Err(e) => assert e is .NotObject,
+        .Ok(_) => assert false,
+    }
+}
+
+test "LineFramer default cap and stray stdout helpers" {
+    let lf_res: Result<LineFramer, mcp.Error> = LineFramer.new()
+    let lf: LineFramer = match lf_res {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    assert lf.max_line_bytes() == 16_777_216u64
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n"
+    let step: mcp.LineFramer.Step = lf.feed(chunk, mut out)
+    match step {
+        .Line { consumed } => assert consumed == chunk.len,
+        _ => assert false,
+    }
+    assert bstr(out.view_of()) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}"
+    let small_res: Result<LineFramer, mcp.Error> = LineFramer.with_max(4u64)
+    let small: LineFramer = match small_res {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return }
+    }
+    let out2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let over: [u8] = "abcd\n"
+    let s2: mcp.LineFramer.Step = small.feed(over, mut out2)
+    match s2 {
+        .Line { .. } => assert true,
+        _ => assert false,
+    }
+    let overlong: [u8] = "abcde\n"
+    let s3: mcp.LineFramer.Step = small.feed(overlong, mut out2)
+    match s3 {
+        .TooLong { consumed } => assert consumed == 6u64,
+        _ => assert false,
+    }
+    assert is_json_stdout_line(chunk)
+    assert !is_json_stdout_line("hello world")
+    assert is_stray_stdout_line("hello world")
+    assert !is_stray_stdout_line("   \r\n")
+    assert stray_stdout_text("  log line  ") == .Some("log line")
+    assert stray_stdout_text("{\"ok\":true}") is .None
+}
+
+test "slug validation and prefix_name sanitization, cap, suffix, and determinism" {
+    assert is_valid_slug("github")
+    assert is_valid_slug("a")
+    assert is_valid_slug("srv-01")
+    assert is_valid_slug("0123456789abcdef")
+    assert !is_valid_slug("")
+    assert !is_valid_slug("Upper")
+    assert !is_valid_slug("-lead")
+    assert !is_valid_slug("bad_slug")
+    assert !is_valid_slug("a__b")
+    assert !is_valid_slug("a.b")
+    assert !is_valid_slug("0123456789abcdefg")
+
+    assert prefix_name("github", "list_issues", 44u64) == "github__list_issues"
+    let dotted: str = prefix_name("github", "a.b", 44u64)
+    let slashed: str = prefix_name("github", "a/b", 44u64)
+    assert dotted.len == 22u64
+    assert dotted.starts_with("github__a_b_")
+    assert dotted == prefix_name("github", "a.b", 44u64)
+    assert dotted != slashed
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    h.update("github")
+    let nul: [u8; 1] = [0u8; 1]
+    h.update(nul)
+    h.update("a.b")
+    let digest: [u8; 32] = h.finish()
+    let sfx: str = dotted[12u64..22u64]
+    let sb: [u8] = sfx
+    for i in 0..5u64 {
+        let b: u8 = digest[i]
+        let hi: u8 = if b >> 4u8 < 10u8 { 48u8 + (b >> 4u8) } else { 87u8 + (b >> 4u8) }
+        let lo: u8 = if b & 0x0fu8 < 10u8 { 48u8 + (b & 0x0fu8) } else { 87u8 + (b & 0x0fu8) }
+        assert sb[i * 2u64] == hi && sb[i * 2u64 + 1u64] == lo
+    }
+    let exact44: str = prefix_name("s", "01234567890123456789012345678901234567890", 44u64)
+    assert exact44.len == 44u64 && exact44 == "s__01234567890123456789012345678901234567890"
+    let over: str = prefix_name("s", "012345678901234567890123456789012345678901", 44u64)
+    assert over.len == 44u64 && over != prefix_name("s", "012345678901234567890123456789012345678902", 44u64)
+    let long_a: str = prefix_name("github", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 44u64)
+    let long_b: str = prefix_name("github", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab", 44u64)
+    assert long_a.len == 44u64 && long_b.len == 44u64 && long_a != long_b
+    assert prefix_name("github", "x", 0u64) == ""
+}
+
+test "resource URI prefixing roundtrips ui, skill, and bexec+ schemes" {
+    let ui_pub: str = prefix_resource_uri("srv", "ui://dashboard/main")
+    assert ui_pub == "ui://srv/dashboard/main"
+    assert unprefix_resource_uri(ui_pub) == .Some(("srv", "ui://dashboard/main"))
+    let sk_pub: str = prefix_resource_uri("srv", "skill://code-review/SKILL.md")
+    assert sk_pub == "skill://srv/code-review/SKILL.md"
+    match unprefix_resource_uri(sk_pub) {
+        .Some(pair) => {
+            let (s, r) = pair
+            assert s == "srv" && r == "skill://code-review/SKILL.md"
+        },
+        .None => assert false,
+    }
+    let file_pub: str = prefix_resource_uri("srv", "file:///etc/hosts")
+    assert file_pub == "bexec+srv+file:///etc/hosts"
+    match unprefix_resource_uri(file_pub) {
+        .Some(pair) => {
+            let (s, r) = pair
+            assert s == "srv" && r == "file:///etc/hosts"
+        },
+        .None => assert false,
+    }
+    assert unprefix_resource_uri("ui://noslash") is .None
+    assert unprefix_resource_uri("ui:///empty") is .None
+    assert unprefix_resource_uri("bexec++x") is .None
+    assert unprefix_resource_uri("file:///plain") is .None
+}
+
+test "schema_hash ignores key order and non-schema fields but tracks input/output schema" {
+    let a = "{\"name\":\"a\",\"description\":\"one\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"z\":{\"type\":\"string\"},\"a\":{\"type\":\"integer\"}}}}"
+    let b = "{\"description\":\"two\",\"inputSchema\":{\"properties\":{\"a\":{\"type\":\"integer\"},\"z\":{\"type\":\"string\"}},\"type\":\"object\"},\"name\":\"b\"}"
+    let ha: str = schema_hash(a)
+    let hb: str = schema_hash(b)
+    assert ha == hb
+    assert ha.len == 64u64 && ha == tool_schema_hash(a)
+    let c = "{\"name\":\"a\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"z\":{\"type\":\"number\"},\"a\":{\"type\":\"integer\"}}}}"
+    assert schema_hash(c) != ha
+    let d = "{\"name\":\"a\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"z\":{\"type\":\"string\"},\"a\":{\"type\":\"integer\"}}},\"outputSchema\":{\"type\":\"object\"}}"
+    assert schema_hash(d) != ha
+    assert schema_hash("{\"x\":1}") != schema_hash("{\"x\":2}")
+    assert schema_hash("{bad").len == 64u64
+}
+
+test "CatalogSnapshot sorts deterministically, paginates, and encodes dual-era lists" {
+    let tools: Vec<CatalogItem> = Vec.with_capacity(3u64)
+    tools.push(item("srv", "z_tool", "srv__z_tool", "{\"name\":\"z_tool\",\"inputSchema\":{\"type\":\"object\"}}"))
+    tools.push(item("srv", "a_tool", "srv__a_tool", "{\"name\":\"a_tool\",\"inputSchema\":{\"type\":\"object\"}}"))
+    tools.push(item("srv", "m.tool", prefix_name("srv", "m.tool", 44u64), "{\"name\":\"m.tool\",\"inputSchema\":{\"type\":\"object\"}}"))
+    let prompts: Vec<CatalogItem> = Vec.with_capacity(1u64)
+    prompts.push(item("srv", "greet", "srv__greet", "{\"name\":\"greet\",\"arguments\":[]}"))
+    let snap: CatalogSnapshot = CatalogSnapshot.from_items(
+        tools,
+        prompts,
+        Vec.with_capacity(0u64),
+        Vec.with_capacity(0u64),
+        Vec.with_capacity(0u64),
+        7u64,
+        300000u64,
+        false,
+    )
+    assert snap.generation == 7u64 && snap.tools.len() == 3u64
+    match snap.tools.get_cloned(0u64) {
+        .Some(e) => assert e.public_name == "srv__a_tool",
+        .None => assert false,
+    }
+    match snap.resolve_tool("srv__z_tool") {
+        .Some(e) => assert e.server == "srv" && e.raw_name == "z_tool",
+        .None => assert false,
+    }
+    assert snap.resolve_tool("missing") is .None
+    assert snap.resolve_prompt("srv__greet").is_some()
+
+    let modern: str = snap.encode_tools_list(.Modern, .None, 2u64)
+    assert modern.starts_with("{\"resultType\":\"complete\",\"tools\":[")
+    assert modern.contains("\"nextCursor\":\"2\"")
+    assert modern.contains("\"ttlMs\":300000")
+    assert modern.contains("\"cacheScope\":\"public\"")
+    let page2: str = snap.encode_tools_list(.Modern, .Some("2"), 2u64)
+    assert !page2.contains("nextCursor")
+    assert page2.contains("\"cacheScope\":\"public\"")
+    let legacy: str = snap.encode_tools_list(.Legacy, .None, 2u64)
+    assert legacy.starts_with("{\"tools\":[")
+    assert !legacy.contains("resultType") && !legacy.contains("ttlMs") && !legacy.contains("cacheScope")
+    let prompts_modern: str = snap.encode_prompts_list(.Modern, .None, 0u64)
+    assert prompts_modern.contains("\"prompts\":[") && prompts_modern.contains("\"name\":\"srv__greet\"")
+
+    let private_snap: CatalogSnapshot = CatalogSnapshot.from_items(
+        Vec.with_capacity(0u64),
+        Vec.with_capacity(0u64),
+        Vec.with_capacity(0u64),
+        Vec.with_capacity(0u64),
+        Vec.with_capacity(0u64),
+        1u64,
+        0u64,
+        true,
+    )
+    assert private_snap.encode_tools_list(.Modern, .None, 0u64).contains("\"cacheScope\":\"private\"")
+    assert private_snap.encode_tools_list(.Modern, .None, 0u64).contains("\"ttlMs\":0")
+}
+
+test "CatalogSnapshot disambiguates collisions deterministically and namespaces URIs/skills" {
+    let tools: Vec<CatalogItem> = Vec.with_capacity(3u64)
+    tools.push(item("s1", "run", "dup__name", "{\"name\":\"run\",\"description\":\"1\",\"inputSchema\":{}}"))
+    tools.push(item("s2", "run", "dup__name", "{\"name\":\"run\",\"description\":\"2\",\"inputSchema\":{}}"))
+    tools.push(item("s3", "run", "dup__name", "{\"name\":\"run\",\"description\":\"3\",\"inputSchema\":{}}"))
+    let resources: Vec<CatalogItem> = Vec.with_capacity(2u64)
+    resources.push(item("srv", "file:///a", prefix_resource_uri("srv", "file:///a"), "{\"uri\":\"file:///a\",\"name\":\"a\"}"))
+    resources.push(item("srv", "ui://board", prefix_resource_uri("srv", "ui://board"), "{\"uri\":\"ui://board\",\"name\":\"board\"}"))
+    let templates: Vec<CatalogItem> = Vec.with_capacity(1u64)
+    templates.push(item("srv", "file:///{path}", prefix_resource_uri("srv", "file:///{path}"), "{\"uriTemplate\":\"file:///{path}\",\"name\":\"files\"}"))
+    let skills: Vec<CatalogItem> = Vec.with_capacity(1u64)
+    skills.push(item("srv", "skill://code/SKILL.md", prefix_resource_uri("srv", "skill://code/SKILL.md"), "{\"uri\":\"skill://code/SKILL.md\",\"frontmatter\":{\"name\":\"code\"},\"resources\":[{\"uri\":\"skill://code/SKILL.md\",\"digest\":\"sha256:a\",\"size\":1},{\"uri\":\"skill://code/ref.txt\",\"digest\":\"sha256:b\",\"size\":2}]}"))
+    let snap: CatalogSnapshot = CatalogSnapshot.from_items(
+        tools,
+        Vec.with_capacity(0u64),
+        resources,
+        templates,
+        skills,
+        1u64,
+        100u64,
+        false,
+    )
+    assert snap.tools.len() == 3u64
+    let n0: str = match snap.tools.get_cloned(0u64) { .Some(e) => e.public_name, .None => "" }
+    let n1: str = match snap.tools.get_cloned(1u64) { .Some(e) => e.public_name, .None => "" }
+    let n2: str = match snap.tools.get_cloned(2u64) { .Some(e) => e.public_name, .None => "" }
+    assert n0 != n1 && n1 != n2 && n0 != n2
+    assert snap.resolve_tool(n0).is_some() && snap.resolve_tool(n1).is_some() && snap.resolve_tool(n2).is_some()
+
+    let rjson: str = snap.encode_resources_list(.Legacy, .None, 0u64)
+    assert rjson.contains("\"uri\":\"bexec+srv+file:///a\"")
+    assert rjson.contains("\"uri\":\"ui://srv/board\"")
+    let tjson: str = snap.encode_templates_list(.Legacy, .None, 0u64)
+    assert tjson.contains("\"uriTemplate\":\"bexec+srv+file:///{path}\"")
+    let sjson: str = snap.encode_skills_list(.Modern, .None, 0u64)
+    assert sjson.contains("\"resultType\":\"complete\"")
+    assert sjson.contains("\"uri\":\"skill://srv/code/SKILL.md\"")
+    assert sjson.contains("\"uri\":\"skill://srv/code/ref.txt\"")
+    assert sjson.contains("\"ttlMs\":100")
+    assert snap.resolve_resource("ui://srv/board").is_some()
+    assert snap.resolve_template("bexec+srv+file:///{path}").is_some()
+    assert snap.resolve_skill("skill://srv/code/SKILL.md").is_some()
+}
+
+test "bridge initialize/discover results advertise dual-era capabilities" {
+    let init24: str = build_initialize_result(.V2024_11_05, "bexec", "1.0.0", "hello", false)
+    assert init24.contains("\"protocolVersion\":\"2024-11-05\"")
+    assert init24.contains("\"tools\":{\"listChanged\":true}")
+    assert init24.contains("\"resources\":{\"subscribe\":true,\"listChanged\":true}")
+    assert init24.contains("\"prompts\":{\"listChanged\":true}")
+    assert init24.contains("\"serverInfo\":{\"name\":\"bexec\",\"version\":\"1.0.0\"}")
+    assert init24.contains("\"instructions\":\"hello\"")
+    assert !init24.contains("io.modelcontextprotocol/skills")
+    let init26: str = build_initialize_result(.V2026_07_28, "bexec", "1.0.0", "", true)
+    assert init26.contains("\"protocolVersion\":\"2026-07-28\"")
+    assert init26.contains("\"extensions\":{\"io.modelcontextprotocol/skills\":{}}")
+    assert !init26.contains("\"instructions\"")
+    let init25: str = build_initialize_result(.V2025_11_25, "bexec", "1.0.0", "", true)
+    assert init25.contains("\"experimental\":{\"io.modelcontextprotocol/skills\":{}}")
+
+    let disc: str = build_discover_result("bexec", "2.0.0", "use me", 5000u64, true, true)
+    assert disc.contains("\"resultType\":\"complete\"")
+    assert disc.contains("\"supportedVersions\":[\"2026-07-28\",\"2025-11-25\"")
+    assert disc.contains("\"extensions\":{\"io.modelcontextprotocol/skills\":{}}")
+    assert disc.contains("\"instructions\":\"use me\"")
+    assert disc.contains("\"ttlMs\":5000")
+    assert disc.contains("\"cacheScope\":\"private\"")
+    assert disc.contains("\"io.modelcontextprotocol/serverInfo\":{\"name\":\"bexec\",\"version\":\"2.0.0\"}")
+}
+
+test "translate_result_for_era strips legacy fields and injects modern metadata" {
+    let raw = "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"_meta\":{\"custom\":1,\"io.modelcontextprotocol/serverInfo\":{\"name\":\"old\"}},\"resultType\":\"complete\",\"ttlMs\":5,\"cacheScope\":\"public\"}"
+    let legacy: str = translate_result_for_era(raw, .Legacy, .V2025_11_25, "bexec", "1.0.0", true, 1000u64, false)
+    assert !legacy.contains("resultType") && !legacy.contains("ttlMs") && !legacy.contains("cacheScope")
+    assert !legacy.contains("io.modelcontextprotocol/serverInfo")
+    assert legacy.contains("\"_meta\":{\"custom\":1}")
+    let modern: str = translate_result_for_era(raw, .Modern, .V2026_07_28, "bexec", "1.0.0", true, 60000u64, true)
+    assert modern.contains("\"resultType\":\"complete\"")
+    assert modern.contains("\"ttlMs\":60000")
+    assert modern.contains("\"cacheScope\":\"private\"")
+    assert modern.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"")
+    assert modern.contains("\"io.modelcontextprotocol/clientCapabilities\":{}")
+    assert modern.contains("\"io.modelcontextprotocol/serverInfo\":{\"name\":\"bexec\",\"version\":\"1.0.0\"}")
+    assert modern.contains("\"custom\":1")
+    let uncached: str = translate_result_for_era("{\"content\":[]}", .Modern, .V2026_07_28, "bexec", "1.0.0", false, 10u64, false)
+    assert uncached.contains("\"resultType\":\"complete\"")
+    assert !uncached.contains("ttlMs") && !uncached.contains("cacheScope")
+    let stripped: str = translate_result_for_era("{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"x\",\"custom\":2},\"resultType\":\"complete\"}", .Legacy, .V2024_11_05, "bexec", "1.0.0", false, 0u64, false)
+    assert !stripped.contains("protocolVersion") && stripped.contains("\"custom\":2")
+}
+
+test "SEP-2164 error translation and SEP-2243 header encoding and validation" {
+    assert translate_error_code("resources/read", -32002, .Modern) == -32602
+    assert translate_error_code("resources/read", -32602, .Legacy) == -32002
+    assert translate_error_code("resources/read", -32002, .Legacy) == -32002
+    assert translate_error_code("resources/read", -32602, .Modern) == -32602
+    assert translate_error_code("tools/call", -32002, .Modern) == -32002
+    assert translate_error_code("initialize", -32022, .Legacy) == -32602
+    assert translate_error_code("server/discover", -32602, .Modern) == -32022
+    assert translate_error_code("tools/call", -32602, .Modern) == -32602
+    assert translate_error_code("tools/call", -32020, .Legacy) == -32020
+
+    assert encode_sep2243_header_value("us-west1") == "us-west1"
+    assert encode_sep2243_header_value("") == ""
+    assert encode_sep2243_header_value("Hello, 世界") == "=?base64?SGVsbG8sIOS4lueVjA==?="
+    assert encode_sep2243_header_value(" padded ") == "=?base64?IHBhZGRlZCA=?="
+    assert encode_sep2243_header_value("line1\nline2") == "=?base64?bGluZTEKbGluZTI=?="
+    assert encode_sep2243_header_value("=?base64?literal?=") == "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?="
+    assert encode_sep2243_header_value("plain/token=ok") == "plain/token=ok"
+
+    assert validate_x_mcp_header_name("Region")
+    assert validate_x_mcp_header_name("X-Custom_1")
+    assert validate_x_mcp_header_name("a!#$%&'*+-.^_`|~9")
+    assert !validate_x_mcp_header_name("")
+    assert !validate_x_mcp_header_name("bad name")
+    assert !validate_x_mcp_header_name("bad:name")
+    assert !validate_x_mcp_header_name("bad\r\nname")
+}
+
+test "extract_x_mcp_headers follows properties chains and rejects invalid schemas" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"region\":{\"type\":\"string\",\"x-mcp-header\":\"Region\"},\"opts\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"x-mcp-header\":\"Limit\"},\"flag\":{\"type\":\"boolean\",\"x-mcp-header\":\"Flag\"}}},\"ignored\":{\"type\":\"string\"}}}"
+    let args = "{\"region\":\"us-west1\",\"opts\":{\"limit\":42,\"flag\":true}}"
+    let hs: Vec<(str, str)> = extract_x_mcp_headers(schema, args)
+    assert hs.len() == 3u64
+    assert hs.get_cloned(0u64) == .Some(("Region", "us-west1"))
+    assert hs.get_cloned(1u64) == .Some(("Limit", "42"))
+    assert hs.get_cloned(2u64) == .Some(("Flag", "true"))
+    let hs2: Vec<(str, str)> = extract_x_mcp_headers(schema, "{\"region\":\"Hello, 世界\",\"opts\":{\"flag\":false}}")
+    assert hs2.len() == 2u64
+    assert hs2.get_cloned(0u64) == .Some(("Region", "=?base64?SGVsbG8sIOS4lueVjA==?="))
+    assert hs2.get_cloned(1u64) == .Some(("Flag", "false"))
+    let hs_null: Vec<(str, str)> = extract_x_mcp_headers(schema, "{\"region\":null,\"opts\":{}}")
+    assert hs_null.len() == 0u64
+    let hs_big: Vec<(str, str)> = extract_x_mcp_headers("{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\",\"x-mcp-header\":\"N\"}}}", "{\"n\":9007199254740993}")
+    assert hs_big.len() == 0u64
+    let dup = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"X-Region\"},\"b\":{\"type\":\"string\",\"x-mcp-header\":\"x-region\"}}}"
+    assert extract_x_mcp_headers(dup, "{\"a\":\"x\",\"b\":\"y\"}").len() == 0u64
+    let bad_name = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"x-mcp-header\":\"bad name\"}}}"
+    assert extract_x_mcp_headers(bad_name, "{\"a\":\"x\"}").len() == 0u64
+    let bad_type = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"number\",\"x-mcp-header\":\"A\"}}}"
+    assert extract_x_mcp_headers(bad_type, "{\"a\":1}").len() == 0u64
+    let bad_place = "{\"type\":\"object\",\"properties\":{\"arr\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"x-mcp-header\":\"A\"}}}}"
+    assert extract_x_mcp_headers(bad_place, "{\"arr\":[\"x\"]}").len() == 0u64
+}
+
+test "rewrite_uris_in_json prefixes resource, resource_link, and _meta.ui.resourceUri idempotently" {
+    let raw = "{\"content\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a\",\"text\":\"x\"}},{\"type\":\"resource_link\",\"uri\":\"ui://board/main\",\"name\":\"b\"},{\"type\":\"text\",\"text\":\"uri=foo\"}],\"_meta\":{\"ui\":{\"resourceUri\":\"ui://board/main\"}}}"
+    let out: str = rewrite_uris_in_json(raw, "srv")
+    assert out.contains("\"uri\":\"bexec+srv+file:///a\"")
+    assert out.contains("\"uri\":\"ui://srv/board/main\"")
+    assert out.contains("\"_meta\":{\"ui\":{\"resourceUri\":\"ui://srv/board/main\"}}")
+    assert out.contains("\"text\":\"uri=foo\"")
+    let again: str = rewrite_uris_in_json(out, "srv")
+    assert again == out
+}
+
+test "MRTR requestState seals, verifies, enforces conn, period, and tamper detection" {
+    let key: [u8] = "0123456789abcdef0123456789abcdef"
+    let tok: str = seal_request_state(key, 99u64, "srv", "tools/call", "srv__tool", 3u64, 2000u64, "{\"step\":2}")
+    assert tok.len > 20u64
+    let unsealed: Option<SealedState> = unseal_request_state(key, tok, 1999u64, 99u64)
+    match unsealed {
+        .Some(st) => {
+            assert st.conn_id == 99u64 && st.server == "srv"
+            assert st.method == "tools/call" && st.public_name == "srv__tool"
+            assert st.upstream_gen == 3u64 && st.expires_at_s == 2000u64
+            assert st.upstream_state == "{\"step\":2}"
+        },
+        .None => assert false,
+    }
+    assert unseal_request_state(key, tok, 2000u64, 99u64) is .None
+    assert unseal_request_state(key, tok, 2001u64, 99u64) is .None
+    assert unseal_request_state(key, tok, 100u64, 100u64) is .None
+    let wrong_key: [u8] = "abcdef0123456789abcdef0123456789"
+    assert unseal_request_state(wrong_key, tok, 100u64, 99u64) is .None
+    let tampered: str = "x${tok}"
+    assert unseal_request_state(key, tampered, 100u64, 99u64) is .None
+    let dot: u64 = 0u64
+    let mut_dot: u64 = 0u64
+    let tb: [u8] = tok
+    for i in 0..tb.len {
+        if tb[i] == '.' { mut_dot = i }
+    }
+    let _ = dot
+    let sig_prefix: str = tok[0..mut_dot].clone()
+    let sig_tail: str = tok[mut_dot + 3u64..tb.len].clone()
+    let sig_bad: str = "${sig_prefix}.00${sig_tail}"
+    assert unseal_request_state(key, sig_bad, 100u64, 99u64) is .None
+    assert unseal_request_state(key, "nodot", 100u64, 99u64) is .None
+}
+
+test "SubHub unions filters, fans out with per-subscriber subscriptionId, and translates legacy subscribe" {
+    let hub: SubHub = SubHub.new()
+    let f1: SubFilter = SubFilter {
+        tools_list_changed: true,
+        prompts_list_changed: false,
+        resources_list_changed: true,
+        resource_uris: [],
+    }
+    let f2: SubFilter = SubFilter {
+        tools_list_changed: false,
+        prompts_list_changed: true,
+        resources_list_changed: false,
+        resource_uris: ["bexec+srv+file:///b", "bexec+srv+file:///a"],
+    }
+    hub.subscribe(1u64, "sub-1", f1)
+    hub.subscribe(2u64, "sub-2", f2)
+    hub.legacy_subscribe(3u64, "legacy-3", "bexec+srv+file:///a")
+    assert hub.len() == 3u64
+    let u: SubFilter = hub.union_filter()
+    assert u.tools_list_changed && u.prompts_list_changed && u.resources_list_changed
+    assert u.resource_uris.len() == 2u64
+    assert u.resource_uris.get_cloned(0u64) == .Some("bexec+srv+file:///a")
+    assert u.resource_uris.get_cloned(1u64) == .Some("bexec+srv+file:///b")
+
+    let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\",\"params\":{\"_meta\":{\"custom\":1}}}"
+    let fan: Vec<(u64, str)> = hub.fanout_tools_changed(note)
+    assert fan.len() == 1u64
+    match fan.get_cloned(0u64) {
+        .Some(pair) => {
+            let (conn, json) = pair
+            assert conn == 1u64
+            assert json.contains("\"custom\":1")
+            assert json.contains("\"io.modelcontextprotocol/subscriptionId\":\"sub-1\"")
+        },
+        .None => assert false,
+    }
+    let resource_note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":\"bexec+srv+file:///a\"}}"
+    let rfan: Vec<(u64, str)> = hub.fanout_resource_updated(resource_note, "bexec+srv+file:///a")
+    assert rfan.len() == 3u64
+    let pfan: Vec<(u64, str)> = hub.fanout_prompts_changed("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/prompts/list_changed\"}")
+    assert pfan.len() == 1u64
+    assert hub.legacy_unsubscribe(3u64, "legacy-3", "bexec+srv+file:///a")
+    assert hub.len() == 2u64
+    assert hub.unsubscribe(2u64, "sub-2")
+    assert hub.len() == 1u64
+    assert hub.remove_connection(1u64) == 1u64
+    assert hub.len() == 0u64
+    let empty: SubFilter = SubFilter.empty()
+    assert !empty.tools_list_changed && empty.resource_uris.len() == 0u64
+    let all: SubFilter = SubFilter.all()
+    assert all.tools_list_changed && all.prompts_list_changed && all.resources_list_changed
+    assert stamp_notification_subscription("{\"jsonrpc\":\"2.0\",\"method\":\"x\"}", "s9").contains("subscriptionId\":\"s9\"")
+}
+
+test "ProgressMap isolates connections and routes original raw tokens" {
+    let pm: ProgressMap = ProgressMap.new()
+    let t1: u64 = pm.register(10u64, "\"alpha\"")
+    let t2: u64 = pm.register(20u64, "\"alpha\"")
+    let t3: u64 = pm.register(10u64, "7")
+    assert t1 == 1u64 && t2 == 2u64 && t3 == 3u64
+    assert pm.len() == 3u64
+    assert pm.lookup(t1) == .Some((10u64, "\"alpha\""))
+    assert pm.route_for_connection(t1, 10u64) == .Some("\"alpha\"")
+    assert pm.route_for_connection(t1, 20u64) is .None
+    assert pm.route_for_connection(t2, 20u64) == .Some("\"alpha\"")
+    assert pm.route_for_connection(t3, 10u64) == .Some("7")
+    assert pm.route_for_connection(999u64, 10u64) is .None
+    assert pm.remove(t2)
+    assert pm.lookup(t2) is .None
+    assert !pm.remove(t2)
+    assert pm.remove_connection(10u64) == 2u64
+    assert pm.len() == 0u64
+}
+
+test "task IDs namespace and unnamespace preserving slashes" {
+    let tid: str = namespace_task_id("github", "task-123")
+    assert tid == "tasks/github/task-123"
+    assert unnamespace_task_id(tid) == .Some(("github", "task-123"))
+    let nested: str = namespace_task_id("srv", "a/b/c")
+    match unnamespace_task_id(nested) {
+        .Some(pair) => {
+            let (srv, rest) = pair
+            assert srv == "srv" && rest == "a/b/c"
+        },
+        .None => assert false,
+    }
+    assert unnamespace_task_id("task/github/x") is .None
+    assert unnamespace_task_id("tasks//x") is .None
+    assert unnamespace_task_id("tasks/srv/") == .Some(("srv", ""))
+}

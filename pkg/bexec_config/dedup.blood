@@ -1,0 +1,707 @@
+// Semantic server deduplication and canonical upstream fingerprinting.
+namespace bexec.config
+
+pub struct DedupServer {
+    pub canonical_slug: str
+    pub aliases: Vec<str>
+    pub fingerprint: str
+    pub config: ServerConfig,
+}
+
+pub struct DedupResult {
+    pub servers: Vec<DedupServer>,
+    pub warnings: Vec<ConfigWarning>,
+    pub duplicates_collapsed: u64,
+}
+
+priv struct UrlCanon {
+    canon: str,
+    had_fragment: bool,
+}
+
+priv fn dedup_any_to_str(b: [u8]) -> str {
+    std.text.from_utf8_slice(b) ?? ""
+}
+
+
+priv fn dedup_sort_pairs(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let sorted: Vec<(str, str)> = Vec.with_capacity(pairs.len())
+    for i in 0..pairs.len() {
+        let key: str = pairs[i].0.clone()
+        let val: str = pairs[i].1.clone()
+        sorted.push((key, val))
+        let pos: u64 = sorted.len() - 1u64
+        let j: u64 = pos
+        while j > 0u64 {
+            let cur_k: str = sorted[j].0.clone()
+            let cur_v: str = sorted[j].1.clone()
+            let prev_k: str = sorted[j - 1u64].0.clone()
+            let prev_v: str = sorted[j - 1u64].1.clone()
+            let ck: std.Ordering = std.bytes.cmp(cur_k, prev_k)
+            let swap: bool = if ck is .Less {
+                true
+            } else if ck is .Greater {
+                false
+            } else {
+                let cv: std.Ordering = std.bytes.cmp(cur_v, prev_v)
+                cv is .Less
+            }
+            if !swap {
+                break
+            }
+            sorted.set(j, (prev_k, prev_v)) ?? ()
+            sorted.set(j - 1u64, (cur_k, cur_v)) ?? ()
+            j -= 1u64
+        }
+    }
+    sorted
+}
+
+priv fn dedup_split_long_eq(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        let a: str = args[i].clone()
+        let b: [u8] = a
+        if b.len > 3u64 && b[0u64] == '-' && b[1u64] == '-' {
+            let eq: u64 = b.len
+            for k in 2..b.len {
+                if b[k] == '=' {
+                    eq = k
+                    break
+                }
+            }
+            if eq < b.len {
+                out.push(dedup_any_to_str(b[0..eq]))
+                out.push(dedup_any_to_str(b[eq + 1u64..b.len]))
+                continue
+            }
+        }
+        out.push(a)
+    }
+    out
+}
+
+/// Finds the version separator '@' in a uv-style package spec, returning its index.
+/// Scoped names such as @scope/pkg have only a leading '@' and no version separator.
+priv fn dedup_uv_version_at(spec: str) -> Option<u64> {
+    let b: [u8] = spec
+    if b.len == 0u64 {
+        return .None
+    }
+    // Any existing '==' means the spec already carries a pinned version.
+    for i in 0..b.len {
+        if b[i] == '=' && i + 1u64 < b.len && b[i + 1u64] == '=' {
+            return .None
+        }
+    }
+    let idx: u64 = b.len
+    let found: bool = false
+    for i in 0..b.len {
+        if b[i] == '@' && i > 0u64 {
+            idx = i
+            found = true
+        }
+    }
+    if found { .Some { value: idx } } else { .None }
+}
+
+priv fn dedup_uv_eq_spec(spec: str) -> str {
+    match dedup_uv_version_at(spec) {
+        .Some { value: at } => {
+            let b: [u8] = spec
+            let out: str = dedup_any_to_str(b[0..at])
+            out.push("==")
+            out.push(dedup_any_to_str(b[at + 1u64..b.len]))
+            out
+        },
+        .None => spec.clone(),
+    }
+}
+
+priv fn dedup_uv_arg_takes_value(arg: str) -> bool {
+    arg == "--from"
+        || arg == "--with"
+        || arg == "--python"
+        || arg == "-p"
+        || arg == "--index-url"
+        || arg == "--extra-index-url"
+        || arg == "--index"
+        || arg == "--default-index"
+        || arg == "--constraints"
+        || arg == "-c"
+        || arg == "--override"
+        || arg == "--env-file"
+        || arg == "--directory"
+        || arg == "--project"
+        || arg == "--cache-dir"
+        || arg == "--config-file"
+        || arg == "--python-platform"
+        || arg == "--exclude-newer"
+        || arg == "--resolution"
+        || arg == "--prerelease"
+        || arg == "--link-mode"
+        || arg == "--keyring-provider"
+        || arg == "--color"
+        || arg == "--refresh-package"
+        || arg == "--no-build-package"
+        || arg == "--index-strategy"
+        || arg == "--reinstall-package"
+        || arg == "--upgrade-package"
+        || arg == "--build-constraints"
+}
+
+priv fn dedup_npx_canon(args: Vec<str>) -> Vec<str> {
+    let split: Vec<str> = dedup_split_long_eq(args)
+    let out: Vec<str> = Vec.with_capacity(split.len())
+    for i in 0..split.len() {
+        let a: str = split[i].clone()
+        if a == "-y" || a == "--yes" {
+            continue
+        }
+        if a == "-p" {
+            out.push("--package")
+            continue
+        }
+        let b: [u8] = a
+        if b.len > 3u64 && b[0u64] == '-' && b[1u64] == 'p' && b[2u64] == '=' {
+            out.push("--package")
+            out.push(dedup_any_to_str(b[3u64..b.len]))
+            continue
+        }
+        out.push(a)
+    }
+    out
+}
+
+priv fn dedup_uvx_canon(args: Vec<str>) -> Vec<str> {
+    let split: Vec<str> = dedup_split_long_eq(args)
+    let has_from: bool = dedup_args_contains(split, "--from")
+    let out: Vec<str> = Vec.with_capacity(split.len() + 3u64)
+    let i: u64 = 0u64
+    let transformed: bool = false
+    while i < split.len() {
+        let a: str = split[i].clone()
+        if a == "--from" || a == "--with" {
+            out.push(a.clone())
+            if i + 1u64 < split.len() {
+                let next: str = split[i + 1u64].clone()
+                if a == "--from" && !has_from {
+                    // unreachable: has_from true when --from present
+                }
+                if a == "--from" {
+                    out.push(dedup_uv_eq_spec(next))
+                } else {
+                    out.push(next)
+                }
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            continue
+        }
+        if a.len > 0u64 {
+            let ab: [u8] = a
+            if ab[0u64] == '-' {
+                out.push(a.clone())
+                if dedup_uv_arg_takes_value(a) && i + 1u64 < split.len() {
+                    let next: str = split[i + 1u64].clone()
+                    if a == "--with" || a == "--from" {
+                        out.push(dedup_uv_eq_spec(next))
+                    } else {
+                        out.push(next)
+                    }
+                    i += 2u64
+                    continue
+                }
+                i += 1u64
+                continue
+            }
+        }
+        if !has_from && !transformed && dedup_uv_version_at(a) is .Some { value: at } {
+            let ab: [u8] = a
+            let name: str = dedup_any_to_str(ab[0..at])
+            let spec_eq: str = dedup_uv_eq_spec(a)
+            out.push("--from")
+            out.push(spec_eq)
+            out.push(name)
+            transformed = true
+            i += 1u64
+            continue
+        }
+        out.push(a)
+        i += 1u64
+    }
+    out
+}
+
+priv fn dedup_args_contains(args: Vec<str>, needle: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == needle { return true }
+    }
+    false
+}
+
+priv fn dedup_canonical_launcher(command: str, args: Vec<str>) -> (str, Vec<str>) {
+    let cmd: str = command.clone()
+    let mut_args: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        mut_args.push(args[i].clone())
+    }
+    if cmd == "npm" && mut_args.len() >= 1u64 && mut_args[0] == "exec" {
+        let rest: Vec<str> = Vec.with_capacity(mut_args.len())
+        for i in 1..mut_args.len() {
+            rest.push(mut_args[i].clone())
+        }
+        let dropped: Vec<str> = Vec.with_capacity(rest.len())
+        let started: bool = false
+        for i in 0..rest.len() {
+            let a: str = rest[i].clone()
+            if !started && (a == "-y" || a == "--yes" || a == "--") {
+                continue
+            }
+            dropped.push(a)
+        }
+        return ("npx", dedup_npx_canon(dropped))
+    }
+    if cmd == "uv" && mut_args.len() >= 2u64 && mut_args[0] == "tool" && mut_args[1] == "run" {
+        let rest: Vec<str> = Vec.with_capacity(mut_args.len())
+        for i in 2..mut_args.len() {
+            rest.push(mut_args[i].clone())
+        }
+        return ("uvx", dedup_uvx_canon(rest))
+    }
+    if cmd == "npx" {
+        return (cmd, dedup_npx_canon(mut_args))
+    }
+    if cmd == "uvx" {
+        return (cmd, dedup_uvx_canon(mut_args))
+    }
+    (cmd, mut_args)
+}
+
+// ── URL canonicalization ──────────────────────────────────────────────────────────────────
+
+priv fn dedup_parse_port(b: [u8], from: u64, to: u64) -> (str, bool) {
+    // Returns normalized port digits and whether any digits were present.
+    if from >= to {
+        return ("", false)
+    }
+    for i in from..to {
+        if b[i] < '0' || b[i] > '9' {
+            return ("", false)
+        }
+    }
+    let start: u64 = from
+    while start + 1u64 < to && b[start] == '0' {
+        start += 1u64
+    }
+    (dedup_any_to_str(b[start..to]), true)
+}
+
+priv fn dedup_url_canon(raw_url: str, drop_trailing_slash: bool) -> UrlCanon {
+    let b: [u8] = raw_url
+    let n: u64 = b.len
+    let sep: u64 = n
+    if n >= 3u64 {
+        for i in 1..n - 2u64 {
+            if b[i] == ':' && b[i + 1u64] == '/' && b[i + 2u64] == '/' {
+                sep = i
+                break
+            }
+        }
+    }
+    if sep == n {
+        return UrlCanon { canon: raw_url.clone(), had_fragment: false }
+    }
+    let scheme: str = std.text.lower(dedup_any_to_str(b[0..sep]))
+    let rest_start: u64 = sep + 3u64
+    let frag_pos: u64 = n
+    let query_pos: u64 = n
+    for i in rest_start..n {
+        if b[i] == '#' && frag_pos == n {
+            frag_pos = i
+        }
+        if b[i] == '?' && query_pos == n && frag_pos == n {
+            query_pos = i
+        }
+    }
+    let had_fragment: bool = frag_pos < n
+    let content_end: u64 = if frag_pos < n { frag_pos } else { n }
+    let path_end: u64 = if query_pos < n { query_pos } else { content_end }
+    let slash_pos: u64 = path_end
+    for i in rest_start..path_end {
+        if b[i] == '/' {
+            slash_pos = i
+            break
+        }
+    }
+    let auth_start: u64 = rest_start
+    let auth_end: u64 = slash_pos
+    let path_start: u64 = slash_pos
+
+    // Authority: optional userinfo@, then host[:port]
+    let host_start: u64 = auth_start
+    let mut_userinfo_end: u64 = auth_start
+    let mut_has_userinfo: bool = false
+    for i in auth_start..auth_end {
+        if b[i] == '@' {
+            mut_userinfo_end = i + 1u64
+            mut_has_userinfo = true
+        }
+    }
+    if mut_has_userinfo {
+        host_start = mut_userinfo_end
+    }
+    let host_end: u64 = auth_end
+    let mut_port_from: u64 = auth_end
+    let mut_port_to: u64 = auth_end
+    let mut_has_port: bool = false
+    if host_start < host_end && b[host_start] == '[' {
+        let mut_close: u64 = host_end
+        for i in host_start..host_end {
+            if b[i] == ']' {
+                mut_close = i
+                break
+            }
+        }
+        if mut_close < host_end && mut_close + 1u64 < host_end && b[mut_close + 1u64] == ':' {
+            mut_port_from = mut_close + 2u64
+            mut_port_to = host_end
+            mut_has_port = true
+        }
+    } else {
+        for i in host_start..host_end {
+            if b[i] == ':' {
+                mut_port_from = i + 1u64
+                mut_port_to = host_end
+                mut_has_port = true
+            }
+        }
+    }
+    let mut_host_end: u64 = host_end
+    if mut_has_port {
+        mut_host_end = mut_port_from - 1u64
+    }
+    let host_raw: str = dedup_any_to_str(b[host_start..mut_host_end])
+    let host: str = std.text.lower(host_raw)
+    let out_auth: str = ""
+    if mut_has_userinfo {
+        out_auth.push(dedup_any_to_str(b[auth_start..mut_userinfo_end]))
+    }
+    out_auth.push(host)
+    if mut_has_port {
+        let port_res: (str, bool) = dedup_parse_port(b, mut_port_from, mut_port_to)
+        let port_s: str = port_res.0
+        let numeric: bool = port_res.1
+        if numeric {
+            let is_default: bool = (scheme == "http" && port_s == "80") || (scheme == "https" && port_s == "443")
+            if !is_default {
+                out_auth.push(":")
+                out_auth.push(port_s)
+            }
+        } else {
+            // Preserve an explicit non-numeric port text verbatim to avoid collapsing distinct hosts.
+            let raw_port: str = dedup_any_to_str(b[mut_port_from..mut_port_to])
+            if raw_port.len > 0u64 {
+                out_auth.push(":")
+                out_auth.push(raw_port)
+            }
+        }
+    }
+
+    let mut_path_end: u64 = path_end
+    if drop_trailing_slash && mut_path_end > path_start && b[mut_path_end - 1u64] == '/' {
+        mut_path_end -= 1u64
+    }
+    let out: str = ""
+    out.push(scheme)
+    out.push(":")
+    out.push("/")
+    out.push("/")
+    out.push(out_auth)
+    out.push(dedup_any_to_str(b[path_start..mut_path_end]))
+    if query_pos < n && query_pos < content_end {
+        out.push(dedup_any_to_str(b[query_pos..content_end]))
+    }
+    UrlCanon { canon: out, had_fragment: had_fragment }
+}
+
+// ── Canonical JSON fingerprint ────────────────────────────────────────────────────────────
+
+priv fn dedup_push_json_pairs(mut out: std.bytes.Bytes, pairs: Vec<(str, str)>) {
+    out.push_byte('{')
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, pairs[i].0.clone())
+        out.push_byte(':')
+        std.json.push_str(mut out, pairs[i].1.clone())
+    }
+    out.push_byte('}')
+}
+
+priv fn dedup_push_json_array(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, items[i].clone())
+    }
+    out.push_byte(']')
+}
+
+priv fn dedup_canonical_json(s: ServerConfig, canon_url: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"args\":")
+    let (canon_cmd, canon_args) = dedup_canonical_launcher(s.command.clone(), s.args.clone())
+    dedup_push_json_array(mut out, canon_args)
+    out.push_str(",\"command\":")
+    std.json.push_str(mut out, canon_cmd)
+    out.push_str(",\"cwd\":")
+    std.json.push_str(mut out, s.cwd.clone())
+    out.push_str(",\"env\":")
+    dedup_push_json_pairs(mut out, dedup_sort_pairs(s.env.clone()))
+    out.push_str(",\"headers\":")
+    dedup_push_json_pairs(mut out, dedup_sort_pairs(s.headers.clone()))
+    out.push_str(",\"oauth\":")
+    match s.oauth.clone() {
+        .None => out.push_str("null"),
+        .Some { value: o } => {
+            out.push_str("{\"auth_server_metadata_url\":")
+            std.json.push_str(mut out, o.auth_server_metadata_url.clone())
+            out.push_str(",\"callback_port\":")
+            out.push_u64(o.callback_port.to_u64())
+            out.push_str(",\"client_id\":")
+            std.json.push_str(mut out, o.client_id.clone())
+            out.push_str(",\"redirect_host\":")
+            std.json.push_str(mut out, o.redirect_host.clone())
+            out.push_str(",\"scopes\":")
+            dedup_push_json_array(mut out, dedup_sort_pairs_strings(o.scopes.clone()))
+            out.push_byte('}')
+        },
+    }
+    out.push_str(",\"transport\":")
+    let tstr: str = match s.transport {
+        .Stdio => "stdio",
+        .Http => "http",
+        .Sse => "sse",
+    }
+    std.json.push_str(mut out, tstr)
+    out.push_str(",\"url\":")
+    std.json.push_str(mut out, canon_url)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn dedup_sort_pairs_strings(items: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let cur: str = items[i].clone()
+        sorted.push(cur)
+        let pos: u64 = sorted.len() - 1u64
+        let j: u64 = pos
+        while j > 0u64 {
+            let a: str = sorted[j].clone()
+            let b: str = sorted[j - 1u64].clone()
+            if !(std.bytes.cmp(a, b) is .Less) {
+                break
+            }
+            sorted.set(j, b) ?? ()
+            sorted.set(j - 1u64, a) ?? ()
+            j -= 1u64
+        }
+    }
+    sorted
+}
+
+priv fn dedup_hash_canonical(canon: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(canon.len() + 16u64)
+    buf.push_str("bexec.cfg.v1")
+    buf.push_byte(0u8)
+    buf.push_str(canon)
+    let data: [u8] = buf.view_of()
+    bexec.proto.sha256_hex(data)
+}
+
+priv struct FpResult {
+    fp: str,
+    slashless_fp: str,
+    had_fragment: bool,
+    is_url_transport: bool,
+}
+
+priv fn dedup_fp_full(s: ServerConfig) -> FpResult {
+    let mut_url: str = s.url.clone()
+    let mut_had_frag: bool = false
+    let mut_is_url: bool = false
+    if s.transport is .Http || s.transport is .Sse {
+        mut_is_url = true
+        let canon: UrlCanon = dedup_url_canon(s.url.clone(), false)
+        mut_url = canon.canon
+        mut_had_frag = canon.had_fragment
+    }
+    let canon: str = dedup_canonical_json(s.clone(), mut_url.clone())
+    let fp: str = dedup_hash_canonical(canon)
+
+    let mut_slash_fp: str = fp.clone()
+    if mut_is_url {
+        let slash_canon: UrlCanon = dedup_url_canon(s.url.clone(), true)
+        let slash_json: str = dedup_canonical_json(s.clone(), slash_canon.canon)
+        mut_slash_fp = dedup_hash_canonical(slash_json)
+    }
+    FpResult {
+        fp: fp,
+        slashless_fp: mut_slash_fp,
+        had_fragment: mut_had_frag,
+        is_url_transport: mut_is_url,
+    }
+}
+
+/// Computes the stable upstream identity fingerprint for a server definition.
+pub fn fingerprint_server(s: ServerConfig) -> str {
+    let info: FpResult = dedup_fp_full(s)
+    info.fp
+}
+
+// ── Deduplication ─────────────────────────────────────────────────────────────────────────
+
+priv fn dedup_add_warning(mut warnings: Vec<ConfigWarning>, code: str, server: str, message: str) {
+    warnings.push(ConfigWarning {
+        code: code.clone(),
+        server: server.clone(),
+        message: message.clone(),
+    })
+}
+
+priv fn dedup_find_slug(servers: Vec<DedupServer>, slug: str) -> Option<u64> {
+    for i in 0..servers.len() {
+        if servers[i].canonical_slug == slug {
+            return .Some { value: i }
+        }
+    }
+    .None
+}
+
+priv fn dedup_find_fp(servers: Vec<DedupServer>, fp: str) -> Option<u64> {
+    for i in 0..servers.len() {
+        if servers[i].fingerprint == fp {
+            return .Some { value: i }
+        }
+    }
+    .None
+}
+
+priv struct SlashEntry {
+    slash_fp: str,
+    fp: str,
+    slug: str,
+}
+
+priv fn dedup_find_slashless(entries: Vec<SlashEntry>, slash_fp: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if entries[i].slash_fp == slash_fp {
+            return .Some { value: i }
+        }
+    }
+    .None
+}
+
+priv fn dedup_alias_exists(aliases: Vec<str>, alias: str) -> bool {
+    for i in 0..aliases.len() {
+        if aliases[i] == alias { return true }
+    }
+    false
+}
+
+/// Collapses semantically identical servers and resolves duplicate slug conflicts.
+/// Input order is authoritative: later duplicate slugs override earlier definitions.
+pub fn deduplicate_servers(servers: Vec<ServerConfig>) -> DedupResult {
+    let out: Vec<DedupServer> = Vec.new<DedupServer>()
+    let warnings: Vec<ConfigWarning> = Vec.new<ConfigWarning>()
+    let slash_entries: Vec<SlashEntry> = Vec.new<SlashEntry>()
+    let mut_collapsed: u64 = 0u64
+
+    for i in 0..servers.len() {
+        let s: ServerConfig = servers[i].clone()
+        let info: FpResult = dedup_fp_full(s.clone())
+        if info.had_fragment {
+            dedup_add_warning(mut warnings, "W_URL_FRAGMENT", s.slug.clone(), "server ${s.slug}: URL fragment stripped for identity comparison")
+        }
+        if info.is_url_transport {
+            let slash_existing: Option<u64> = dedup_find_slashless(slash_entries.clone(), info.slashless_fp.clone())
+            match slash_existing {
+                .Some { value: idx } => {
+                    let other_fp: str = slash_entries[idx].fp.clone()
+                    if other_fp != info.fp {
+                        let other_slug: str = slash_entries[idx].slug.clone()
+                        dedup_add_warning(mut warnings, "W_URL_TRAILING_SLASH", s.slug.clone(), "server ${s.slug}: URL differs from ${other_slug} only by a trailing slash")
+                    }
+                },
+                .None => (),
+            }
+            slash_entries.push(SlashEntry {
+                slash_fp: info.slashless_fp.clone(),
+                fp: info.fp.clone(),
+                slug: s.slug.clone(),
+            })
+        }
+        match dedup_find_slug(out, s.slug.clone()) {
+            .Some { value: idx } => {
+                let existing_fp: str = out[idx].fingerprint.clone()
+                if existing_fp == info.fp {
+                    // Exact duplicate slug with identical identity: collapse silently.
+                    mut_collapsed += 1u64
+                    continue
+                }
+                // Same slug, different identity: last definition wins.
+                let removed: Option<DedupServer> = out.try_remove(idx)
+                let _ = removed
+                mut_collapsed += 1u64
+                dedup_add_warning(mut warnings, "W_DUP_NAME_CONFLICT", s.slug.clone(), "server ${s.slug}: duplicate slug with different identity; last definition wins")
+                out.push(DedupServer {
+                    canonical_slug: s.slug.clone(),
+                    aliases: Vec.new<str>(),
+                    fingerprint: info.fp.clone(),
+                    config: s.clone(),
+                })
+            },
+            .None => {
+                match dedup_find_fp(out, info.fp.clone()) {
+                    .Some { value: idx } => {
+                        let canonical: str = out[idx].canonical_slug.clone()
+                        let existing_aliases: Vec<str> = out[idx].aliases.clone()
+                        if !dedup_alias_exists(existing_aliases.clone(), s.slug.clone()) {
+                            let new_aliases: Vec<str> = Vec.with_capacity(existing_aliases.len() + 1u64)
+                            for k in 0..existing_aliases.len() {
+                                new_aliases.push(existing_aliases[k].clone())
+                            }
+                            new_aliases.push(s.slug.clone())
+                            let cfg_copy: ServerConfig = out[idx].config.clone()
+                            let fp_copy: str = out[idx].fingerprint.clone()
+                            let cs: str = out[idx].canonical_slug.clone()
+                            out.set(idx, DedupServer {
+                                canonical_slug: cs,
+                                aliases: new_aliases,
+                                fingerprint: fp_copy,
+                                config: cfg_copy,
+                            }) ?? ()
+                        }
+                        mut_collapsed += 1u64
+                        dedup_add_warning(mut warnings, "W_DUP_IDENTITY_ALIAS", s.slug.clone(), "server ${s.slug}: same upstream identity as ${canonical}; collapsed as alias")
+                    },
+                    .None => {
+                        out.push(DedupServer {
+                            canonical_slug: s.slug.clone(),
+                            aliases: Vec.new<str>(),
+                            fingerprint: info.fp.clone(),
+                            config: s.clone(),
+                        })
+                    },
+                }
+            },
+        }
+    }
+    DedupResult {
+        servers: out,
+        warnings: warnings,
+        duplicates_collapsed: mut_collapsed,
+    }
+}

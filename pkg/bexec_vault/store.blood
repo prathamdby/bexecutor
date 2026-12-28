@@ -1,0 +1,830 @@
+namespace bexec.vault
+
+priv const VAULT_FILE_NAME: str = "vault.bxv"
+priv const DEFAULT_KDF_M_KIB: u32 = 65536u32
+priv const DEFAULT_KDF_T: u32 = 3u32
+priv const DEFAULT_KDF_P: u32 = 1u32
+priv const SALT_BYTES: u64 = 16u64
+
+@derive(std.Eq, std.Show)
+pub enum VaultError {
+    Io(str),
+    Crypto(str),
+    BadTag,
+    Locked,
+    InvalidFormat,
+    Keyring(str),
+    NotFound,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum MasterKeySource {
+    OsKeyring,
+    LocalKeyFile,
+    Passphrase,
+}
+
+@derive(std.Json, std.Eq)
+pub struct OAuthGrant {
+    pub server: str,
+    pub issuer: str,
+    pub resource: str,
+    pub client_id: str,
+    pub access_token: str,
+    pub refresh_token: str,
+    pub expires_at_s: u64,
+    pub scopes: str,
+    pub generation: u64,
+}
+
+@derive(std.Json, std.Eq)
+pub struct ClientReg {
+    pub server: str,
+    pub issuer: str,
+    pub client_id: str,
+    pub client_secret: str,
+    pub redirect_uri: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct VaultMeta {
+    pub key_source: MasterKeySource,
+    pub locked: bool,
+    pub secret_count: u64,
+    pub oauth_count: u64,
+    pub generation: u64,
+    pub vault_path: str,
+}
+
+priv struct VaultPayload {
+    secrets: Vec<(str, str)>,
+    oauth_grants: Vec<OAuthGrant>,
+    client_regs: Vec<ClientReg>,
+}
+
+@derive(std.Json)
+priv struct SecretEntryWire {
+    name: str,
+    value: str,
+}
+
+@derive(std.Json)
+priv struct VaultPayloadWire {
+    secrets: Vec<SecretEntryWire>,
+    oauth_grants: Vec<OAuthGrant>,
+    client_regs: Vec<ClientReg>,
+}
+
+pub struct Vault {
+    path: str,
+    key: Option<std.crypto.Secret<Vec<u8>>>,
+    source: MasterKeySource,
+    mode: u8,
+    salt: Vec<u8>,
+    kdf_m: u32,
+    kdf_t: u32,
+    kdf_p: u32,
+    generation: u64,
+    payload: VaultPayload,
+    locked: bool,
+}
+
+priv fn empty_payload() -> VaultPayload {
+    VaultPayload {
+        secrets: Vec.new<(str, str)>(),
+        oauth_grants: Vec.new<OAuthGrant>(),
+        client_regs: Vec.new<ClientReg>(),
+    }
+}
+
+priv fn clone_grant(g: OAuthGrant) -> OAuthGrant {
+    OAuthGrant {
+        server: g.server.clone(),
+        issuer: g.issuer.clone(),
+        resource: g.resource.clone(),
+        client_id: g.client_id.clone(),
+        access_token: g.access_token.clone(),
+        refresh_token: g.refresh_token.clone(),
+        expires_at_s: g.expires_at_s,
+        scopes: g.scopes.clone(),
+        generation: g.generation,
+    }
+}
+
+priv fn clone_client_reg(r: ClientReg) -> ClientReg {
+    ClientReg {
+        server: r.server.clone(),
+        issuer: r.issuer.clone(),
+        client_id: r.client_id.clone(),
+        client_secret: r.client_secret.clone(),
+        redirect_uri: r.redirect_uri.clone(),
+    }
+}
+
+priv fn clone_payload(p: VaultPayload) -> VaultPayload {
+    let secrets: Vec<(str, str)> = Vec.with_capacity<(str, str)>(p.secrets.len())
+    for i in 0..p.secrets.len() {
+        secrets.push((p.secrets[i].0.clone(), p.secrets[i].1.clone()))
+    }
+    let grants: Vec<OAuthGrant> = Vec.with_capacity<OAuthGrant>(p.oauth_grants.len())
+    for i in 0..p.oauth_grants.len() {
+        grants.push(clone_grant(p.oauth_grants[i]))
+    }
+    let regs: Vec<ClientReg> = Vec.with_capacity<ClientReg>(p.client_regs.len())
+    for i in 0..p.client_regs.len() {
+        regs.push(clone_client_reg(p.client_regs[i]))
+    }
+    VaultPayload { secrets, oauth_grants: grants, client_regs: regs }
+}
+
+priv fn encode_payload(p: VaultPayload) -> str {
+    let secrets: Vec<SecretEntryWire> = Vec.with_capacity<SecretEntryWire>(p.secrets.len())
+    for i in 0..p.secrets.len() {
+        secrets.push(SecretEntryWire {
+            name: p.secrets[i].0.clone(),
+            value: p.secrets[i].1.clone(),
+        })
+    }
+    let grants: Vec<OAuthGrant> = Vec.with_capacity<OAuthGrant>(p.oauth_grants.len())
+    for i in 0..p.oauth_grants.len() {
+        grants.push(clone_grant(p.oauth_grants[i]))
+    }
+    let regs: Vec<ClientReg> = Vec.with_capacity<ClientReg>(p.client_regs.len())
+    for i in 0..p.client_regs.len() {
+        regs.push(clone_client_reg(p.client_regs[i]))
+    }
+    std.json.encode<VaultPayloadWire>(VaultPayloadWire {
+        secrets,
+        oauth_grants: grants,
+        client_regs: regs,
+    })
+}
+
+priv fn decode_payload(text: str) -> VaultPayload fails { VaultError } {
+    let wire: VaultPayloadWire = try {
+        std.json.decode<VaultPayloadWire>(text)?
+    } catch {
+        _ => fail VaultError.InvalidFormat,
+    }
+    let VaultPayloadWire { secrets: wire_secrets, oauth_grants, client_regs } = wire
+    let secrets: Vec<(str, str)> = Vec.with_capacity<(str, str)>(wire_secrets.len())
+    for i in 0..wire_secrets.len() {
+        secrets.push((wire_secrets[i].name.clone(), wire_secrets[i].value.clone()))
+    }
+    let grants: Vec<OAuthGrant> = Vec.with_capacity<OAuthGrant>(oauth_grants.len())
+    for i in 0..oauth_grants.len() {
+        grants.push(clone_grant(oauth_grants[i]))
+    }
+    let regs: Vec<ClientReg> = Vec.with_capacity<ClientReg>(client_regs.len())
+    for i in 0..client_regs.len() {
+        regs.push(clone_client_reg(client_regs[i]))
+    }
+    VaultPayload { secrets, oauth_grants: grants, client_regs: regs }
+}
+
+priv fn vault_path_in(state_dir: str) -> str {
+    std.path.join_in(std.path.host_flavor(), state_dir, VAULT_FILE_NAME)
+}
+
+priv fn random_salt() -> Vec<u8> needs { std.sys.Random } fails { VaultError } {
+    let salt: Vec<u8> = try {
+        std.sys.Random.bytes(SALT_BYTES)?
+    } catch {
+        _ => fail VaultError.Crypto("random source failed"),
+    }
+    if salt.len() != SALT_BYTES {
+        fail VaultError.Crypto("random salt length mismatch")
+    }
+    salt
+}
+
+priv fn read_vault_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { VaultError } {
+    try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail vault_io_error(e),
+    }
+}
+
+priv fn write_vault_file(
+    path: str,
+    key: [u8],
+    mode: u8,
+    salt: [u8],
+    m_kib: u32,
+    t: u32,
+    p: u32,
+    generation: u64,
+    plaintext: str,
+) -> () needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let bytes: Vec<u8> = seal_envelope(key, mode, salt, m_kib, t, p, generation, plaintext)?
+    write_private_file_bytes(path, bytes.view_of())?
+}
+
+priv fn write_initial_vault(
+    path: str,
+    key: [u8],
+    mode: u8,
+    salt: [u8],
+    m_kib: u32,
+    t: u32,
+    p: u32,
+) -> () needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let encoded: str = encode_payload(empty_payload())
+    write_vault_file(path, key, mode, salt, m_kib, t, p, 1u64, encoded)?
+}
+
+priv fn decrypt_envelope_payload(h: EnvelopeHeader, base_key: [u8]) -> VaultPayload fails { VaultError } {
+    let plain: str = decrypt_envelope(h, base_key)?
+    decode_payload(plain)?
+}
+
+priv fn create_raw_vault(
+    path: str,
+    move key: std.crypto.Secret<Vec<u8>>,
+    source: MasterKeySource,
+) -> Vault needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let salt_res: Result<Vec<u8>, VaultError> = try {
+        Result.Ok { value: random_salt()? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let salt: Vec<u8> = match salt_res {
+        Result.Ok { value: s } => s,
+        Result.Err { error } => {
+            std.crypto.Secret.wipe(move key)
+            fail error
+        },
+    }
+    let wrote: Result<(), VaultError> = try {
+        Result.Ok { value: write_initial_vault(path, key.expose_bytes(), ENVELOPE_MODE_RAW_MK, salt.view_of(), 0u32, 0u32, 0u32)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match wrote {
+        Result.Ok { .. } => (),
+        Result.Err { error } => {
+            std.crypto.Secret.wipe(move key)
+            fail error
+        },
+    }
+    Vault {
+        path: path.clone(),
+        key: Option.Some { value: key },
+        source,
+        mode: ENVELOPE_MODE_RAW_MK,
+        salt,
+        kdf_m: 0u32,
+        kdf_t: 0u32,
+        kdf_p: 0u32,
+        generation: 1u64,
+        payload: empty_payload(),
+        locked: false,
+    }
+}
+
+priv fn unlocked_existing_vault(
+    path: str,
+    parsed: EnvelopeHeader,
+    move key: std.crypto.Secret<Vec<u8>>,
+    source: MasterKeySource,
+) -> Vault fails { VaultError } {
+    let mode: u8 = parsed.mode
+    let generation: u64 = parsed.generation
+    let m_kib: u32 = parsed.m_kib
+    let t: u32 = parsed.t
+    let p: u32 = parsed.p
+    let salt: Vec<u8> = parsed.salt.clone()
+    let decrypted: Result<VaultPayload, VaultError> = try {
+        Result.Ok { value: decrypt_envelope_payload(parsed, key.expose_bytes())? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match decrypted {
+        Result.Ok { value: payload } => Vault {
+            path: path.clone(),
+            key: Option.Some { value: key },
+            source,
+            mode,
+            salt,
+            kdf_m: m_kib,
+            kdf_t: t,
+            kdf_p: p,
+            generation,
+            payload,
+            locked: false,
+        },
+        Result.Err { error } => {
+            std.crypto.Secret.wipe(move key)
+            fail error
+        },
+    }
+}
+
+priv fn locked_existing_vault(path: str, parsed: EnvelopeHeader) -> Vault {
+    Vault {
+        path: path.clone(),
+        key: Option.None {},
+        source: MasterKeySource.Passphrase,
+        mode: parsed.mode,
+        salt: parsed.salt.clone(),
+        kdf_m: parsed.m_kib,
+        kdf_t: parsed.t,
+        kdf_p: parsed.p,
+        generation: parsed.generation,
+        payload: empty_payload(),
+        locked: true,
+    }
+}
+
+priv fn take_key(mut v: Vault) -> std.crypto.Secret<Vec<u8>> fails { VaultError } {
+    if v.locked {
+        fail VaultError.Locked
+    }
+    let held: Option<std.crypto.Secret<Vec<u8>>> = std.mem.replace<Option<std.crypto.Secret<Vec<u8>>>>(
+        mut v.key,
+        Option.None {},
+    )
+    match held {
+        Option.Some { value: key } => key,
+        Option.None {} => fail VaultError.Locked,
+    }
+}
+
+priv fn put_key(mut v: Vault, move key: std.crypto.Secret<Vec<u8>>) {
+    let old: Option<std.crypto.Secret<Vec<u8>>> = std.mem.replace<Option<std.crypto.Secret<Vec<u8>>>>(
+        mut v.key,
+        Option.Some { value: key },
+    )
+    match old {
+        Option.Some { value: old_key } => std.crypto.Secret.wipe(move old_key),
+        Option.None {} => (),
+    }
+}
+
+priv fn persist_payload(mut v: Vault, move next_payload: VaultPayload)
+    needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    if v.locked {
+        fail VaultError.Locked
+    }
+    let next_gen: u64 = v.generation + 1u64
+    let encoded: str = encode_payload(clone_payload(next_payload))
+    let key: std.crypto.Secret<Vec<u8>> = take_key(mut v)?
+    let result: Result<(), VaultError> = try {
+        write_vault_file(
+            v.path,
+            key.expose_bytes(),
+            v.mode,
+            v.salt.view_of(),
+            v.kdf_m,
+            v.kdf_t,
+            v.kdf_p,
+            next_gen,
+            encoded,
+        )?
+    }
+    match result {
+        Result.Ok { .. } => {
+            put_key(mut v, move key)
+            v.generation = next_gen
+            v.payload = next_payload
+        },
+        Result.Err { error } => {
+            put_key(mut v, move key)
+            fail error
+        },
+    }
+}
+
+pub fn Vault.open(state_dir: str) -> Vault
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process }
+    fails { VaultError } {
+    ensure_private_dir(state_dir)?
+    let path: str = vault_path_in(state_dir)
+    if fs_exists(path)? {
+        let raw: Vec<u8> = read_vault_bytes(path)?
+        let parsed: EnvelopeHeader = parse_envelope(raw.view_of())?
+        if parsed.mode == ENVELOPE_MODE_PASSPHRASE {
+            return locked_existing_vault(path, parsed)
+        }
+        let acquired: (std.crypto.Secret<Vec<u8>>, MasterKeySource) = acquire_master_key(state_dir)?
+        let (key, source) = acquired
+        return unlocked_existing_vault(path, parsed, move key, source)?
+    }
+    let acquired: (std.crypto.Secret<Vec<u8>>, MasterKeySource) = acquire_master_key(state_dir)?
+    let (key, source) = acquired
+    create_raw_vault(path, move key, source)?
+}
+
+pub fn Vault.open_in_dir_file_only(state_dir: str) -> Vault
+    needs { std.sys.Fs, std.sys.Random }
+    fails { VaultError } {
+    ensure_private_dir(state_dir)?
+    let path: str = vault_path_in(state_dir)
+    if fs_exists(path)? {
+        let raw: Vec<u8> = read_vault_bytes(path)?
+        let parsed: EnvelopeHeader = parse_envelope(raw.view_of())?
+        if parsed.mode == ENVELOPE_MODE_PASSPHRASE {
+            return locked_existing_vault(path, parsed)
+        }
+        let key: std.crypto.Secret<Vec<u8>> = load_local_master_key(state_dir)?
+        return unlocked_existing_vault(path, parsed, move key, MasterKeySource.LocalKeyFile)?
+    }
+    let key: std.crypto.Secret<Vec<u8>> = load_local_master_key(state_dir)?
+    create_raw_vault(path, move key, MasterKeySource.LocalKeyFile)?
+}
+
+pub fn Vault.open_with_passphrase(state_dir: str, passphrase: str) -> Vault
+    needs { std.sys.Fs, std.sys.Random }
+    fails { VaultError } {
+    ensure_private_dir(state_dir)?
+    let path: str = vault_path_in(state_dir)
+    if fs_exists(path)? {
+        let raw: Vec<u8> = read_vault_bytes(path)?
+        let parsed: EnvelopeHeader = parse_envelope(raw.view_of())?
+        if parsed.mode != ENVELOPE_MODE_PASSPHRASE {
+            fail VaultError.InvalidFormat
+        }
+        let key: std.crypto.Secret<Vec<u8>> = derive_passphrase_key(
+            passphrase,
+            parsed.salt.view_of(),
+            parsed.m_kib,
+            parsed.t,
+            parsed.p,
+        )?
+        return unlocked_existing_vault(path, parsed, move key, MasterKeySource.Passphrase)?
+    }
+    let salt: Vec<u8> = random_salt()?
+    let key: std.crypto.Secret<Vec<u8>> = derive_passphrase_key(
+        passphrase,
+        salt.view_of(),
+        DEFAULT_KDF_M_KIB,
+        DEFAULT_KDF_T,
+        DEFAULT_KDF_P,
+    )?
+    let wrote: Result<(), VaultError> = try {
+        write_initial_vault(
+            path,
+            key.expose_bytes(),
+            ENVELOPE_MODE_PASSPHRASE,
+            salt.view_of(),
+            DEFAULT_KDF_M_KIB,
+            DEFAULT_KDF_T,
+            DEFAULT_KDF_P,
+        )?
+    }
+    match wrote {
+        Result.Ok { .. } => (),
+        Result.Err { error } => {
+            std.crypto.Secret.wipe(move key)
+            fail error
+        },
+    }
+    Vault {
+        path,
+        key: Option.Some { value: key },
+        source: MasterKeySource.Passphrase,
+        mode: ENVELOPE_MODE_PASSPHRASE,
+        salt,
+        kdf_m: DEFAULT_KDF_M_KIB,
+        kdf_t: DEFAULT_KDF_T,
+        kdf_p: DEFAULT_KDF_P,
+        generation: 1u64,
+        payload: empty_payload(),
+        locked: false,
+    }
+}
+
+pub fn Vault.unlock(mut v: Vault, passphrase: str) needs { std.sys.Fs } fails { VaultError } {
+    if !v.locked {
+        return ()
+    }
+    if v.mode != ENVELOPE_MODE_PASSPHRASE {
+        fail VaultError.InvalidFormat
+    }
+    let raw: Vec<u8> = read_vault_bytes(v.path)?
+    let parsed: EnvelopeHeader = parse_envelope(raw.view_of())?
+    if parsed.mode != ENVELOPE_MODE_PASSPHRASE {
+        fail VaultError.InvalidFormat
+    }
+    let new_key: std.crypto.Secret<Vec<u8>> = derive_passphrase_key(
+        passphrase,
+        parsed.salt.view_of(),
+        parsed.m_kib,
+        parsed.t,
+        parsed.p,
+    )?
+    let decrypted: Result<VaultPayload, VaultError> = try {
+        Result.Ok { value: decrypt_envelope_payload(parsed, new_key.expose_bytes())? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match decrypted {
+        Result.Ok { value: payload } => {
+            let metadata = parsed
+            let old: Option<std.crypto.Secret<Vec<u8>>> = std.mem.replace<Option<std.crypto.Secret<Vec<u8>>>>(
+                mut v.key,
+                Option.Some { value: new_key },
+            )
+            match old {
+                Option.Some { value: old_key } => std.crypto.Secret.wipe(move old_key),
+                Option.None {} => (),
+            }
+            v.mode = ENVELOPE_MODE_PASSPHRASE
+            v.salt = metadata.salt
+            v.kdf_m = metadata.m_kib
+            v.kdf_t = metadata.t
+            v.kdf_p = metadata.p
+            v.generation = metadata.generation
+            v.payload = payload
+            v.locked = false
+        },
+        Result.Err { error } => {
+            std.crypto.Secret.wipe(move new_key)
+            fail error
+        },
+    }
+}
+
+pub fn Vault.lock(mut v: Vault) {
+    if v.locked {
+        return ()
+    }
+    let held: Option<std.crypto.Secret<Vec<u8>>> = std.mem.replace<Option<std.crypto.Secret<Vec<u8>>>>(
+        mut v.key,
+        Option.None {},
+    )
+    match held {
+        Option.Some { value: key } => std.crypto.Secret.wipe(move key),
+        Option.None {} => (),
+    }
+    v.locked = true
+    v.payload = empty_payload()
+}
+
+pub fn Vault.set_passphrase(mut v: Vault, passphrase: str)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { VaultError } {
+    if v.locked {
+        fail VaultError.Locked
+    }
+    let salt: Vec<u8> = random_salt()?
+    let new_key: std.crypto.Secret<Vec<u8>> = derive_passphrase_key(
+        passphrase,
+        salt.view_of(),
+        DEFAULT_KDF_M_KIB,
+        DEFAULT_KDF_T,
+        DEFAULT_KDF_P,
+    )?
+    let next_gen: u64 = v.generation + 1u64
+    let encoded: str = encode_payload(clone_payload(v.payload))
+    let wrote: Result<(), VaultError> = try {
+        write_vault_file(
+            v.path,
+            new_key.expose_bytes(),
+            ENVELOPE_MODE_PASSPHRASE,
+            salt.view_of(),
+            DEFAULT_KDF_M_KIB,
+            DEFAULT_KDF_T,
+            DEFAULT_KDF_P,
+            next_gen,
+            encoded,
+        )?
+    }
+    match wrote {
+        Result.Ok { .. } => {
+            let old: Option<std.crypto.Secret<Vec<u8>>> = std.mem.replace<Option<std.crypto.Secret<Vec<u8>>>>(
+                mut v.key,
+                Option.Some { value: new_key },
+            )
+            match old {
+                Option.Some { value: old_key } => std.crypto.Secret.wipe(move old_key),
+                Option.None {} => (),
+            }
+            v.mode = ENVELOPE_MODE_PASSPHRASE
+            v.salt = salt
+            v.kdf_m = DEFAULT_KDF_M_KIB
+            v.kdf_t = DEFAULT_KDF_T
+            v.kdf_p = DEFAULT_KDF_P
+            v.source = MasterKeySource.Passphrase
+            v.generation = next_gen
+            v.locked = false
+        },
+        Result.Err { error } => {
+            std.crypto.Secret.wipe(move new_key)
+            fail error
+        },
+    }
+}
+
+pub fn Vault.set_secret(mut v: Vault, name: str, value: str)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { VaultError } {
+    if v.locked {
+        fail VaultError.Locked
+    }
+    let next: VaultPayload = clone_payload(v.payload)
+    let found: bool = false
+    for i in 0..next.secrets.len() {
+        if next.secrets[i].0 == name {
+            next.secrets[i] = (next.secrets[i].0.clone(), value.clone())
+            found = true
+        }
+    }
+    if !found {
+        next.secrets.push((name.clone(), value.clone()))
+    }
+    persist_payload(mut v, move next)?
+}
+
+pub fn Vault.get_secret(v: Vault, name: str) -> Option<str> {
+    if v.locked {
+        return Option.None {}
+    }
+    for i in 0..v.payload.secrets.len() {
+        if v.payload.secrets[i].0 == name {
+            return Option.Some { value: v.payload.secrets[i].1.clone() }
+        }
+    }
+    Option.None {}
+}
+
+pub fn Vault.remove_secret(mut v: Vault, name: str) -> bool
+    needs { std.sys.Fs, std.sys.Random }
+    fails { VaultError } {
+    if v.locked {
+        fail VaultError.Locked
+    }
+    let next: VaultPayload = clone_payload(v.payload)
+    let kept: Vec<(str, str)> = Vec.with_capacity<(str, str)>(next.secrets.len())
+    let removed: bool = false
+    for i in 0..next.secrets.len() {
+        if next.secrets[i].0 == name {
+            removed = true
+        } else {
+            kept.push((next.secrets[i].0.clone(), next.secrets[i].1.clone()))
+        }
+    }
+    if !removed {
+        return false
+    }
+    let new_payload: VaultPayload = VaultPayload {
+        secrets: kept,
+        oauth_grants: next.oauth_grants,
+        client_regs: next.client_regs,
+    }
+    persist_payload(mut v, move new_payload)?
+    true
+}
+
+pub fn Vault.list_secret_names(v: Vault) -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity<str>(v.payload.secrets.len())
+    if !v.locked {
+        for i in 0..v.payload.secrets.len() {
+            names.push(v.payload.secrets[i].0.clone())
+        }
+        names.sort()
+    }
+    names
+}
+
+pub fn Vault.put_oauth_grant(mut v: Vault, grant: OAuthGrant)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { VaultError } {
+    if v.locked {
+        fail VaultError.Locked
+    }
+    let next: VaultPayload = clone_payload(v.payload)
+    let stamped: OAuthGrant = clone_grant(grant)
+    stamped.generation = v.generation + 1u64
+    let found: bool = false
+    for i in 0..next.oauth_grants.len() {
+        if next.oauth_grants[i].server == stamped.server
+            && next.oauth_grants[i].issuer == stamped.issuer
+            && next.oauth_grants[i].resource == stamped.resource {
+            next.oauth_grants[i] = clone_grant(stamped)
+            found = true
+        }
+    }
+    if !found {
+        next.oauth_grants.push(clone_grant(stamped))
+    }
+    persist_payload(mut v, move next)?
+}
+
+pub fn Vault.get_oauth_grant(v: Vault, server: str, issuer: str, resource: str) -> Option<OAuthGrant> {
+    if v.locked {
+        return Option.None {}
+    }
+    for i in 0..v.payload.oauth_grants.len() {
+        let g: OAuthGrant = clone_grant(v.payload.oauth_grants[i])
+        if g.server == server && g.issuer == issuer && g.resource == resource {
+            return Option.Some { value: g }
+        }
+    }
+    Option.None {}
+}
+
+pub fn Vault.get_oauth_grant_for_server(v: Vault, server: str) -> Option<OAuthGrant> {
+    if v.locked {
+        return Option.None {}
+    }
+    let found: bool = false
+    let best_idx: u64 = 0u64
+    let best_gen: u64 = 0u64
+    for i in 0..v.payload.oauth_grants.len() {
+        if v.payload.oauth_grants[i].server == server {
+            if !found || v.payload.oauth_grants[i].generation > best_gen {
+                found = true
+                best_idx = i
+                best_gen = v.payload.oauth_grants[i].generation
+            }
+        }
+    }
+    if found {
+        Option.Some { value: clone_grant(v.payload.oauth_grants[best_idx]) }
+    } else {
+        Option.None {}
+    }
+}
+
+pub fn Vault.remove_oauth_grants(mut v: Vault, server: str) -> bool
+    needs { std.sys.Fs, std.sys.Random }
+    fails { VaultError } {
+    if v.locked {
+        fail VaultError.Locked
+    }
+    let next: VaultPayload = clone_payload(v.payload)
+    let kept: Vec<OAuthGrant> = Vec.with_capacity<OAuthGrant>(next.oauth_grants.len())
+    let removed: bool = false
+    for i in 0..next.oauth_grants.len() {
+        if next.oauth_grants[i].server == server {
+            removed = true
+        } else {
+            kept.push(clone_grant(next.oauth_grants[i]))
+        }
+    }
+    if !removed {
+        return false
+    }
+    let new_payload: VaultPayload = VaultPayload {
+        secrets: next.secrets,
+        oauth_grants: kept,
+        client_regs: next.client_regs,
+    }
+    persist_payload(mut v, move new_payload)?
+    true
+}
+
+pub fn Vault.put_client_reg(mut v: Vault, reg: ClientReg)
+    needs { std.sys.Fs, std.sys.Random }
+    fails { VaultError } {
+    if v.locked {
+        fail VaultError.Locked
+    }
+    let next: VaultPayload = clone_payload(v.payload)
+    let found: bool = false
+    for i in 0..next.client_regs.len() {
+        if next.client_regs[i].server == reg.server && next.client_regs[i].issuer == reg.issuer {
+            next.client_regs[i] = clone_client_reg(reg)
+            found = true
+        }
+    }
+    if !found {
+        next.client_regs.push(clone_client_reg(reg))
+    }
+    persist_payload(mut v, move next)?
+}
+
+pub fn Vault.get_client_reg(v: Vault, server: str, issuer: str) -> Option<ClientReg> {
+    if v.locked {
+        return Option.None {}
+    }
+    for i in 0..v.payload.client_regs.len() {
+        if v.payload.client_regs[i].server == server && v.payload.client_regs[i].issuer == issuer {
+            return Option.Some { value: clone_client_reg(v.payload.client_regs[i]) }
+        }
+    }
+    Option.None {}
+}
+
+pub fn Vault.meta(v: Vault) -> VaultMeta {
+    let secret_count: u64 = if v.locked { 0u64 } else { v.payload.secrets.len() }
+    let oauth_count: u64 = if v.locked { 0u64 } else { v.payload.oauth_grants.len() }
+    VaultMeta {
+        key_source: v.source,
+        locked: v.locked,
+        secret_count,
+        oauth_count,
+        generation: v.generation,
+        vault_path: v.path.clone(),
+    }
+}
+
+pub fn Vault.close(move v: Vault) {
+    let Vault { key, .. } = v
+    match key {
+        Option.Some { value: sec } => std.crypto.Secret.wipe(move sec),
+        Option.None {} => (),
+    }
+}

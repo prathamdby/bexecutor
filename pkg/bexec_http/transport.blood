@@ -1,0 +1,1380 @@
+// HTTP upstream transport for MCP: modern 2026-07-28 discovery, legacy Streamable HTTP
+// (2025-11-25), and legacy 2024-11-05 HTTP+SSE endpoint bootstrapping over pure-Blood TLS 1.3.
+namespace bexec.http
+
+pub const USER_AGENT: str = "bexecutor/0.1.0"
+
+/// Client protocol negotiation preference for an HTTP upstream.
+@derive(Copy, Eq, Show)
+pub enum ProtocolPref {
+    Auto
+    Modern2026
+    Legacy
+}
+
+@derive(Eq, Show)
+pub struct HttpUpstreamState {
+    pub url: str,
+    pub era: bexec.proto.Era,
+    pub version: bexec.proto.ProtoVersion,
+    pub session_id: str,
+    pub sse_post_endpoint: str,
+    pub legacy_sse_mode: bool,
+    pub allow_http: bool,
+    pub allow_private_ips: bool,
+}
+
+@derive(Eq, Show)
+pub struct HttpCallReply {
+    pub status: u16,
+    pub json_messages: Vec<str>,
+    pub session_id: str,
+    pub www_authenticate: str,
+    pub retry_after_s: u64,
+    pub accepted_202: bool,
+}
+
+@derive(Eq, Show)
+pub enum HttpUpstreamError {
+    Network(str),
+    Unauthorized(str),
+    InsufficientScope(str),
+    SessionExpired,
+    HeaderMismatch(str),
+    RateLimited(u64),
+    ServerError(u16, str),
+    BadResponse(str),
+}
+
+priv const DEFAULT_TIMEOUT_MS: u64 = 30_000u64
+priv const MAX_BODY_SNIPPET: u64 = 512u64
+priv const LEGACY_SSE_MAX_EVENTS: u64 = 16u64
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { (b.to_u32() + 32u32).to_u8() } else { b }
+}
+
+priv fn starts_with_ci(s: str, prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = prefix
+    if sb.len < pb.len { return false }
+    for i in 0..pb.len {
+        if ascii_lower_byte(sb[i]) != ascii_lower_byte(pb[i]) { return false }
+    }
+    true
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    if nb.len == 0u64 { return true }
+    if hb.len < nb.len { return false }
+    let last: u64 = hb.len - nb.len
+    for i in 0..=last {
+        let ok: bool = true
+        for j in 0..nb.len {
+            if ascii_lower_byte(hb[i + j]) != ascii_lower_byte(nb[j]) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn find_byte_from(s: str, needle: u8, from: u64) -> Option<u64> {
+    let b: [u8] = s
+    if from >= b.len { return Option.None {} }
+    for i in from..b.len {
+        if b[i] == needle { return Option.Some { value: i } }
+    }
+    Option.None {}
+}
+
+priv fn client_timeout(timeout_ms: u64) -> http.ClientTimeout {
+    let ms: u64 = if timeout_ms == 0u64 { DEFAULT_TIMEOUT_MS } else { timeout_ms }
+    let conn: u64 = if ms < 5_000u64 { ms } else { 5_000u64 }
+    http.ClientTimeout { connect_ms: conn, headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+priv fn build_headers(
+    defaults: Vec<(str, str)>,
+    extra: Vec<(str, str)>,
+    bearer: Option<str>,
+    accept: str,
+) -> http.ClientHeaders fails { HttpUpstreamError } {
+    let h: http.ClientHeaders = http.ClientHeaders.new()
+    let res: Result<(), http.InvalidHeader> = try {
+        h.set("User-Agent", USER_AGENT)?
+        h.set("Accept", accept)?
+        for i in 0..defaults.len() {
+            h.set(defaults[i].0.clone(), defaults[i].1.clone())?
+        }
+        for i in 0..extra.len() {
+            h.set(extra[i].0.clone(), extra[i].1.clone())?
+        }
+        match bearer {
+            Option.Some { value: tok } => {
+                h.set("Authorization", "Bearer $tok")?
+            },
+            Option.None {} => (),
+        }
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+    match res {
+        Result.Ok { .. } => h,
+        Result.Err { .. } => fail HttpUpstreamError.BadResponse("invalid HTTP header name or value"),
+    }
+}
+
+priv fn post_request(
+    url: str,
+    body_json: str,
+    defaults: Vec<(str, str)>,
+    extra: Vec<(str, str)>,
+    bearer: Option<str>,
+    timeout_ms: u64,
+) -> http.ClientRequest fails { HttpUpstreamError } {
+    let h: http.ClientHeaders = build_headers(defaults, extra, bearer, "application/json, text/event-stream")?
+    let r: http.ClientRequest = http.ClientRequest.post(url)
+        .with_json_body(body_json)
+        .with_timeout(client_timeout(timeout_ms))
+    r.headers = h
+    r
+}
+
+priv fn post_form_request(
+    url: str,
+    form_body: str,
+    extra: Vec<(str, str)>,
+    bearer: Option<str>,
+    timeout_ms: u64,
+) -> http.ClientRequest fails { HttpUpstreamError } {
+    let defaults: Vec<(str, str)> = Vec.with_capacity<(str, str)>(1u64)
+    defaults.push(("Content-Type", "application/x-www-form-urlencoded"))
+    let h: http.ClientHeaders = build_headers(defaults, extra, bearer, "application/json")?
+    let r: http.ClientRequest = http.ClientRequest.post(url)
+        .with_text_body(form_body)
+        .with_timeout(client_timeout(timeout_ms))
+    r.headers = h
+    r
+}
+
+priv fn get_request(
+    url: str,
+    accept: str,
+    extra: Vec<(str, str)>,
+    bearer: Option<str>,
+    timeout_ms: u64,
+) -> http.ClientRequest fails { HttpUpstreamError } {
+    let defaults: Vec<(str, str)> = Vec.with_capacity<(str, str)>(0u64)
+    let h: http.ClientHeaders = build_headers(defaults, extra, bearer, accept)?
+    let r: http.ClientRequest = http.ClientRequest.get(url).with_timeout(client_timeout(timeout_ms))
+    r.headers = h
+    r
+}
+
+/// Executes one buffered client request with the caller's SSRF policy over plain HTTP or TLS 1.3.
+priv fn execute_http_request(
+    req: http.ClientRequest,
+    allow_http: bool,
+    allow_private_ips: bool,
+) -> http.ClientResponse
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { HttpUpstreamError }
+{
+    let res: Result<http.ClientResponse, http.ClientError> = try {
+        Result.Ok { value: provide {
+            http.ClientFetch(http.ClientFetchConfig { allow_http: allow_http, allow_private_ips: allow_private_ips }),
+            http.DnsLookup,
+        } {
+            http.Client.execute(req)?
+        } }
+    } catch { e => Result.Err { error: e } }
+    match res {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail HttpUpstreamError.Network("$error"),
+    }
+}
+
+priv fn response_text(resp: http.ClientResponse) -> str {
+    std.text.from_utf8_lossy(resp.body.view_of())
+}
+
+priv fn response_snippet(resp: http.ClientResponse) -> str {
+    let raw: str = response_text(resp)
+    let trimmed: str = raw.trim()
+    let bytes: [u8] = trimmed
+    let n: u64 = if bytes.len > MAX_BODY_SNIPPET { MAX_BODY_SNIPPET } else { bytes.len }
+    std.text.from_utf8_lossy(bytes[0..n])
+}
+
+priv fn trim_to_snippet(text: str) -> str {
+    let trimmed: str = text.trim()
+    let bytes: [u8] = trimmed
+    let n: u64 = if bytes.len > MAX_BODY_SNIPPET { MAX_BODY_SNIPPET } else { bytes.len }
+    std.text.from_utf8_lossy(bytes[0..n])
+}
+
+priv fn parse_retry_after(resp: http.ClientResponse) -> u64 {
+    let raw: str = (resp.header("Retry-After") ?? "").trim()
+    if raw.len == 0u64 { return 0u64 }
+    let parsed: Option<u64> = try {
+        Option.Some { value: std.text.parse_u64(raw)? }
+    } catch {
+        std.Malformed { .. } => Option.None {},
+        std.Overflow { .. } => Option.None {},
+    }
+    match parsed {
+        Option.Some { value } => value,
+        Option.None {} => 0u64,
+    }
+}
+
+priv fn parse_json_value(text: str) -> Option<std.json.Value> {
+    try {
+        Option.Some { value: std.json.Value.parse(text)? }
+    } catch {
+        std.json.Bad { .. } => Option.None {}
+    }
+}
+
+priv fn field_opt(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match std.json.Value.get_view(v, key) {
+        Option.Some { value: fv } => Option.Some { value: fv.to_owned() },
+        Option.None {} => Option.None {},
+    }
+}
+
+priv fn json_str_field(v: std.json.Value, key: str) -> str {
+    match field_opt(v, key) {
+        Option.Some { value: fv } => match fv.as_str() {
+            Option.Some { value: s } => s,
+            Option.None {} => "",
+        },
+        Option.None {} => "",
+    }
+}
+
+priv fn json_i64_field(v: std.json.Value, key: str, fallback: i64) -> i64 {
+    match field_opt(v, key) {
+        Option.Some { value: fv } => match fv.as_i64() {
+            Option.Some { value: n } => n,
+            Option.None {} => fallback,
+        },
+        Option.None {} => fallback,
+    }
+}
+
+priv fn string_list_from_value(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(8u64)
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                let item: std.json.Value = items.get(i).clone()
+                match item.as_str() {
+                    Option.Some { value: s } => out.push(s),
+                    Option.None {} => (),
+                }
+            }
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => (),
+    }
+    out
+}
+
+priv fn extract_supported_versions(data: std.json.Value) -> Vec<str> {
+    match data {
+        .List { .. } => string_list_from_value(data),
+        .Object { .. } => {
+            let names: [str; 3] = ["supported", "supportedVersions", "versions"]
+            for i in 0..names.len() {
+                match field_opt(data, names[i]) {
+                    Option.Some { value: fv } => {
+                        let list: Vec<str> = string_list_from_value(fv)
+                        if list.len() > 0u64 { return list }
+                    },
+                    Option.None {} => (),
+                }
+            }
+            Vec.with_capacity<str>(0u64)
+        },
+        .Null | .Bool { .. } | .Number { .. } | .Str { .. } => Vec.with_capacity<str>(0u64),
+    }
+}
+
+priv fn pick_highest_mutual(supported: Vec<str>) -> Option<bexec.proto.ProtoVersion> {
+    let candidates: [bexec.proto.ProtoVersion; 5] = [
+        .V2026_07_28,
+        .V2025_11_25,
+        .V2025_06_18,
+        .V2025_03_26,
+        .V2024_11_05,
+    ]
+    for i in 0..candidates.len() {
+        let wire: str = candidates[i].to_str()
+        for j in 0..supported.len() {
+            if supported[j] == wire {
+                return Option.Some { value: candidates[i] }
+            }
+        }
+    }
+    Option.None {}
+}
+
+/// Parses an SSE body (possibly chunk-split at any byte boundary) into JSON-RPC message strings.
+priv fn parse_sse_messages(body: [u8]) -> Vec<str> fails { HttpUpstreamError } {
+    let parser: http.SseParser = http.SseParser.new()
+    let messages: Vec<str> = Vec.with_capacity<str>(8u64)
+    let at: u64 = 0u64
+    let done: bool = false
+    while !done {
+        let step_res: Result<Option<http.SseEvent>, http.BadReply> = try {
+            Result.Ok { value: parser.step(body, mut at)? }
+        } catch { e => Result.Err { error: e } }
+        match step_res {
+            Result.Ok { value: opt } => match opt {
+                Option.Some { value: ev } => {
+                    let data: str = ev.data.clone()
+                    if data.trim().len > 0u64 {
+                        messages.push(data)
+                    }
+                },
+                Option.None {} => done = true,
+            },
+            Result.Err { .. } => fail HttpUpstreamError.BadResponse("malformed text/event-stream response"),
+        }
+    }
+    messages
+}
+
+priv fn parse_rpc_messages(resp: http.ClientResponse) -> Vec<str> fails { HttpUpstreamError } {
+    let ct: str = resp.header("Content-Type") ?? ""
+    if contains_ci(ct, "text/event-stream") {
+        return parse_sse_messages(resp.body.view_of())?
+    }
+    let text: str = (response_text(resp).trim()).clone()
+    let out: Vec<str> = Vec.with_capacity<str>(2u64)
+    if text.len == 0u64 || text == "null" { return out }
+    match parse_json_value(text) {
+        Option.Some { value: v } => match v {
+            .List { items } => {
+                for i in 0..items.len() {
+                    let item: std.json.Value = items.get(i).clone()
+                    out.push(std.json.Value.encode(item))
+                }
+            },
+            .Null | .Bool { .. } | .Number { .. } | .Str { .. } | .Object { .. } => out.push(text),
+        },
+        Option.None {} => fail HttpUpstreamError.BadResponse("invalid JSON in HTTP response"),
+    }
+    out
+}
+
+priv fn parse_messages_lenient(resp: http.ClientResponse) -> Vec<str> {
+    let res: Result<Vec<str>, HttpUpstreamError> = try {
+        Result.Ok { value: parse_rpc_messages(resp)? }
+    } catch { _ => Result.Err { error: HttpUpstreamError.BadResponse("unused") } }
+    match res {
+        Result.Ok { value } => value,
+        Result.Err { .. } => Vec.with_capacity<str>(0u64),
+    }
+}
+
+priv struct RpcOutcome {
+    has_response: bool,
+    has_error: bool,
+    error_code: i64,
+    error_message: str,
+    result_json: str,
+    protocol_version: str,
+    supported_versions: Vec<str>,
+}
+
+priv fn analyze_messages(messages: Vec<str>) -> RpcOutcome {
+    let out: RpcOutcome = RpcOutcome {
+        has_response: false,
+        has_error: false,
+        error_code: 0i64,
+        error_message: "",
+        result_json: "",
+        protocol_version: "",
+        supported_versions: Vec.with_capacity<str>(0u64),
+    }
+    for i in 0..messages.len() {
+        match parse_json_value(messages[i]) {
+            Option.Some { value: v } => {
+                if v.is_object() {
+                    match field_opt(v, "error") {
+                        Option.Some { value: errv } => {
+                            out.has_error = true
+                            out.error_code = json_i64_field(errv, "code", 0i64)
+                            out.error_message = json_str_field(errv, "message")
+                            match field_opt(errv, "data") {
+                                Option.Some { value: data } => {
+                                    let versions: Vec<str> = extract_supported_versions(data)
+                                    if versions.len() > 0u64 { out.supported_versions = versions }
+                                },
+                                Option.None {} => (),
+                            }
+                        },
+                        Option.None {} => match field_opt(v, "result") {
+                            Option.Some { value: resv } => {
+                                out.has_response = true
+                                out.result_json = std.json.Value.encode(resv)
+                                out.protocol_version = json_str_field(resv, "protocolVersion")
+                                match field_opt(resv, "supportedVersions") {
+                                    Option.Some { value: sv } => {
+                                        let versions: Vec<str> = string_list_from_value(sv)
+                                        if versions.len() > 0u64 { out.supported_versions = versions }
+                                    },
+                                    Option.None {} => (),
+                                }
+                            },
+                            Option.None {} => (),
+                        },
+                    }
+                }
+            },
+            Option.None {} => (),
+        }
+    }
+    out
+}
+
+priv fn messages_contain_header_mismatch(messages: Vec<str>) -> Option<str> {
+    for i in 0..messages.len() {
+        match parse_json_value(messages[i]) {
+            Option.Some { value: v } => match field_opt(v, "error") {
+                Option.Some { value: errv } => {
+                    if json_i64_field(errv, "code", 0i64) == bexec.proto.ERR_HEADER_MISMATCH {
+                        return Option.Some { value: json_str_field(errv, "message") }
+                    }
+                },
+                Option.None {} => (),
+            },
+            Option.None {} => (),
+        }
+    }
+    Option.None {}
+}
+
+priv fn body_is_notification(body_json: str) -> bool {
+    match parse_json_value(body_json) {
+        Option.Some { value: v } => {
+            if v.is_object() {
+                match field_opt(v, "id") {
+                    Option.None {} => true,
+                    Option.Some { .. } => false,
+                }
+            } else {
+                false
+            }
+        },
+        Option.None {} => false,
+    }
+}
+
+priv struct RawReply {
+    status: u16,
+    messages: Vec<str>,
+    session_id: str,
+    www_authenticate: str,
+    retry_after_s: u64,
+    body_text: str,
+}
+
+priv fn perform_request(
+    req: http.ClientRequest,
+    allow_http: bool,
+    allow_private_ips: bool,
+) -> RawReply
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { HttpUpstreamError }
+{
+    let resp: http.ClientResponse = execute_http_request(req, allow_http, allow_private_ips)?
+    let status: u16 = resp.status
+    let sid: str = resp.header("Mcp-Session-Id") ?? ""
+    let www: str = resp.header("WWW-Authenticate") ?? ""
+    let retry: u64 = parse_retry_after(resp)
+    let body_text: str = (response_text(resp).trim()).clone()
+    let messages: Vec<str> = if status == 200u16 { parse_rpc_messages(resp)? } else { parse_messages_lenient(resp) }
+    RawReply {
+        status,
+        messages,
+        session_id: sid,
+        www_authenticate: www,
+        retry_after_s: retry,
+        body_text,
+    }
+}
+
+priv fn fail_for_status(resp: RawReply, had_session: bool) -> HttpUpstreamError {
+    match resp.status {
+        401u16 => HttpUpstreamError.Unauthorized(resp.www_authenticate.clone()),
+        403u16 => HttpUpstreamError.InsufficientScope(resp.www_authenticate.clone()),
+        404u16 => if had_session { HttpUpstreamError.SessionExpired } else { HttpUpstreamError.BadResponse("HTTP 404") },
+        429u16 => HttpUpstreamError.RateLimited(resp.retry_after_s),
+        400u16 => HttpUpstreamError.BadResponse("HTTP 400: ${trim_to_snippet(resp.body_text)}"),
+        _ => {
+            if resp.status >= 500u16 {
+                HttpUpstreamError.ServerError(resp.status, trim_to_snippet(resp.body_text))
+            } else {
+                HttpUpstreamError.BadResponse("HTTP ${resp.status}: ${trim_to_snippet(resp.body_text)}")
+            }
+        },
+    }
+}
+
+priv struct SseFetch {
+    status: u16,
+    content_type: str,
+    www_authenticate: str,
+    session_id: str,
+    events: Vec<http.SseEvent>,
+    body_text: str,
+}
+
+priv fn stream_sse_inner(
+    req: http.ClientRequest,
+    allow_http: bool,
+    allow_private_ips: bool,
+    stop_event: str,
+    max_events: u64,
+) -> SseFetch
+    needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { http.ClientError }
+{
+    let cfg: http.StreamConfig = http.StreamConfig {
+        allow_http: allow_http,
+        allow_private_ips: allow_private_ips,
+    }
+    let stream: http.HttpStream = http.HttpStream.open(req, cfg)?
+    defer http.HttpStream.close(move stream)
+    let status: u16 = stream.status()
+    let ct: str = stream.header("Content-Type") ?? ""
+    let www: str = stream.header("WWW-Authenticate") ?? ""
+    let sid: str = stream.header("Mcp-Session-Id") ?? ""
+    let events: Vec<http.SseEvent> = Vec.with_capacity<http.SseEvent>(4u64)
+    let body_text: str = ""
+    if status == 200u16 && contains_ci(ct, "text/event-stream") {
+        let parser: http.SseParser = http.SseParser.new()
+        let done: bool = false
+        while !done && events.len() < max_events {
+            match stream.next_sse(mut parser)? {
+                Option.Some { value: ev } => {
+                    let ev_event: str = ev.event.clone()
+                    events.push(ev)
+                    if stop_event.len > 0u64 && ev_event == stop_event { done = true }
+                    if events.len() >= max_events { done = true }
+                },
+                Option.None {} => done = true,
+            }
+        }
+    } else {
+        body_text = stream.read_all_text()?.clone()
+    }
+    SseFetch {
+        status,
+        content_type: ct,
+        www_authenticate: www,
+        session_id: sid,
+        events,
+        body_text,
+    }
+}
+
+/// Opens an HTTP stream over `http.TlsNone` (for `http://`) or `http.tls.Live` (for `https://`)
+/// and incrementally parses SSE events with `http.SseParser`.
+priv fn stream_sse_request(
+    req: http.ClientRequest,
+    allow_http: bool,
+    allow_private_ips: bool,
+    stop_event: str,
+    max_events: u64,
+) -> SseFetch
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { HttpUpstreamError }
+{
+    if starts_with_ci(req.url, "http://") {
+        if !allow_http {
+            fail HttpUpstreamError.BadResponse("cleartext http:// is disabled")
+        }
+        let res: Result<SseFetch, http.ClientError> = try {
+            Result.Ok { value: provide {
+                http.TlsNone,
+                http.DnsLookup,
+            } {
+                stream_sse_inner(req, allow_http, allow_private_ips, stop_event, max_events)?
+            } }
+        } catch { e => Result.Err { error: e } }
+        match res {
+            Result.Ok { value } => value,
+            Result.Err { error } => fail HttpUpstreamError.Network("$error"),
+        }
+    } else if starts_with_ci(req.url, "https://") {
+        let res: Result<SseFetch, http.ClientError> = try {
+            Result.Ok { value: provide {
+                http.tls.Live,
+                http.DnsLookup,
+            } {
+                stream_sse_inner(req, allow_http, allow_private_ips, stop_event, max_events)?
+            } }
+        } catch { e => Result.Err { error: e } }
+        match res {
+            Result.Ok { value } => value,
+            Result.Err { error } => fail HttpUpstreamError.Network("$error"),
+        }
+    } else {
+        fail HttpUpstreamError.BadResponse("URL must use http:// or https://")
+    }
+}
+
+/// Converts a parsed URL to its canonical `scheme://host[:non-default-port]target` text.
+priv fn url_canonical(u: http.Url) -> str {
+    let scheme: str = match u.scheme {
+        http.Scheme.Http => "http",
+        http.Scheme.Https => "https",
+    }
+    let default_port: u16 = match u.scheme {
+        http.Scheme.Http => 80u16,
+        http.Scheme.Https => 443u16,
+    }
+    let port_part: str = if u.port == default_port { "" } else { ":${u.port}" }
+    "${scheme}://${u.host}${port_part}${u.target}"
+}
+
+priv fn parse_http_url(url: str) -> Result<http.Url, str> {
+    let parsed: Result<http.Url, http.BadUrl> = try {
+        Result.Ok { value: http.parse_url(url)? }
+    } catch { e => Result.Err { error: e } }
+    match parsed {
+        Result.Ok { value } => Result.Ok { value },
+        Result.Err { .. } => Result.Err { error: "invalid URL: $url" },
+    }
+}
+
+/// Canonicalizes an MCP server URL for exact RFC 9728 `resource` comparison.
+pub fn canonical_resource_url(url: str) -> Result<str, str> {
+    match parse_http_url(url) {
+        Result.Ok { value: u } => Result.Ok { value: url_canonical(u) },
+        Result.Err { error } => Result.Err { error },
+    }
+}
+
+priv fn same_origin(a: http.Url, b: http.Url) -> bool {
+    a.scheme == b.scheme && a.host == b.host && a.port == b.port
+}
+
+priv fn origin_prefix(u: http.Url) -> str {
+    let scheme: str = match u.scheme {
+        http.Scheme.Http => "http",
+        http.Scheme.Https => "https",
+    }
+    let default_port: u16 = match u.scheme {
+        http.Scheme.Http => 80u16,
+        http.Scheme.Https => 443u16,
+    }
+    let port_part: str = if u.port == default_port { "" } else { ":${u.port}" }
+    "${scheme}://${u.host}${port_part}"
+}
+
+priv fn remove_dot_segments(path: str) -> str {
+    let stack: Vec<str> = Vec.with_capacity<str>(8u64)
+    let bytes: [u8] = path
+    let n: u64 = bytes.len
+    let i: u64 = if n > 0u64 && bytes[0u64] == '/' { 1u64 } else { 0u64 }
+    let trailing_slash: bool = false
+    while i <= n {
+        if i == n {
+            if n > 0u64 && bytes[n - 1u64] == '/' { trailing_slash = true }
+            break
+        }
+        let start: u64 = i
+        while i < n && bytes[i] != '/' { i += 1u64 }
+        let seg: str = path[start..i]
+        if seg == "." {
+            if i == n { trailing_slash = true }
+        } else if seg == ".." {
+            if stack.len() > 0u64 { stack.truncate(stack.len() - 1u64) }
+            if i == n { trailing_slash = true }
+        } else {
+            stack.push(seg.clone())
+            if i == n && bytes[i - 1u64] == '/' { trailing_slash = true }
+        }
+        if i < n && bytes[i] == '/' {
+            if i == n - 1u64 {
+                trailing_slash = true
+                i = n
+            } else {
+                i += 1u64
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    let out: str = ""
+    for j in 0..stack.len() {
+        out.push("/")
+        out.push(stack[j].clone())
+    }
+    if trailing_slash && (out.len == 0u64 || !out.ends_with("/")) {
+        out.push("/")
+    }
+    if out.len == 0u64 { return "/" }
+    out
+}
+
+/// Resolves an SSE `event: endpoint` reference against the SSE base URL per RFC 3986 §5.2,
+/// refusing any resolved URL whose origin differs from `base_url`.
+pub fn resolve_rfc3986_endpoint(base_url: str, endpoint: str) -> Result<str, str> {
+    let base: http.Url = match parse_http_url(base_url) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    let raw: str = endpoint.trim()
+    let no_frag: str = match find_byte_from(raw, '#', 0u64) {
+        Option.Some { value: at } => raw[0..at].clone(),
+        Option.None {} => raw.clone(),
+    }
+    if no_frag.len == 0u64 {
+        return Result.Ok { value: url_canonical(base) }
+    }
+    if starts_with_ci(no_frag, "http://") || starts_with_ci(no_frag, "https://") {
+        let parsed: http.Url = match parse_http_url(no_frag) {
+            Result.Ok { value } => value,
+            Result.Err { error } => return Result.Err { error },
+        }
+        if !same_origin(base, parsed) {
+            return Result.Err { error: "SSE endpoint crosses origin" }
+        }
+        return Result.Ok { value: url_canonical(parsed) }
+    }
+    let origin: str = origin_prefix(base)
+    if no_frag.starts_with("//") {
+        let scheme: str = match base.scheme {
+            http.Scheme.Http => "http:",
+            http.Scheme.Https => "https:",
+        }
+        let full: str = "${scheme}${no_frag}"
+        let parsed: http.Url = match parse_http_url(full) {
+            Result.Ok { value } => value,
+            Result.Err { error } => return Result.Err { error },
+        }
+        if !same_origin(base, parsed) {
+            return Result.Err { error: "SSE endpoint crosses origin" }
+        }
+        return Result.Ok { value: url_canonical(parsed) }
+    }
+    if no_frag.starts_with("/") {
+        let full: str = "${origin}${no_frag}"
+        let parsed: http.Url = match parse_http_url(full) {
+            Result.Ok { value } => value,
+            Result.Err { error } => return Result.Err { error },
+        }
+        if !same_origin(base, parsed) {
+            return Result.Err { error: "SSE endpoint crosses origin" }
+        }
+        return Result.Ok { value: url_canonical(parsed) }
+    }
+    let base_target: str = base.target.clone()
+    let base_q_at: Option<u64> = find_byte_from(base_target, '?', 0u64)
+    let base_path: str = match base_q_at {
+        Option.Some { value: at } => base_target[0..at].clone(),
+        Option.None {} => base_target.clone(),
+    }
+    let base_query: str = match base_q_at {
+        Option.Some { value: at } => base_target[at..base_target.len].clone(),
+        Option.None {} => "",
+    }
+    if no_frag.starts_with("?") {
+        let full: str = "${origin}${base_path}${no_frag}"
+        let parsed: http.Url = match parse_http_url(full) {
+            Result.Ok { value } => value,
+            Result.Err { error } => return Result.Err { error },
+        }
+        if !same_origin(base, parsed) {
+            return Result.Err { error: "SSE endpoint crosses origin" }
+        }
+        return Result.Ok { value: url_canonical(parsed) }
+    }
+    let ref_q_at: Option<u64> = find_byte_from(no_frag, '?', 0u64)
+    let ref_path: str = match ref_q_at {
+        Option.Some { value: at } => no_frag[0..at].clone(),
+        Option.None {} => no_frag.clone(),
+    }
+    let ref_query: str = match ref_q_at {
+        Option.Some { value: at } => no_frag[at..no_frag.len].clone(),
+        Option.None {} => "",
+    }
+    let dir_end: u64 = match bytes_last_slash(base_path) {
+        Option.Some { value: at } => at + 1u64,
+        Option.None {} => 0u64,
+    }
+    let merged: str = "${base_path[0..dir_end]}${ref_path}"
+    let norm: str = remove_dot_segments(merged)
+    let query_part: str = if ref_query.len > 0u64 { ref_query } else { if ref_path.len == 0u64 { base_query } else { "" } }
+    let full: str = "${origin}${norm}${query_part}"
+    let parsed: http.Url = match parse_http_url(full) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error },
+    }
+    if !same_origin(base, parsed) {
+        return Result.Err { error: "SSE endpoint crosses origin" }
+    }
+    Result.Ok { value: url_canonical(parsed) }
+}
+
+priv fn bytes_last_slash(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len == 0u64 { return Option.None {} }
+    for i in 0..b.len {
+        let idx: u64 = b.len - 1u64 - i
+        if b[idx] == '/' { return Option.Some { value: idx } }
+    }
+    Option.None {}
+}
+
+priv fn modern_discover_body(version: bexec.proto.ProtoVersion) -> str {
+    let wire: str = version.to_str()
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"$wire\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"bexecutor\",\"version\":\"0.1.0\"},\"io.modelcontextprotocol/clientCapabilities\":{}}}}"
+}
+
+priv fn initialize_body(version: bexec.proto.ProtoVersion) -> str {
+    let wire: str = version.to_str()
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"$wire\",\"capabilities\":{\"roots\":{\"listChanged\":true},\"sampling\":{},\"elicitation\":{}},\"clientInfo\":{\"name\":\"bexecutor\",\"version\":\"0.1.0\"}}}"
+}
+
+priv fn notifications_initialized_body() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+}
+
+priv fn build_default_headers(method: str, name: Option<str>, version: bexec.proto.ProtoVersion, session_id: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(4u64)
+    out.push(("MCP-Protocol-Version", version.to_str()))
+    out.push(("Mcp-Method", method.clone()))
+    match name {
+        Option.Some { value: raw } => {
+            out.push(("Mcp-Name", bexec.proto.encode_sep2243_header_value(raw)))
+        },
+        Option.None {} => (),
+    }
+    if session_id.len > 0u64 {
+        out.push(("Mcp-Session-Id", session_id.clone()))
+    }
+    out
+}
+
+priv fn looks_modern_jsonrpc(body: str) -> bool {
+    if !body.starts_with("{") { return false }
+    if !body.contains("\"jsonrpc\"") { return false }
+    match parse_json_value(body) {
+        Option.Some { value: v } => v.is_object(),
+        Option.None {} => false,
+    }
+}
+
+priv fn send_notification_initialized(
+    post_url: str,
+    headers: Vec<(str, str)>,
+    bearer_token: Option<str>,
+    version: bexec.proto.ProtoVersion,
+    session_id: str,
+    allow_http: bool,
+    allow_private_ips: bool,
+    timeout_ms: u64,
+) -> ()
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { HttpUpstreamError }
+{
+    let defaults: Vec<(str, str)> = build_default_headers("notifications/initialized", Option.None {}, version, session_id)
+    let req: http.ClientRequest = post_request(
+        post_url,
+        notifications_initialized_body(),
+        defaults,
+        headers,
+        bearer_token,
+        timeout_ms,
+    )?
+    let resp: RawReply = perform_request(req, allow_http, allow_private_ips)?
+    match resp.status {
+        200u16 | 202u16 => {
+            let body: str = resp.body_text.trim()
+            if body.len == 0u64 || body == "null" {
+                return ()
+            }
+            if resp.status == 202u16 {
+                fail HttpUpstreamError.BadResponse("202 notification response must have an empty body")
+            }
+            fail HttpUpstreamError.BadResponse("notifications/initialized rejected: ${trim_to_snippet(body)}")
+        },
+        401u16 => fail HttpUpstreamError.Unauthorized(resp.www_authenticate),
+        403u16 => fail HttpUpstreamError.InsufficientScope(resp.www_authenticate),
+        429u16 => fail HttpUpstreamError.RateLimited(resp.retry_after_s),
+        _ => fail fail_for_status(resp, false),
+    }
+}
+
+priv struct LegacyOutcome {
+    accepted: bool,
+    result_json: str,
+    version: bexec.proto.ProtoVersion,
+    session_id: str,
+    status: u16,
+    body_text: str,
+}
+
+priv fn try_legacy_initialize(
+    post_url: str,
+    headers: Vec<(str, str)>,
+    bearer_token: Option<str>,
+    preferred: Option<bexec.proto.ProtoVersion>,
+    allow_http: bool,
+    allow_private_ips: bool,
+    timeout_ms: u64,
+) -> LegacyOutcome
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { HttpUpstreamError }
+{
+    let client_ver: bexec.proto.ProtoVersion = match preferred {
+        Option.Some { value: v } => if v.era() is .Legacy { v } else { bexec.proto.ProtoVersion.latest_legacy() },
+        Option.None {} => bexec.proto.ProtoVersion.latest_legacy(),
+    }
+    let defaults: Vec<(str, str)> = build_default_headers("initialize", Option.None {}, client_ver, "")
+    let req: http.ClientRequest = post_request(
+        post_url,
+        initialize_body(client_ver),
+        defaults,
+        headers,
+        bearer_token,
+        timeout_ms,
+    )?
+    let resp: RawReply = perform_request(req, allow_http, allow_private_ips)?
+    match resp.status {
+        200u16 => {
+            let outcome: RpcOutcome = analyze_messages(resp.messages)
+            if outcome.has_error {
+                if outcome.error_code == bexec.proto.ERR_UNSUPPORTED_PROTOCOL_VERSION && outcome.supported_versions.len() > 0u64 {
+                    let picked: Option<bexec.proto.ProtoVersion> = pick_highest_mutual(outcome.supported_versions)
+                    match picked {
+                        Option.Some { value: v } => {
+                            if v.era() is .Legacy && v != client_ver {
+                                return try_legacy_initialize(post_url, headers, bearer_token, Option.Some { value: v }, allow_http, allow_private_ips, timeout_ms)?
+                            }
+                        },
+                        Option.None {} => (),
+                    }
+                }
+                return LegacyOutcome {
+                    accepted: false,
+                    result_json: "",
+                    version: client_ver,
+                    session_id: resp.session_id,
+                    status: 200u16,
+                    body_text: resp.body_text,
+                }
+            }
+            if !outcome.has_response {
+                return LegacyOutcome {
+                    accepted: false,
+                    result_json: "",
+                    version: client_ver,
+                    session_id: resp.session_id,
+                    status: 200u16,
+                    body_text: resp.body_text,
+                }
+            }
+            let negotiated: bexec.proto.ProtoVersion = match bexec.proto.ProtoVersion.parse(outcome.protocol_version) {
+                Option.Some { value: v } => v,
+                Option.None {} => client_ver,
+            }
+            let sid: str = resp.session_id
+            send_notification_initialized(post_url, headers, bearer_token, negotiated, sid, allow_http, allow_private_ips, timeout_ms)?
+            return LegacyOutcome {
+                accepted: true,
+                result_json: outcome.result_json,
+                version: negotiated,
+                session_id: sid,
+                status: 200u16,
+                body_text: "",
+            }
+        },
+        400u16 | 404u16 | 405u16 => return LegacyOutcome {
+            accepted: false,
+            result_json: "",
+            version: client_ver,
+            session_id: resp.session_id,
+            status: resp.status,
+            body_text: resp.body_text,
+        },
+        401u16 => fail HttpUpstreamError.Unauthorized(resp.www_authenticate),
+        403u16 => fail HttpUpstreamError.InsufficientScope(resp.www_authenticate),
+        429u16 => fail HttpUpstreamError.RateLimited(resp.retry_after_s),
+        _ => fail fail_for_status(resp, false),
+    }
+}
+
+/// Probes an HTTP MCP upstream, negotiating modern 2026-07-28 discovery, legacy 2025-11-25
+/// Streamable HTTP initialize, or bounded 2024-11-05 HTTP+SSE endpoint discovery.
+pub fn probe_and_connect(
+    url: str,
+    headers: Vec<(str, str)>,
+    bearer_token: Option<str>,
+    pref: ProtocolPref,
+    allow_http: bool,
+    allow_private_ips: bool,
+    timeout_ms: u64,
+) -> (HttpUpstreamState, str)
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { HttpUpstreamError }
+{
+    let canonical: str = match parse_http_url(url) {
+        Result.Ok { .. } => url.clone(),
+        Result.Err { error } => fail HttpUpstreamError.BadResponse(error),
+    }
+    if starts_with_ci(canonical, "http://") && !allow_http {
+        fail HttpUpstreamError.BadResponse("cleartext http:// is disabled")
+    }
+    if pref != ProtocolPref.Legacy {
+        let modern_ver: bexec.proto.ProtoVersion = bexec.proto.ProtoVersion.latest()
+        let defaults: Vec<(str, str)> = build_default_headers("server/discover", Option.None {}, modern_ver, "")
+        let req: http.ClientRequest = post_request(
+            canonical,
+            modern_discover_body(modern_ver),
+            defaults,
+            headers,
+            bearer_token,
+            timeout_ms,
+        )?
+        let resp: RawReply = perform_request(req, allow_http, allow_private_ips)?
+        let mut_preferred: Option<bexec.proto.ProtoVersion> = Option.None {}
+        match resp.status {
+            200u16 => {
+                let outcome: RpcOutcome = analyze_messages(resp.messages)
+                if outcome.has_response && !outcome.has_error {
+                    let state: HttpUpstreamState = HttpUpstreamState {
+                        url: canonical.clone(),
+                        era: bexec.proto.Era.Modern,
+                        version: bexec.proto.ProtoVersion.latest(),
+                        session_id: resp.session_id,
+                        sse_post_endpoint: "",
+                        legacy_sse_mode: false,
+                        allow_http: allow_http,
+                        allow_private_ips: allow_private_ips,
+                    }
+                    return (state, outcome.result_json)
+                }
+                if outcome.has_error && outcome.error_code == bexec.proto.ERR_UNSUPPORTED_PROTOCOL_VERSION {
+                    let picked: Option<bexec.proto.ProtoVersion> = pick_highest_mutual(outcome.supported_versions)
+                    match picked {
+                        Option.Some { value: v } => {
+                            if v.era() is .Modern && v != modern_ver {
+                                let retry_req: http.ClientRequest = post_request(
+                                    canonical,
+                                    modern_discover_body(v),
+                                    build_default_headers("server/discover", Option.None {}, v, ""),
+                                    headers,
+                                    bearer_token,
+                                    timeout_ms,
+                                )?
+                                let retry_resp: RawReply = perform_request(retry_req, allow_http, allow_private_ips)?
+                                if retry_resp.status == 200u16 {
+                                    let ro: RpcOutcome = analyze_messages(retry_resp.messages)
+                                    if ro.has_response && !ro.has_error {
+                                        let state: HttpUpstreamState = HttpUpstreamState {
+                                            url: canonical.clone(),
+                                            era: bexec.proto.Era.Modern,
+                                            version: v,
+                                            session_id: retry_resp.session_id,
+                                            sse_post_endpoint: "",
+                                            legacy_sse_mode: false,
+                                            allow_http: allow_http,
+                                            allow_private_ips: allow_private_ips,
+                                        }
+                                        return (state, ro.result_json)
+                                    }
+                                }
+                            } else if v.era() is .Legacy {
+                                mut_preferred = Option.Some { value: v }
+                            }
+                        },
+                        Option.None {} => (),
+                    }
+                } else if outcome.has_error && outcome.error_code == bexec.proto.ERR_HEADER_MISMATCH {
+                    let msg: str = if outcome.error_message.len > 0u64 { outcome.error_message } else { "header mismatch" }
+                    fail HttpUpstreamError.HeaderMismatch(msg)
+                }
+            },
+            401u16 => fail HttpUpstreamError.Unauthorized(resp.www_authenticate),
+            403u16 => fail HttpUpstreamError.InsufficientScope(resp.www_authenticate),
+            429u16 => fail HttpUpstreamError.RateLimited(resp.retry_after_s),
+            _ => (),
+        }
+        let legacy: LegacyOutcome = try_legacy_initialize(
+            canonical,
+            headers,
+            bearer_token,
+            mut_preferred,
+            allow_http,
+            allow_private_ips,
+            timeout_ms,
+        )?
+        if legacy.accepted {
+            let state: HttpUpstreamState = HttpUpstreamState {
+                url: canonical.clone(),
+                era: bexec.proto.Era.Legacy,
+                version: legacy.version,
+                session_id: legacy.session_id,
+                sse_post_endpoint: "",
+                legacy_sse_mode: false,
+                allow_http: allow_http,
+                allow_private_ips: allow_private_ips,
+            }
+            return (state, legacy.result_json)
+        }
+        let fallback_ok: bool = (legacy.status == 400u16 || legacy.status == 404u16 || legacy.status == 405u16)
+            && !looks_modern_jsonrpc(legacy.body_text)
+        if fallback_ok {
+            let get_req: http.ClientRequest = get_request(
+                canonical,
+                "text/event-stream",
+                headers,
+                bearer_token,
+                timeout_ms,
+            )?
+            let fetch: SseFetch = stream_sse_request(
+                get_req,
+                allow_http,
+                allow_private_ips,
+                "endpoint",
+                LEGACY_SSE_MAX_EVENTS,
+            )?
+            if fetch.status != 200u16 {
+                fail HttpUpstreamError.BadResponse("legacy SSE GET returned HTTP ${fetch.status}")
+            }
+            let endpoint_data: str = ""
+            let found_endpoint: bool = false
+            for i in 0..fetch.events.len() {
+                if fetch.events[i].event == "endpoint" {
+                    endpoint_data = fetch.events[i].data.clone()
+                    found_endpoint = true
+                    break
+                }
+            }
+            if !found_endpoint {
+                fail HttpUpstreamError.BadResponse("legacy SSE stream did not send an endpoint event")
+            }
+            let endpoint: str = match resolve_rfc3986_endpoint(canonical, endpoint_data.trim()) {
+                Result.Ok { value: ep } => ep,
+                Result.Err { error } => fail HttpUpstreamError.BadResponse(error),
+            }
+            let sse_init: LegacyOutcome = try_legacy_initialize(
+                endpoint,
+                headers,
+                bearer_token,
+                Option.Some { value: bexec.proto.ProtoVersion.V2024_11_05 },
+                allow_http,
+                allow_private_ips,
+                timeout_ms,
+            )?
+            if sse_init.accepted {
+                let state: HttpUpstreamState = HttpUpstreamState {
+                    url: canonical.clone(),
+                    era: bexec.proto.Era.Legacy,
+                    version: sse_init.version,
+                    session_id: sse_init.session_id,
+                    sse_post_endpoint: endpoint,
+                    legacy_sse_mode: true,
+                    allow_http: allow_http,
+                    allow_private_ips: allow_private_ips,
+                }
+                return (state, sse_init.result_json)
+            }
+            fail HttpUpstreamError.BadResponse("legacy SSE initialize failed with HTTP ${sse_init.status}")
+        }
+        fail HttpUpstreamError.BadResponse("legacy initialize rejected: ${trim_to_snippet(legacy.body_text)}")
+    }
+    let legacy: LegacyOutcome = try_legacy_initialize(
+        canonical,
+        headers,
+        bearer_token,
+        Option.Some { value: bexec.proto.ProtoVersion.latest_legacy() },
+        allow_http,
+        allow_private_ips,
+        timeout_ms,
+    )?
+    if legacy.accepted {
+        let state: HttpUpstreamState = HttpUpstreamState {
+            url: canonical.clone(),
+            era: bexec.proto.Era.Legacy,
+            version: legacy.version,
+            session_id: legacy.session_id,
+            sse_post_endpoint: "",
+            legacy_sse_mode: false,
+            allow_http: allow_http,
+            allow_private_ips: allow_private_ips,
+        }
+        return (state, legacy.result_json)
+    }
+    if (legacy.status == 400u16 || legacy.status == 404u16 || legacy.status == 405u16) && !looks_modern_jsonrpc(legacy.body_text) {
+        let get_req: http.ClientRequest = get_request(canonical, "text/event-stream", headers, bearer_token, timeout_ms)?
+        let fetch: SseFetch = stream_sse_request(get_req, allow_http, allow_private_ips, "endpoint", LEGACY_SSE_MAX_EVENTS)?
+        if fetch.status != 200u16 {
+            fail HttpUpstreamError.BadResponse("legacy SSE GET returned HTTP ${fetch.status}")
+        }
+        let endpoint_data: str = ""
+        let found_endpoint: bool = false
+        for i in 0..fetch.events.len() {
+            if fetch.events[i].event == "endpoint" {
+                endpoint_data = fetch.events[i].data.clone()
+                found_endpoint = true
+                break
+            }
+        }
+        if !found_endpoint {
+            fail HttpUpstreamError.BadResponse("legacy SSE stream did not send an endpoint event")
+        }
+        let endpoint: str = match resolve_rfc3986_endpoint(canonical, endpoint_data.trim()) {
+            Result.Ok { value: ep } => ep,
+            Result.Err { error } => fail HttpUpstreamError.BadResponse(error),
+        }
+        let sse_init: LegacyOutcome = try_legacy_initialize(
+            endpoint,
+            headers,
+            bearer_token,
+            Option.Some { value: bexec.proto.ProtoVersion.V2024_11_05 },
+            allow_http,
+            allow_private_ips,
+            timeout_ms,
+        )?
+        if sse_init.accepted {
+            let state: HttpUpstreamState = HttpUpstreamState {
+                url: canonical.clone(),
+                era: bexec.proto.Era.Legacy,
+                version: sse_init.version,
+                session_id: sse_init.session_id,
+                sse_post_endpoint: endpoint,
+                legacy_sse_mode: true,
+                allow_http: allow_http,
+                allow_private_ips: allow_private_ips,
+            }
+            return (state, sse_init.result_json)
+        }
+        fail HttpUpstreamError.BadResponse("legacy SSE initialize failed with HTTP ${sse_init.status}")
+    }
+    fail HttpUpstreamError.BadResponse("legacy initialize rejected: ${trim_to_snippet(legacy.body_text)}")
+}
+
+/// Sends one JSON-RPC request or notification to the upstream and parses its HTTP/SSE reply.
+pub fn send_rpc(
+    mut state: HttpUpstreamState,
+    method: str,
+    raw_name: Option<str>,
+    body_json: str,
+    headers: Vec<(str, str)>,
+    bearer_token: Option<str>,
+    timeout_ms: u64,
+) -> HttpCallReply
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { HttpUpstreamError }
+{
+    let target: str = if state.legacy_sse_mode && state.sse_post_endpoint.len > 0u64 {
+        state.sse_post_endpoint.clone()
+    } else {
+        state.url.clone()
+    }
+    let sid: str = if state.era is .Legacy { state.session_id.clone() } else { "" }
+    let defaults: Vec<(str, str)> = build_default_headers(method, raw_name, state.version, sid)
+    let req: http.ClientRequest = post_request(
+        target,
+        body_json,
+        defaults,
+        headers,
+        bearer_token,
+        timeout_ms,
+    )?
+    let resp: http.ClientResponse = execute_http_request(req, state.allow_http, state.allow_private_ips)?
+    let status: u16 = resp.status
+    let new_sid: str = resp.header("Mcp-Session-Id") ?? ""
+    if new_sid.len > 0u64 {
+        state.session_id = new_sid.clone()
+    }
+    let www: str = resp.header("WWW-Authenticate") ?? ""
+    let retry: u64 = parse_retry_after(resp)
+    let had_session: bool = state.session_id.len > 0u64
+    match status {
+        200u16 => {
+            let messages: Vec<str> = parse_rpc_messages(resp)?
+            match messages_contain_header_mismatch(messages.clone()) {
+                Option.Some { value: msg } => {
+                    let detail: str = if msg.len > 0u64 { msg } else { "header mismatch" }
+                    fail HttpUpstreamError.HeaderMismatch(detail)
+                },
+                Option.None {} => (),
+            }
+            let text: str = response_text(resp)
+            if body_is_notification(body_json) && messages.len() == 0u64 && text.trim().len == 0u64 {
+                return HttpCallReply {
+                    status: 200u16,
+                    json_messages: messages,
+                    session_id: state.session_id.clone(),
+                    www_authenticate: www,
+                    retry_after_s: retry,
+                    accepted_202: false,
+                }
+            }
+            if messages.len() == 0u64 && text.trim().len == 0u64 && !body_is_notification(body_json) {
+                fail HttpUpstreamError.BadResponse("empty 200 response for JSON-RPC request")
+            }
+            HttpCallReply {
+                status: 200u16,
+                json_messages: messages,
+                session_id: state.session_id.clone(),
+                www_authenticate: www,
+                retry_after_s: retry,
+                accepted_202: false,
+            }
+        },
+        202u16 => {
+            let text: str = (response_text(resp).trim()).clone()
+            if text.len == 0u64 || text == "null" {
+                if !body_is_notification(body_json) {
+                    fail HttpUpstreamError.BadResponse("202 Accepted response without JSON-RPC response for request")
+                }
+                return HttpCallReply {
+                    status: 202u16,
+                    json_messages: Vec.with_capacity<str>(0u64),
+                    session_id: state.session_id.clone(),
+                    www_authenticate: www,
+                    retry_after_s: retry,
+                    accepted_202: true,
+                }
+            }
+            fail HttpUpstreamError.BadResponse("unexpected 202 response body: ${trim_to_snippet(text)}")
+        },
+        400u16 => {
+            let msgs: Vec<str> = parse_messages_lenient(resp)
+            match messages_contain_header_mismatch(msgs) {
+                Option.Some { value: msg } => {
+                    let detail: str = if msg.len > 0u64 { msg } else { "header mismatch" }
+                    fail HttpUpstreamError.HeaderMismatch(detail)
+                },
+                Option.None {} => fail HttpUpstreamError.BadResponse("HTTP 400: ${response_snippet(resp)}"),
+            }
+        },
+        401u16 => fail HttpUpstreamError.Unauthorized(www),
+        403u16 => fail HttpUpstreamError.InsufficientScope(www),
+        404u16 => if had_session {
+            fail HttpUpstreamError.SessionExpired
+        } else {
+            fail HttpUpstreamError.BadResponse("HTTP 404: ${response_snippet(resp)}")
+        },
+        429u16 => fail HttpUpstreamError.RateLimited(retry),
+        _ => if status >= 500u16 {
+            fail HttpUpstreamError.ServerError(status, response_snippet(resp))
+        } else {
+            fail HttpUpstreamError.BadResponse("HTTP ${status}: ${response_snippet(resp)}")
+        },
+    }
+}

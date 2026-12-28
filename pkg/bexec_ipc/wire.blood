@@ -1,0 +1,125 @@
+namespace bexec.ipc
+
+pub const KIND_HELLO: u8 = 1u8
+pub const KIND_HELLO_ACK: u8 = 2u8
+pub const KIND_MCP_MSG: u8 = 3u8
+pub const KIND_CONTROL_REQ: u8 = 4u8
+pub const KIND_CONTROL_RESP: u8 = 5u8
+pub const KIND_CLOSE_SESSION: u8 = 6u8
+pub const KIND_PING: u8 = 7u8
+pub const KIND_PONG: u8 = 8u8
+pub const MAX_FRAME_BYTES: u64 = 16_777_216u64
+pub const IPC_MAJOR: u8 = 1u8
+
+priv const FRAME_HEADER: u64 = 5u64
+
+pub struct Frame {
+    pub kind: u8,
+    pub payload: Vec<u8>,
+}
+
+@derive(std.Json)
+pub struct HelloMsg {
+    pub major: u8,
+    pub build_id: str,
+    pub client_role: str,
+}
+
+@derive(std.Json)
+pub struct HelloAckMsg {
+    pub major: u8,
+    pub ok: bool,
+    pub daemon_pid: u32,
+    pub build_id: str,
+    pub instance_id: str,
+}
+
+pub fn write_frame(fd: std.os.Fd, kind: u8, payload: [u8])
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    if payload.len > MAX_FRAME_BYTES {
+        fail std.sys.io(.Invalid, "frame-length")
+    }
+    let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FRAME_HEADER + payload.len)
+    frame.push_u32_le(payload.len.to_u32())
+    frame.push_byte(kind)
+    frame.push_bytes(payload)
+    std.sys.Net.send(fd, frame.view_of())?
+}
+
+pub fn read_frame(fd: std.os.Fd, max_bytes: u64) -> Option<Frame>
+    needs { std.sys.Net } fails { std.sys.IoError }
+{
+    let header: std.bytes.Bytes = std.bytes.Bytes.with_capacity(FRAME_HEADER)
+    while header.len() < FRAME_HEADER {
+        let want: u64 = FRAME_HEADER - header.len()
+        let n: u64 = std.sys.Net.recv_upto(fd, mut header, want)?
+        if n == 0u64 {
+            if header.len() == 0u64 {
+                return Option.None
+            }
+            fail std.sys.io(.UnexpectedEof, "frame-header")
+        }
+    }
+    let payload_len: u64 = std.bytes.load_u32_le(header.view_of(), 0u64).to_u64()
+    if payload_len > max_bytes || payload_len > MAX_FRAME_BYTES {
+        fail std.sys.io(.Invalid, "frame-length")
+    }
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_len)
+    while payload.len() < payload_len {
+        let want: u64 = payload_len - payload.len()
+        let n: u64 = std.sys.Net.recv_upto(fd, mut payload, want)?
+        if n == 0u64 {
+            fail std.sys.io(.UnexpectedEof, "frame-payload")
+        }
+    }
+    Option.Some {
+        value: Frame {
+            kind: header.byte(4u64),
+            payload: std.bytes.Bytes.into_vec(move payload),
+        },
+    }
+}
+
+pub fn encode_hello(build_id: str, client_role: str) -> Vec<u8> {
+    let msg: HelloMsg = HelloMsg {
+        major: IPC_MAJOR,
+        build_id: build_id.clone(),
+        client_role: client_role.clone(),
+    }
+    std.bytes.of_str(std.json.encode<HelloMsg>(msg))
+}
+
+pub fn decode_hello(payload: [u8]) -> Option<HelloMsg> {
+    try {
+        Option.Some { value: std.json.decode_bytes<HelloMsg>(payload)? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}
+
+pub fn decode_hello_major(payload: [u8]) -> Option<u8> {
+    match decode_hello(payload) {
+        .Some(msg) => Option.Some(msg.major),
+        .None => Option.None,
+    }
+}
+
+pub fn encode_hello_ack(ok: bool, daemon_pid: u32, build_id: str, instance_id: str) -> Vec<u8> {
+    let msg: HelloAckMsg = HelloAckMsg {
+        major: IPC_MAJOR,
+        ok: ok,
+        daemon_pid: daemon_pid,
+        build_id: build_id.clone(),
+        instance_id: instance_id.clone(),
+    }
+    std.bytes.of_str(std.json.encode<HelloAckMsg>(msg))
+}
+
+pub fn decode_hello_ack(payload: [u8]) -> Option<HelloAckMsg> {
+    try {
+        Option.Some { value: std.json.decode_bytes<HelloAckMsg>(payload)? }
+    } catch {
+        std.json.Bad { .. } => Option.None,
+    }
+}

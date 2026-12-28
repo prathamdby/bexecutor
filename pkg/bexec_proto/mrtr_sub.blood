@@ -1,0 +1,868 @@
+// Sealed MRTR requestState, subscription fanout, progress token isolation, and task IDs.
+namespace bexec.proto
+
+/// Unsealed MRTR request state bound to a connection, route, generation, and expiry.
+@derive(Eq, Show)
+pub struct SealedState {
+    pub conn_id: u64
+    pub server: str
+    pub method: str
+    pub public_name: str
+    pub upstream_gen: u64
+    pub expires_at_s: u64
+    pub upstream_state: str
+}
+
+priv fn mr_hex_lower(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn mr_hex_encode(data: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len * 2u64)
+    for i in 0..data.len {
+        let b: u8 = data[i]
+        out.push_byte(mr_hex_lower(b >> 4u8))
+        out.push_byte(mr_hex_lower(b & 0x0fu8))
+    }
+    out.into_str_lossy()
+}
+
+priv fn mr_hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - 48u8) }
+    else if c >= 'a' && c <= 'f' { .Some(10u8 + (c - 97u8)) }
+    else { .None }
+}
+
+priv fn mr_hex_decode(text: str) -> Option<Vec<u8>> {
+    let b: [u8] = text
+    if b.len % 2u64 != 0u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(b.len / 2u64)
+    let i: u64 = 0u64
+    while i < b.len {
+        let hi_opt: Option<u8> = mr_hex_nibble(b[i])
+        let lo_opt: Option<u8> = mr_hex_nibble(b[i + 1u64])
+        let hi: u8 = match hi_opt {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let lo: u8 = match lo_opt {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        out.push((hi << 4u8) | lo)
+        i += 2u64
+    }
+    .Some(out)
+}
+
+priv fn mr_b64u_char(idx: u8) -> u8 {
+    if idx < 26u8 {
+        65u8 + idx
+    } else if idx < 52u8 {
+        97u8 + (idx - 26u8)
+    } else if idx < 62u8 {
+        48u8 + (idx - 52u8)
+    } else if idx == 62u8 {
+        '-'
+    } else {
+        '_'
+    }
+}
+
+priv fn mr_b64u_encode(data: [u8]) -> str {
+    let n: u64 = data.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let b0: u32 = data[i].to_u32()
+        let b1: u32 = data[i + 1u64].to_u32()
+        let b2: u32 = data[i + 2u64].to_u32()
+        let v: u32 = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(mr_b64u_char(((v >> 18u32) & 63u32).to_u8()))
+        out.push_byte(mr_b64u_char(((v >> 12u32) & 63u32).to_u8()))
+        out.push_byte(mr_b64u_char(((v >> 6u32) & 63u32).to_u8()))
+        out.push_byte(mr_b64u_char((v & 63u32).to_u8()))
+        i += 3u64
+    }
+    let rem: u64 = n - i
+    if rem == 1u64 {
+        let b0: u32 = data[i].to_u32()
+        let v: u32 = b0 << 16u32
+        out.push_byte(mr_b64u_char(((v >> 18u32) & 63u32).to_u8()))
+        out.push_byte(mr_b64u_char(((v >> 12u32) & 63u32).to_u8()))
+    } else if rem == 2u64 {
+        let b0: u32 = data[i].to_u32()
+        let b1: u32 = data[i + 1u64].to_u32()
+        let v: u32 = (b0 << 16u32) | (b1 << 8u32)
+        out.push_byte(mr_b64u_char(((v >> 18u32) & 63u32).to_u8()))
+        out.push_byte(mr_b64u_char(((v >> 12u32) & 63u32).to_u8()))
+        out.push_byte(mr_b64u_char(((v >> 6u32) & 63u32).to_u8()))
+    }
+    out.into_str_lossy()
+}
+
+priv fn mr_b64u_val(c: u8) -> Option<u32> {
+    if c >= 'A' && c <= 'Z' { .Some(c.to_u32() - 65u32) }
+    else if c >= 'a' && c <= 'z' { .Some(26u32 + (c.to_u32() - 97u32)) }
+    else if c >= '0' && c <= '9' { .Some(52u32 + (c.to_u32() - 48u32)) }
+    else if c == '-' { .Some(62u32) }
+    else if c == '_' { .Some(63u32) }
+    else { .None }
+}
+
+priv fn mr_b64u_decode(text: str) -> Option<Vec<u8>> {
+    let b: [u8] = text
+    if b.len % 4u64 == 1u64 { return .None }
+    let out: Vec<u8> = Vec.with_capacity((b.len / 4u64) * 3u64 + 2u64)
+    let i: u64 = 0u64
+    while i < b.len {
+        let rem: u64 = b.len - i
+        if rem >= 4u64 {
+            let v0_opt: Option<u32> = mr_b64u_val(b[i])
+            let v1_opt: Option<u32> = mr_b64u_val(b[i + 1u64])
+            let v2_opt: Option<u32> = mr_b64u_val(b[i + 2u64])
+            let v3_opt: Option<u32> = mr_b64u_val(b[i + 3u64])
+            let v0: u32 = match v0_opt { .Some(v) => v, .None => return .None }
+            let v1: u32 = match v1_opt { .Some(v) => v, .None => return .None }
+            let v2: u32 = match v2_opt { .Some(v) => v, .None => return .None }
+            let v3: u32 = match v3_opt { .Some(v) => v, .None => return .None }
+            let x: u32 = (v0 << 18u32) | (v1 << 12u32) | (v2 << 6u32) | v3
+            out.push(((x >> 16u32) & 255u32).to_u8())
+            out.push(((x >> 8u32) & 255u32).to_u8())
+            out.push((x & 255u32).to_u8())
+            i += 4u64
+        } else if rem == 3u64 {
+            let v0_opt: Option<u32> = mr_b64u_val(b[i])
+            let v1_opt: Option<u32> = mr_b64u_val(b[i + 1u64])
+            let v2_opt: Option<u32> = mr_b64u_val(b[i + 2u64])
+            let v0: u32 = match v0_opt { .Some(v) => v, .None => return .None }
+            let v1: u32 = match v1_opt { .Some(v) => v, .None => return .None }
+            let v2: u32 = match v2_opt { .Some(v) => v, .None => return .None }
+            let x: u32 = (v0 << 18u32) | (v1 << 12u32) | (v2 << 6u32)
+            out.push(((x >> 16u32) & 255u32).to_u8())
+            out.push(((x >> 8u32) & 255u32).to_u8())
+            i += 3u64
+        } else {
+            let v0_opt: Option<u32> = mr_b64u_val(b[i])
+            let v1_opt: Option<u32> = mr_b64u_val(b[i + 1u64])
+            let v0: u32 = match v0_opt { .Some(v) => v, .None => return .None }
+            let v1: u32 = match v1_opt { .Some(v) => v, .None => return .None }
+            let x: u32 = (v0 << 18u32) | (v1 << 12u32)
+            out.push(((x >> 16u32) & 255u32).to_u8())
+            i += 2u64
+        }
+    }
+    .Some(out)
+}
+
+priv fn mr_payload_bytes(
+    conn_id: u64,
+    server: str,
+    method: str,
+    public_name: str,
+    upstream_gen: u64,
+    expires_at_s: u64,
+    upstream_state: str,
+) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("v1")
+    let nul: [u8; 1] = [0u8; 1]
+    out.push_bytes(nul)
+    out.push_u64(conn_id)
+    out.push_bytes(nul)
+    out.push_u64(expires_at_s)
+    out.push_bytes(nul)
+    out.push_u64(upstream_gen)
+    out.push_bytes(nul)
+    out.push_str(server)
+    out.push_bytes(nul)
+    out.push_str(method)
+    out.push_bytes(nul)
+    out.push_str(public_name)
+    out.push_bytes(nul)
+    out.push_str(upstream_state)
+    out
+}
+
+priv fn mr_find_nul(b: [u8], from: u64) -> u64 {
+    let i: u64 = from
+    while i < b.len {
+        if b[i] == 0u8 { return i }
+        i += 1u64
+    }
+    b.len
+}
+
+/// Seals an upstream MRTR requestState into an HMAC-SHA256-authenticated opaque token.
+pub fn seal_request_state(
+    hmac_key: [u8],
+    conn_id: u64,
+    server: str,
+    method: str,
+    public_name: str,
+    upstream_gen: u64,
+    expires_at_s: u64,
+    upstream_state: str,
+) -> str {
+    let payload_buf: std.bytes.Bytes = mr_payload_bytes(
+        conn_id,
+        server,
+        method,
+        public_name,
+        upstream_gen,
+        expires_at_s,
+        upstream_state,
+    )
+    let payload: [u8] = payload_buf.view_of()
+    let tag: [u8; 32] = std.crypto.hmac_sha256(hmac_key, payload)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(mr_b64u_encode(payload))
+    out.push_byte('.')
+    out.push_str(mr_hex_encode(tag))
+    out.into_str_lossy()
+}
+
+/// Verifies and unseals a requestState token, enforcing connection binding and expiry.
+pub fn unseal_request_state(
+    hmac_key: [u8],
+    token: str,
+    now_s: u64,
+    expected_conn_id: u64,
+) -> Option<SealedState> {
+    let b: [u8] = token
+    let dot: u64 = 0u64
+    let mut_dot: u64 = 0u64
+    let mut_found: bool = false
+    for i in 0..b.len {
+        if b[i] == '.' {
+            if mut_found { return .None }
+            mut_dot = i
+            mut_found = true
+        }
+    }
+    let _ = dot
+    if !mut_found { return .None }
+    let payload_part: str = token[0..mut_dot].clone()
+    let sig_part: str = token[mut_dot + 1u64..b.len].clone()
+    let payload_opt: Option<Vec<u8>> = mr_b64u_decode(payload_part)
+    let payload_vec: Vec<u8> = match payload_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let sig_vec_opt: Option<Vec<u8>> = mr_hex_decode(sig_part)
+    let sig_vec: Vec<u8> = match sig_vec_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if sig_vec.len() != 32u64 { return .None }
+    let sig_arr: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        let bv_opt: Option<u8> = sig_vec.get_cloned(i)
+        let bv: u8 = match bv_opt { .Some(v) => v, .None => return .None }
+        sig_arr[i] = bv
+    }
+    let payload: [u8] = payload_vec.view_of()
+    if !std.crypto.hmac_sha256_verify(hmac_key, payload, sig_arr) {
+        return .None
+    }
+    if payload.len < 3u64 || payload[0] != 'v' || payload[1] != '1' || payload[2] != 0u8 {
+        return .None
+    }
+    let p0: u64 = 3u64
+    let n1: u64 = mr_find_nul(payload, p0)
+    if n1 >= payload.len { return .None }
+    let conn_txt: str = std.text.from_utf8_lossy(payload[p0..n1])
+    let p1: u64 = n1 + 1u64
+    let n2: u64 = mr_find_nul(payload, p1)
+    if n2 >= payload.len { return .None }
+    let exp_txt: str = std.text.from_utf8_lossy(payload[p1..n2])
+    let p2: u64 = n2 + 1u64
+    let n3: u64 = mr_find_nul(payload, p2)
+    if n3 >= payload.len { return .None }
+    let gen_txt: str = std.text.from_utf8_lossy(payload[p2..n3])
+    let p3: u64 = n3 + 1u64
+    let n4: u64 = mr_find_nul(payload, p3)
+    if n4 >= payload.len { return .None }
+    let server: str = std.text.from_utf8_lossy(payload[p3..n4])
+    let p4: u64 = n4 + 1u64
+    let n5: u64 = mr_find_nul(payload, p4)
+    if n5 >= payload.len { return .None }
+    let method: str = std.text.from_utf8_lossy(payload[p4..n5])
+    let p5: u64 = n5 + 1u64
+    let n6: u64 = mr_find_nul(payload, p5)
+    if n6 >= payload.len { return .None }
+    let public_name: str = std.text.from_utf8_lossy(payload[p5..n6])
+    let p6: u64 = n6 + 1u64
+    let upstream_state: str = std.text.from_utf8_lossy(payload[p6..payload.len])
+    let conn_opt: Option<u64> = try {
+        .Some(std.text.parse_u64(conn_txt)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let exp_opt: Option<u64> = try {
+        .Some(std.text.parse_u64(exp_txt)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let gen_opt: Option<u64> = try {
+        .Some(std.text.parse_u64(gen_txt)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    let conn_id: u64 = match conn_opt { .Some(v) => v, .None => return .None }
+    let expires_at_s: u64 = match exp_opt { .Some(v) => v, .None => return .None }
+    let upstream_gen: u64 = match gen_opt { .Some(v) => v, .None => return .None }
+    if conn_id != expected_conn_id { return .None }
+    if now_s >= expires_at_s { return .None }
+    .Some(SealedState {
+        conn_id,
+        server,
+        method,
+        public_name,
+        upstream_gen,
+        expires_at_s,
+        upstream_state,
+    })
+}
+
+priv fn mr_obj_new() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn mr_get_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match std.json.Value.get_view(v, key) {
+        .Some(fv) => .Some(fv.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn mr_set_field(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let replaced: bool = false
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == key {
+                    if !replaced {
+                        nk.push(k)
+                        nv.push(value.clone())
+                        replaced = true
+                    }
+                } else {
+                    nk.push(k)
+                    nv.push(values.get(i).clone())
+                }
+            }
+            if !replaced {
+                nk.push(key.clone())
+                nv.push(value.clone())
+            }
+            .Object { keys: nk, values: nv }
+        },
+        _ => v,
+    }
+}
+
+/// Stamps `_meta["io.modelcontextprotocol/subscriptionId"]` on a notification's params.
+pub fn stamp_notification_subscription(notification_json: str, subscription_id: str) -> str {
+    let parsed_opt: Option<std.json.Value> = try {
+        let pv: std.json.Value = std.json.Value.parse(notification_json)?
+        if !(pv is .Object { .. }) { .None } else { .Some(pv) }
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    let parsed: std.json.Value = match parsed_opt {
+        .Some(v) => v,
+        .None => return notification_json.clone(),
+    }
+    let params_base: std.json.Value = match mr_get_field(parsed, "params") {
+        .Some(pv) => match pv {
+            .Object { .. } => pv,
+            _ => mr_obj_new(),
+        },
+        .None => mr_obj_new(),
+    }
+    let meta_base: std.json.Value = match mr_get_field(params_base, "_meta") {
+        .Some(mv) => match mv {
+            .Object { .. } => mv,
+            _ => mr_obj_new(),
+        },
+        .None => mr_obj_new(),
+    }
+    let meta_new: std.json.Value = mr_set_field(
+        meta_base,
+        META_KEY_SUBSCRIPTION_ID,
+        .Str { value: subscription_id.clone() },
+    )
+    let params_new: std.json.Value = mr_set_field(params_base, "_meta", meta_new)
+    let out: std.json.Value = mr_set_field(parsed, "params", params_new)
+    std.json.Value.encode(out)
+}
+
+/// Subscription filter declared by one `subscriptions/listen` subscriber.
+@derive(Eq, Show)
+pub struct SubFilter {
+    pub tools_list_changed: bool
+    pub prompts_list_changed: bool
+    pub resources_list_changed: bool
+    pub resource_uris: Vec<str>,
+}
+
+/// Empty filter that matches no notifications.
+pub fn SubFilter.empty() -> SubFilter {
+    SubFilter {
+        tools_list_changed: false,
+        prompts_list_changed: false,
+        resources_list_changed: false,
+        resource_uris: Vec.with_capacity(0u64),
+    }
+}
+
+/// Filter subscribing to all list-change notifications.
+pub fn SubFilter.all() -> SubFilter {
+    SubFilter {
+        tools_list_changed: true,
+        prompts_list_changed: true,
+        resources_list_changed: true,
+        resource_uris: Vec.with_capacity(0u64),
+    }
+}
+
+/// Filter for one legacy `resources/subscribe` URI.
+pub fn SubFilter.resource(uri: str) -> SubFilter {
+    let uris: Vec<str> = Vec.with_capacity(1u64)
+    uris.push(uri.clone())
+    SubFilter {
+        tools_list_changed: false,
+        prompts_list_changed: false,
+        resources_list_changed: false,
+        resource_uris: uris,
+    }
+}
+
+/// One active downstream subscription.
+@derive(Eq, Show)
+pub struct Subscription {
+    pub conn_id: u64,
+    pub subscription_id: str,
+    pub filter: SubFilter,
+}
+
+/// Tracks per-connection subscriptions and fans notifications out with subscriptionId stamps.
+pub struct SubHub {
+    priv subs: Vec<Subscription>,
+}
+
+/// Creates an empty subscription hub.
+pub fn SubHub.new() -> SubHub {
+    SubHub { subs: Vec.with_capacity(0u64) }
+}
+
+priv fn mr_str_contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        match items.get_view(i) {
+            .Some(v) => if v == needle { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
+/// Registers or replaces a subscriber's filter for `(conn_id, subscription_id)`.
+pub fn SubHub.subscribe(
+    mut h: SubHub,
+    conn_id: u64,
+    subscription_id: str,
+    filter: SubFilter,
+) {
+    for i in 0..h.subs.len() {
+        let opt: Option<Subscription> = h.subs.get_cloned(i)
+        match opt {
+            .Some(sub) => {
+                if sub.conn_id == conn_id && sub.subscription_id == subscription_id {
+                    let updated: Subscription = Subscription {
+                        conn_id,
+                        subscription_id: subscription_id.clone(),
+                        filter: filter.clone(),
+                    }
+                    let nv: Vec<Subscription> = Vec.with_capacity(h.subs.len())
+                    for j in 0..h.subs.len() {
+                        if j == i {
+                            nv.push(updated.clone())
+                        } else {
+                            match h.subs.get_cloned(j) {
+                                .Some(other) => nv.push(other),
+                                .None => (),
+                            }
+                        }
+                    }
+                    h.subs = nv
+                    return
+                }
+            },
+            .None => (),
+        }
+    }
+    h.subs.push(Subscription { conn_id, subscription_id: subscription_id.clone(), filter: filter.clone() })
+}
+
+/// Translates a legacy `resources/subscribe` into a URI-scoped subscription filter.
+pub fn SubHub.legacy_subscribe(
+    mut h: SubHub,
+    conn_id: u64,
+    subscription_id: str,
+    uri: str,
+) -> SubFilter {
+    let filter: SubFilter = SubFilter.resource(uri)
+    h.subscribe(conn_id, subscription_id, filter)
+    filter
+}
+
+/// Removes a URI from a legacy resource subscription; drops the subscription when empty.
+pub fn SubHub.legacy_unsubscribe(
+    mut h: SubHub,
+    conn_id: u64,
+    subscription_id: str,
+    uri: str,
+) -> bool {
+    let nv: Vec<Subscription> = Vec.with_capacity(h.subs.len())
+    let removed: bool = false
+    for i in 0..h.subs.len() {
+        let opt: Option<Subscription> = h.subs.get_cloned(i)
+        let sub: Subscription = match opt { .Some(v) => v, .None => break }
+        if sub.conn_id == conn_id && sub.subscription_id == subscription_id {
+            let uris: Vec<str> = Vec.with_capacity(sub.filter.resource_uris.len())
+            let matched: bool = false
+            for j in 0..sub.filter.resource_uris.len() {
+                match sub.filter.resource_uris.get_cloned(j) {
+                    .Some(u) => {
+                        if u == uri {
+                            matched = true
+                        } else {
+                            uris.push(u)
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            if matched {
+                removed = true
+            }
+            let keep: bool = sub.filter.tools_list_changed
+                || sub.filter.prompts_list_changed
+                || sub.filter.resources_list_changed
+                || uris.len() > 0u64
+            if keep {
+                nv.push(Subscription {
+                    conn_id: sub.conn_id,
+                    subscription_id: sub.subscription_id,
+                    filter: SubFilter {
+                        tools_list_changed: sub.filter.tools_list_changed,
+                        prompts_list_changed: sub.filter.prompts_list_changed,
+                        resources_list_changed: sub.filter.resources_list_changed,
+                        resource_uris: uris,
+                    },
+                })
+            }
+        } else {
+            nv.push(sub)
+        }
+    }
+    h.subs = nv
+    removed
+}
+
+/// Removes one subscription, returning true when it existed.
+pub fn SubHub.unsubscribe(
+    mut h: SubHub,
+    conn_id: u64,
+    subscription_id: str,
+) -> bool {
+    let nv: Vec<Subscription> = Vec.with_capacity(h.subs.len())
+    let removed: bool = false
+    for i in 0..h.subs.len() {
+        let opt: Option<Subscription> = h.subs.get_cloned(i)
+        let sub: Subscription = match opt { .Some(v) => v, .None => break }
+        if sub.conn_id == conn_id && sub.subscription_id == subscription_id {
+            removed = true
+        } else {
+            nv.push(sub)
+        }
+    }
+    h.subs = nv
+    removed
+}
+
+/// Removes every subscription owned by `conn_id`, returning how many were dropped.
+pub fn SubHub.remove_connection(mut h: SubHub, conn_id: u64) -> u64 {
+    let nv: Vec<Subscription> = Vec.with_capacity(h.subs.len())
+    let removed: u64 = 0u64
+    for i in 0..h.subs.len() {
+        let opt: Option<Subscription> = h.subs.get_cloned(i)
+        let sub: Subscription = match opt { .Some(v) => v, .None => break }
+        if sub.conn_id == conn_id {
+            removed += 1u64
+        } else {
+            nv.push(sub)
+        }
+    }
+    h.subs = nv
+    removed
+}
+
+/// Number of active subscriptions.
+pub fn SubHub.len(h: SubHub) -> u64 {
+    h.subs.len()
+}
+
+/// Union of all subscriber filters (deterministic, deduplicated sorted URI list).
+pub fn SubHub.union_filter(h: SubHub) -> SubFilter {
+    let tools: bool = false
+    let prompts: bool = false
+    let resources: bool = false
+    let uris: Vec<str> = Vec.with_capacity(0u64)
+    for i in 0..h.subs.len() {
+        let opt: Option<Subscription> = h.subs.get_cloned(i)
+        let sub: Subscription = match opt { .Some(v) => v, .None => break }
+        if sub.filter.tools_list_changed { tools = true }
+        if sub.filter.prompts_list_changed { prompts = true }
+        if sub.filter.resources_list_changed { resources = true }
+        for j in 0..sub.filter.resource_uris.len() {
+            match sub.filter.resource_uris.get_cloned(j) {
+                .Some(u) => {
+                    if !mr_str_contains(uris, u) {
+                        uris.push(u)
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    let sorted: Vec<str> = Vec.with_capacity(uris.len())
+    for i in 0..uris.len() {
+        match uris.get_cloned(i) {
+            .Some(item) => {
+                sorted.push(item.clone())
+                let pos: u64 = sorted.len() - 1u64
+                let j: u64 = pos
+                while j > 0u64 {
+                    let a_opt: Option<str> = sorted.get_cloned(j)
+                    let b_opt: Option<str> = sorted.get_cloned(j - 1u64)
+                    let a: str = match a_opt { .Some(v) => v, .None => break }
+                    let b: str = match b_opt { .Some(v) => v, .None => break }
+                    let ab: [u8] = a
+                    let bb: [u8] = b
+                    if std.bytes.cmp(ab, bb) is .Less {
+                        sorted.swap(j, j - 1u64)
+                        j -= 1u64
+                    } else {
+                        break
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    SubFilter {
+        tools_list_changed: tools,
+        prompts_list_changed: prompts,
+        resources_list_changed: resources,
+        resource_uris: sorted,
+    }
+}
+
+/// Fans a tool list-changed notification to matching subscribers, stamping each subscriptionId.
+pub fn SubHub.fanout_tools_changed(
+    h: SubHub,
+    notification_json: str,
+) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = Vec.with_capacity(h.subs.len())
+    for i in 0..h.subs.len() {
+        let opt: Option<Subscription> = h.subs.get_cloned(i)
+        let sub: Subscription = match opt { .Some(v) => v, .None => break }
+        if sub.filter.tools_list_changed {
+            let stamped: str = stamp_notification_subscription(
+                notification_json,
+                sub.subscription_id,
+            )
+            out.push((sub.conn_id, stamped))
+        }
+    }
+    out
+}
+
+/// Fans a prompt list-changed notification to matching subscribers.
+pub fn SubHub.fanout_prompts_changed(
+    h: SubHub,
+    notification_json: str,
+) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = Vec.with_capacity(h.subs.len())
+    for i in 0..h.subs.len() {
+        let opt: Option<Subscription> = h.subs.get_cloned(i)
+        let sub: Subscription = match opt { .Some(v) => v, .None => break }
+        if sub.filter.prompts_list_changed {
+            let stamped: str = stamp_notification_subscription(
+                notification_json,
+                sub.subscription_id,
+            )
+            out.push((sub.conn_id, stamped))
+        }
+    }
+    out
+}
+
+/// Fans a resource-updated notification for `uri` to matching subscribers.
+pub fn SubHub.fanout_resource_updated(
+    h: SubHub,
+    notification_json: str,
+    uri: str,
+) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = Vec.with_capacity(h.subs.len())
+    for i in 0..h.subs.len() {
+        let opt: Option<Subscription> = h.subs.get_cloned(i)
+        let sub: Subscription = match opt { .Some(v) => v, .None => break }
+        let matches: bool = sub.filter.resources_list_changed
+            || mr_str_contains(sub.filter.resource_uris, uri)
+        if matches {
+            let stamped: str = stamp_notification_subscription(
+                notification_json,
+                sub.subscription_id,
+            )
+            out.push((sub.conn_id, stamped))
+        }
+    }
+    out
+}
+
+/// Maps a monotonic gateway progress token to the originating connection and raw token.
+@derive(Eq, Show)
+pub struct ProgressOwner {
+    pub gateway_token: u64,
+    pub conn_id: u64,
+    pub orig_token_raw: str,
+}
+
+/// Per-connection progress token allocator ensuring concurrent agents never collide.
+pub struct ProgressMap {
+    priv next: u64,
+    priv entries: Vec<ProgressOwner>,
+}
+
+/// Creates an empty progress map with tokens starting at 1.
+pub fn ProgressMap.new() -> ProgressMap {
+    ProgressMap { next: 1u64, entries: Vec.with_capacity(0u64) }
+}
+
+/// Allocates a fresh gateway progress token bound to `(conn_id, orig_token_raw)`.
+pub fn ProgressMap.register(
+    mut p: ProgressMap,
+    conn_id: u64,
+    orig_token_raw: str,
+) -> u64 {
+    let tok: u64 = p.next
+    p.next += 1u64
+    p.entries.push(ProgressOwner {
+        gateway_token: tok,
+        conn_id,
+        orig_token_raw: orig_token_raw.clone(),
+    })
+    tok
+}
+
+/// Looks up a gateway token, returning `(conn_id, orig_token_raw)`.
+pub fn ProgressMap.lookup(p: ProgressMap, gateway_token: u64) -> Option<(u64, str)> {
+    for i in 0..p.entries.len() {
+        let opt: Option<ProgressOwner> = p.entries.get_cloned(i)
+        let owner: ProgressOwner = match opt { .Some(v) => v, .None => break }
+        if owner.gateway_token == gateway_token {
+            return .Some((owner.conn_id, owner.orig_token_raw))
+        }
+    }
+    .None
+}
+
+/// Returns the original upstream token only when `gateway_token` belongs to `conn_id`.
+pub fn ProgressMap.route_for_connection(
+    p: ProgressMap,
+    gateway_token: u64,
+    conn_id: u64,
+) -> Option<str> {
+    match p.lookup(gateway_token) {
+        .Some(pair) => {
+            let (owner_conn, raw) = pair
+            if owner_conn == conn_id { .Some(raw) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+/// Removes a gateway token after completion; returns true if it existed.
+pub fn ProgressMap.remove(mut p: ProgressMap, gateway_token: u64) -> bool {
+    let nv: Vec<ProgressOwner> = Vec.with_capacity(p.entries.len())
+    let removed: bool = false
+    for i in 0..p.entries.len() {
+        let opt: Option<ProgressOwner> = p.entries.get_cloned(i)
+        let owner: ProgressOwner = match opt { .Some(v) => v, .None => break }
+        if owner.gateway_token == gateway_token {
+            removed = true
+        } else {
+            nv.push(owner)
+        }
+    }
+    p.entries = nv
+    removed
+}
+
+/// Removes all progress tokens owned by a closed connection, returning the count removed.
+pub fn ProgressMap.remove_connection(mut p: ProgressMap, conn_id: u64) -> u64 {
+    let nv: Vec<ProgressOwner> = Vec.with_capacity(p.entries.len())
+    let removed: u64 = 0u64
+    for i in 0..p.entries.len() {
+        let opt: Option<ProgressOwner> = p.entries.get_cloned(i)
+        let owner: ProgressOwner = match opt { .Some(v) => v, .None => break }
+        if owner.conn_id == conn_id {
+            removed += 1u64
+        } else {
+            nv.push(owner)
+        }
+    }
+    p.entries = nv
+    removed
+}
+
+/// Number of active progress mappings.
+pub fn ProgressMap.len(p: ProgressMap) -> u64 {
+    p.entries.len()
+}
+
+/// Namespaces an upstream task id as `tasks/<server>/<upstream_task_id>`.
+pub fn namespace_task_id(server: str, upstream_task_id: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        server.len() + upstream_task_id.len + 16u64,
+    )
+    out.push_str("tasks/")
+    out.push_str(server)
+    out.push_byte('/')
+    out.push_str(upstream_task_id)
+    out.into_str_lossy()
+}
+
+/// Splits `tasks/<server>/<upstream_task_id>` back into `(server, upstream_task_id)`.
+pub fn unnamespace_task_id(public_id: str) -> Option<(str, str)> {
+    if !public_id.starts_with("tasks/") { return .None }
+    let b: [u8] = public_id
+    let after: u64 = 6u64
+    let mut_slash: u64 = for i in after..b.len {
+        if b[i] == '/' { break i }
+    } else { b.len }
+    if mut_slash >= b.len || mut_slash == after { return .None }
+    let server: str = public_id[after..mut_slash].clone()
+    let rest: str = public_id[mut_slash + 1u64..b.len].clone()
+    .Some((server, rest))
+}

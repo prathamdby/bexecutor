@@ -1,0 +1,273 @@
+namespace bexec.ipc
+
+priv fn probe_locks(paths: EndpointPaths, l: view DaemonLocks) -> Result<(), std.sys.IoError>
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.os.Libc }
+{
+    try {
+        let sock_st: std.sys.Stat = std.sys.Fs.stat(paths.socket_path)?
+        assert !(sock_st.kind is .Dir)
+        assert (sock_st.mode & 0o777u16) == 0o600u16
+
+        let pid_opt: Option<u32> = read_daemon_pid(paths)
+        match pid_opt {
+            .Some(pid) => assert pid == std.sys.Process.pid(),
+            .None => assert false,
+        }
+        let pid_st: std.sys.Stat = std.sys.Fs.stat(paths.pid_path)?
+        assert (pid_st.mode & 0o777u16) == 0o600u16
+
+        let client: std.os.Fd = std.sys.Unix.connect(paths.socket_path)?
+        defer std.sys.Net.close_quiet(move client)
+        let server: std.os.Fd = std.sys.Net.accept(DaemonLocks.listener(l))?
+        defer std.sys.Net.close_quiet(move server)
+        assert verify_same_uid(client)
+        assert verify_same_uid(server)
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+}
+
+test "frame roundtrip covers 0B, 1B, and 64KiB payloads over Unix.pair" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (a, b): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+
+        let empty: Vec<u8> = Vec.new<u8>()
+        write_frame(a, KIND_PING, empty.view_of())?
+        let f0_opt: Option<Frame> = read_frame(b, MAX_FRAME_BYTES)?
+        let f0: Frame = match f0_opt {
+            .Some(f) => f,
+            .None => fail std.sys.io(.UnexpectedEof, "frame-0"),
+        }
+        assert f0.kind == KIND_PING
+        assert f0.payload.len() == 0u64
+
+        let one: [u8] = [65u8]
+        write_frame(a, KIND_MCP_MSG, one)?
+        let f1_opt: Option<Frame> = read_frame(b, MAX_FRAME_BYTES)?
+        let f1: Frame = match f1_opt {
+            .Some(f) => f,
+            .None => fail std.sys.io(.UnexpectedEof, "frame-1"),
+        }
+        assert f1.kind == KIND_MCP_MSG
+        assert std.bytes.eq(f1.payload.view_of(), one)
+
+        let big: Vec<u8> = Vec.filled(65536u64, 0x5Au8)
+        write_frame(a, KIND_CONTROL_RESP, big.view_of())?
+        let f2_opt: Option<Frame> = read_frame(b, MAX_FRAME_BYTES)?
+        let f2: Frame = match f2_opt {
+            .Some(f) => f,
+            .None => fail std.sys.io(.UnexpectedEof, "frame-2"),
+        }
+        assert f2.kind == KIND_CONTROL_RESP
+        assert f2.payload.len() == 65536u64
+        assert std.bytes.eq(f2.payload.view_of(), big.view_of())
+    }
+}
+
+test "frame oversized payloads and truncated payloads are rejected" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (a, b): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+
+        let oversized_write: Vec<u8> = Vec.filled(MAX_FRAME_BYTES + 1u64, 1u8)
+        let wr_err: Result<(), std.sys.IoError> = try {
+            write_frame(a, KIND_MCP_MSG, oversized_write.view_of())?
+            Result.Ok { value: () }
+        } catch { e => Result.Err { error: e } }
+        match wr_err {
+            .Err { error } => assert error.kind is std.sys.IoKind.Invalid,
+            .Ok { .. } => assert false,
+        }
+
+        let small: [u8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        write_frame(a, KIND_MCP_MSG, small)?
+        let rd_err: Result<Option<Frame>, std.sys.IoError> = try {
+            Result.Ok { value: read_frame(b, 4u64)? }
+        } catch { e => Result.Err { error: e } }
+        match rd_err {
+            .Err { error } => assert error.kind is std.sys.IoKind.Invalid,
+            .Ok { .. } => assert false,
+        }
+
+        let (c, d): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move d)
+        let truncated: [u8] = [5u8, 0u8, 0u8, 0u8, KIND_MCP_MSG, 65u8, 66u8]
+        let send_res: Result<(), std.sys.IoError> = try {
+            std.sys.Net.send(c, truncated)?
+            Result.Ok { value: () }
+        } catch { e => Result.Err { error: e } }
+        std.sys.Net.close_quiet(move c)
+        match send_res {
+            .Ok { .. } => (),
+            .Err { error } => fail error,
+        }
+        let trunc_err: Result<Option<Frame>, std.sys.IoError> = try {
+            Result.Ok { value: read_frame(d, MAX_FRAME_BYTES)? }
+        } catch { e => Result.Err { error: e } }
+        match trunc_err {
+            .Err { error } => assert error.kind is std.sys.IoKind.UnexpectedEof,
+            .Ok { .. } => assert false,
+        }
+    }
+}
+
+test "read_frame returns None on clean EOF before header" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (a, b): (std.os.Fd, std.os.Fd) = std.sys.Unix.pair()?
+        std.sys.Net.close_quiet(move a)
+        defer std.sys.Net.close_quiet(move b)
+        let eof_opt: Option<Frame> = read_frame(b, MAX_FRAME_BYTES)?
+        assert eof_opt is .None
+    }
+}
+
+test "Hello and HelloAck codecs round-trip and reject malformed JSON" {
+    let hello: Vec<u8> = encode_hello("build-7", "cli")
+    let decoded: Option<HelloMsg> = decode_hello(hello.view_of())
+    let msg: HelloMsg = match decoded {
+        .Some(m) => m,
+        .None => fail std.json.Bad { at: 0u64, expected: "hello", found: std.json.Token.Other },
+    }
+    assert msg.major == IPC_MAJOR
+    assert msg.build_id == "build-7"
+    assert msg.client_role == "cli"
+    assert decode_hello_major(hello.view_of()) == Option.Some(IPC_MAJOR)
+    assert decode_hello(std.bytes.of_str("not-json").view_of()) is .None
+    assert decode_hello(std.bytes.of_str("").view_of()) is .None
+    assert decode_hello_major(std.bytes.of_str("{\"major\":1}").view_of()) is .None
+
+    let ack_bytes: Vec<u8> = encode_hello_ack(true, 4242u32, "build-7", "inst-a")
+    let ack_opt: Option<HelloAckMsg> = decode_hello_ack(ack_bytes.view_of())
+    let ack: HelloAckMsg = match ack_opt {
+        .Some(a) => a,
+        .None => fail std.json.Bad { at: 0u64, expected: "ack", found: std.json.Token.Other },
+    }
+    assert ack.major == IPC_MAJOR
+    assert ack.ok
+    assert ack.daemon_pid == 4242u32
+    assert ack.build_id == "build-7"
+    assert ack.instance_id == "inst-a"
+    assert decode_hello_ack(std.bytes.of_str("{\"major\":1}").view_of()) is .None
+}
+
+test "runtime dir 0700, socket 0600, peer uid, alive contention, and retire keep alive inode" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("bexec-ipc-locks")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let dir: str = std.path.join(root, "run")
+
+        ensure_runtime_dir(dir)?
+        let dir_st: std.sys.Stat = std.sys.Fs.stat(dir)?
+        assert dir_st.kind is .Dir
+        assert (dir_st.mode & 0o777u16) == 0o700u16
+
+        let paths: EndpointPaths = endpoint_paths_in(dir)
+        assert read_daemon_pid(paths) is .None
+
+        let l1_res = acquire_daemon_locks(paths)
+        let l1: DaemonLocks = match l1_res {
+            .Ok { value: l } => l,
+            .Err { error } => fail error,
+        }
+
+        let probe_res: Result<(), std.sys.IoError> = probe_locks(paths, l1)
+        let l2_res = acquire_daemon_locks(paths)
+        let contended: bool = match l2_res {
+            .Ok { value: l2 } => {
+                DaemonLocks.retire(move l2, paths)
+                false
+            },
+            .Err { error } => error.kind is std.sys.IoKind.WouldBlock,
+        }
+        let alive_before_res: Result<std.sys.Stat, std.sys.IoError> = try {
+            Result.Ok { value: std.sys.Fs.stat(paths.alive_lock_path)? }
+        } catch { e => Result.Err { error: e } }
+
+        DaemonLocks.retire(move l1, paths)
+        match probe_res {
+            .Ok { .. } => (),
+            .Err { error } => fail error,
+        }
+        assert contended
+        let alive_before: std.sys.Stat = match alive_before_res {
+            .Ok { value: st } => st,
+            .Err { error } => fail error,
+        }
+
+        assert !(std.sys.Fs.exists(paths.socket_path)?)
+        assert !(std.sys.Fs.exists(paths.pid_path)?)
+        assert read_daemon_pid(paths) is .None
+        let alive_after: std.sys.Stat = std.sys.Fs.stat(paths.alive_lock_path)?
+        assert alive_after.file_id() == alive_before.file_id()
+
+        let l3_res = acquire_daemon_locks(paths)
+        let l3: DaemonLocks = match l3_res {
+            .Ok { value: l } => l,
+            .Err { error } => fail error,
+        }
+        defer DaemonLocks.retire(move l3, paths)
+        let alive_reused: std.sys.Stat = std.sys.Fs.stat(paths.alive_lock_path)?
+        assert alive_reused.file_id() == alive_before.file_id()
+    }
+}
+
+test "stale regular file at socket path is replaced cleanly and directory is refused" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("bexec-ipc-stale")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let dir: str = std.path.join(root, "stale-run")
+
+        ensure_runtime_dir(dir)?
+        let paths: EndpointPaths = endpoint_paths_in(dir)
+        std.sys.write_text(paths.socket_path, "stale-regular-file")?
+        let before: std.sys.Stat = std.sys.Fs.stat(paths.socket_path)?
+        assert before.kind is .File
+
+        let l_res = acquire_daemon_locks(paths)
+        let l: DaemonLocks = match l_res {
+            .Ok { value: v } => v,
+            .Err { error } => fail error,
+        }
+        defer DaemonLocks.retire(move l, paths)
+        let sock_st: std.sys.Stat = std.sys.Fs.stat(paths.socket_path)?
+        assert !(sock_st.kind is .Dir)
+        assert (sock_st.mode & 0o777u16) == 0o600u16
+
+        let dir_paths: EndpointPaths = endpoint_paths_in(std.path.join(root, "dir-run"))
+        ensure_runtime_dir(dir_paths.runtime_dir)?
+        std.sys.Fs.create_dir_mode(dir_paths.socket_path, 448u32)?
+        let refused = acquire_daemon_locks(dir_paths)
+        match refused {
+            .Ok { value: l2 } => {
+                DaemonLocks.retire(move l2, dir_paths)
+                assert false
+            },
+            .Err { error } => assert error.kind is std.sys.IoKind.IsDir,
+        }
+    }
+}
+
+test "ensure_runtime_dir rejects a non-0700 directory" {
+    provide { std.sys.Host, std.os.Libc } {
+        let td = std.r#test.TempDir.with_prefix("bexec-ipc-mode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let dir: str = std.path.join(root, "bad-mode")
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        let fd: std.os.Fd = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 493u32)?
+        let res: Result<(), std.sys.IoError> = try {
+            ensure_runtime_dir(dir)?
+            Result.Ok { value: () }
+        } catch { e => Result.Err { error: e } }
+        match res {
+            .Err { error } => assert error.kind is std.sys.IoKind.Denied,
+            .Ok { .. } => assert false,
+        }
+    }
+}

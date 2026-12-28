@@ -1,0 +1,636 @@
+// Comprehensive unit & end-to-end release tests for bexec_daemon.
+namespace bexec.daemon
+
+priv fn dt_make_stdio_cfg(slug: str, command: str, args: Vec<str>) -> bexec.config.ServerConfig {
+    bexec.config.ServerConfig {
+        slug: slug.clone(),
+        transport: bexec.config.TransportKind.Stdio,
+        command: command.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: Vec.new<(str, str)>(),
+        url: "",
+        headers: Vec.new<(str, str)>(),
+        oauth: Option.None {},
+        disabled: false,
+        timeout_ms: 10_000u64,
+        startup_timeout_ms: 10_000u64,
+        protocol: bexec.config.ProtocolPref.Auto,
+        allow_http: false,
+        allow_private_ips: false,
+        pin_schemas: false,
+        enabled_tools: Vec.new<str>(),
+        disabled_tools: Vec.new<str>(),
+    }
+}
+
+priv fn dt_make_dedup(cfg: bexec.config.ServerConfig) -> bexec.config.DedupServer {
+    let fp: str = bexec.config.fingerprint_server(cfg.clone())
+    bexec.config.DedupServer {
+        canonical_slug: cfg.slug.clone(),
+        aliases: Vec.new<str>(),
+        fingerprint: fp,
+        config: cfg.clone(),
+    }
+}
+
+priv fn dt_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let ts: u64 = std.sys.Clock.now()
+    let pid: u32 = std.sys.Process.pid()
+    let dir: str = "/tmp/bexec-daemon-test-${tag}-${pid}-${ts}"
+    std.sys.Fs.create_dir_mode(dir.clone(), 448u32)?
+    dir
+}
+
+priv fn dt_write_mock_mcp_script(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    sb.push_str("import json, sys\n")
+    sb.push_str("mode = sys.argv[1] if len(sys.argv) > 1 else 'modern'\n")
+    sb.push_str("if mode == 'modern_noisy':\n")
+    sb.push_str("    sys.stdout.write('STRAY_BANNER: booting mock server\\n')\n")
+    sb.push_str("    sys.stdout.flush()\n")
+    sb.push_str("    for k in range(320):\n")
+    sb.push_str("        sys.stderr.write(('stderr-flood-line-%04d-' % k) + ('X' * 240) + '\\n')\n")
+    sb.push_str("    sys.stderr.flush()\n")
+    sb.push_str("for raw in sys.stdin:\n")
+    sb.push_str("    line = raw.strip()\n")
+    sb.push_str("    if not line:\n")
+    sb.push_str("        continue\n")
+    sb.push_str("    req = json.loads(line)\n")
+    sb.push_str("    if 'id' not in req:\n")
+    sb.push_str("        continue\n")
+    sb.push_str("    rid = req['id']\n")
+    sb.push_str("    m = req.get('method', '')\n")
+    sb.push_str("    p = req.get('params') or {}\n")
+    sb.push_str("    def ok(res):\n")
+    sb.push_str("        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'result': res}) + '\\n')\n")
+    sb.push_str("        sys.stdout.flush()\n")
+    sb.push_str("    def err(code, msg):\n")
+    sb.push_str("        sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': rid, 'error': {'code': code, 'message': msg}}) + '\\n')\n")
+    sb.push_str("        sys.stdout.flush()\n")
+    sb.push_str("    if m == 'server/discover':\n")
+    sb.push_str("        if mode == 'legacy':\n")
+    sb.push_str("            err(-32601, 'method not found')\n")
+    sb.push_str("        else:\n")
+    sb.push_str("            ok({'resultType': 'complete', 'protocolVersion': '2026-07-28', 'capabilities': {'tools': {}, 'resources': {}, 'prompts': {}}, '_meta': {'io.modelcontextprotocol/serverInfo': {'name': 'mock-modern', 'version': '1.0'}}})\n")
+    sb.push_str("    elif m == 'initialize':\n")
+    sb.push_str("        ok({'protocolVersion': '2025-11-25', 'capabilities': {'tools': {}, 'resources': {}, 'prompts': {}}, 'serverInfo': {'name': 'mock-legacy', 'version': '1.0'}})\n")
+    sb.push_str("    elif m == 'tools/list':\n")
+    sb.push_str("        ok({'tools': [{'name': 'echo', 'description': 'Echo message', 'inputSchema': {'type': 'object', 'properties': {'msg': {'type': 'string'}}}}]})\n")
+    sb.push_str("    elif m == 'resources/list':\n")
+    sb.push_str("        ok({'resources': [{'uri': 'file:///hello.txt', 'name': 'hello', 'mimeType': 'text/plain'}]})\n")
+    sb.push_str("    elif m == 'resources/templates/list':\n")
+    sb.push_str("        ok({'resourceTemplates': []})\n")
+    sb.push_str("    elif m == 'prompts/list':\n")
+    sb.push_str("        ok({'prompts': [{'name': 'greet', 'description': 'Greet user'}]})\n")
+    sb.push_str("    elif m == 'tools/call':\n")
+    sb.push_str("        args = p.get('arguments') or {}\n")
+    sb.push_str("        msg = args.get('msg', 'empty')\n")
+    sb.push_str("        ok({'content': [{'type': 'text', 'text': 'echo:' + str(msg)}], 'isError': False})\n")
+    sb.push_str("    elif m == 'resources/read':\n")
+    sb.push_str("        uri = p.get('uri', '')\n")
+    sb.push_str("        if uri == 'file:///hello.txt':\n")
+    sb.push_str("            ok({'contents': [{'uri': 'file:///hello.txt', 'mimeType': 'text/plain', 'text': 'hello-world'}]})\n")
+    sb.push_str("        else:\n")
+    sb.push_str("            err(-32002, 'not found')\n")
+    sb.push_str("    elif m == 'prompts/get':\n")
+    sb.push_str("        ok({'messages': [{'role': 'user', 'content': {'type': 'text', 'text': 'hi'}}]})\n")
+    sb.push_str("    else:\n")
+    sb.push_str("        err(-32601, 'unknown method')\n")
+    let af: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 448u32)?
+    let wr: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(af, sb.view_of())?
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+    match wr {
+        .Ok { .. } => std.sys.AtomicFile.commit(move af)?,
+        .Err { error } => {
+            std.sys.AtomicFile.abort(move af)
+            fail error
+        },
+    }
+}
+
+priv fn dt_cleanup_path(path: str) needs { std.sys.Fs } {
+    let _ok: bool = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn dt_cleanup_dir(dir: str) needs { std.sys.Fs } {
+    let _ok: bool = try { std.sys.Fs.remove(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn dt_slot_state(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>, slug: str) -> Option<ServerState> {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> Option<ServerState> {
+        for i in 0..c.slots.len() {
+            if c.slots[i].assigned && c.slots[i].slug == slug {
+                return Option.Some { value: c.slots[i].breaker.state }
+            }
+        }
+        Option.None {}
+    })
+}
+
+priv fn dt_set_shutdown(s: view std.sync.Shared<std.sync.Atomic<bool>>, v: bool) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(s, |a: std.sync.Atomic<bool>| -> () {
+        std.sync.Atomic.store(a, v, .Release)
+    })
+}
+
+test "circuit breaker state machine, auth/tool non-tripping, 60s reset, and state.json 0600 roundtrip" {
+    provide { std.sys.Host } {
+        // 5 crashes within 60s -> Quarantined
+        let b1: CircuitBreaker = CircuitBreaker.with_seed(7u64)
+        let t0: u64 = 100_000u64
+        for i in 0..4u64 {
+            b1.on_crash(t0 + i * 5_000u64, 1i64, "err", "fp-1")
+            assert b1.state is ServerState.Cooldown
+        }
+        b1.on_crash(t0 + 25_000u64, 42i64, "fatal-err", "fp-1")
+        assert b1.state is ServerState.Quarantined
+        assert b1.is_blocked()
+        assert !b1.can_attempt(t0 + 999_999u64)
+        match b1.quarantine {
+            .Some { value: q } => {
+                assert q.reason == "crash_loop"
+                assert q.last_exit == 42i64
+                assert q.fingerprint == "fp-1"
+            },
+            .None => assert false,
+        }
+
+        // 3 consecutive init failures -> Quarantined
+        let b2: CircuitBreaker = CircuitBreaker.with_seed(9u64)
+        b2.on_init_failure(10_000u64, "spawn fail", 1i64, "tail", "fp-2")
+        assert b2.state is ServerState.Cooldown
+        b2.on_init_failure(12_000u64, "spawn fail", 1i64, "tail", "fp-2")
+        assert b2.state is ServerState.Cooldown
+        b2.on_init_failure(14_000u64, "spawn fail", 1i64, "tail", "fp-2")
+        assert b2.state is ServerState.Quarantined
+
+        // 401, 403, and isError / -32602 do NOT trip crash breaker
+        let b3: CircuitBreaker = CircuitBreaker.with_seed(11u64)
+        b3.mark_ready(1_000u64)
+        let c401: FailureClass = classify_http_status(401u16, "Bearer")
+        assert !c401.trips()
+        let c403: FailureClass = classify_http_status(403u16, "Bearer error=\"insufficient_scope\"")
+        assert !c403.trips()
+        let c_tool: FailureClass = classify_jsonrpc_error(-32602i64, false)
+        assert !c_tool.trips()
+        let c_iserr: FailureClass = classify_jsonrpc_error(0i64, true)
+        assert !c_iserr.trips()
+        for _k in 0..10u64 {
+            b3.on_classified_failure(2_000u64, c_tool, 0i64, "", "fp-3")
+            b3.on_classified_failure(2_000u64, c_iserr, 0i64, "", "fp-3")
+        }
+        assert b3.state is ServerState.Ready
+        assert b3.crashes.len() == 0u64
+        b3.on_classified_failure(3_000u64, c401, 0i64, "", "fp-3")
+        assert b3.state is ServerState.NeedsAuth
+        assert b3.crashes.len() == 0u64
+        b3.on_classified_failure(4_000u64, c403, 0i64, "", "fp-3")
+        assert b3.state is ServerState.NeedsScope
+        assert b3.crashes.len() == 0u64
+
+        // 60s healthy reset
+        let b4: CircuitBreaker = CircuitBreaker.with_seed(13u64)
+        b4.on_crash(1_000u64, 1i64, "err", "fp-4")
+        b4.on_crash(2_000u64, 1i64, "err", "fp-4")
+        assert b4.backoff_level == 2u64
+        b4.mark_ready(10_000u64)
+        b4.tick(10_000u64 + READY_RESET_MS)
+        assert b4.backoff_level == 0u64
+        assert b4.consecutive_init_failures == 0u64
+        assert b4.crashes.len() == 0u64
+
+        // state.json 0600 roundtrip
+        let tmp: str = dt_temp_dir("cb")?
+        let state_path: str = std.path.join(tmp.clone(), "state.json")
+        defer dt_cleanup_dir(tmp)
+        defer dt_cleanup_path(state_path.clone())
+
+        let pins: Vec<SchemaPin> = Vec.new<SchemaPin>()
+        pins.push(SchemaPin { server: "srv", tool_name: "echo", hash: "abc123" })
+        let persisted: PersistedCircuitState = PersistedCircuitState {
+            state: ServerState.Quarantined,
+            quarantine: b1.quarantine.clone(),
+            schema_pins: pins,
+        }
+        save_circuit_state(state_path.clone(), persisted)?
+        let st: std.sys.Stat = std.sys.Fs.stat(state_path.clone())?
+        assert (st.mode & 0o777u16) == 0o600u16
+        let loaded_opt: Option<PersistedCircuitState> = load_circuit_state(state_path)
+        match loaded_opt {
+            .Some { value: loaded } => {
+                assert loaded.state is ServerState.Quarantined
+                assert loaded.schema_pins.len() == 1u64
+                assert loaded.schema_pins[0u64].hash == "abc123"
+                match loaded.quarantine {
+                    .Some { value: q } => assert q.fingerprint == "fp-1",
+                    .None => assert false,
+                }
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "StderrRing 64KiB drop-oldest, ANSI strip, and LogRing secret redaction" {
+    let ring: StderrRing = StderrRing.new()
+    let block: Vec<u8> = Vec.filled<u8>(4096u64, 'A')
+    for _i in 0..20u64 {
+        ring.push_bytes(block.view_of())
+    }
+    assert ring.len() == STDERR_RING_MAX_BYTES
+    assert ring.total_bytes() == 81_920u64
+    assert ring.dropped_bytes() == 81_920u64 - STDERR_RING_MAX_BYTES
+    ring.push_bytes("TAIL-MARKER")
+    let tail: str = ring.tail_str(64u64)
+    assert tail.contains("TAIL-MARKER")
+
+    let ansi_ring: StderrRing = StderrRing.with_capacity(1024u64)
+    let esc_bytes: [u8; 17] = [
+        0x1bu8, '[', '3', '1', 'm', 'H', 'E', 'L', 'L', 'O', 0x1bu8, '[', '0', 'm', 0x07u8, '!', '\n',
+    ]
+    ansi_ring.push_bytes(esc_bytes)
+    let cleaned: str = ansi_ring.tail_str(256u64)
+    assert cleaned.contains("HELLO")
+    assert !cleaned.contains("\u{001b}")
+    assert !cleaned.contains("\u{0007}")
+
+    let logs: LogRing = LogRing.with_capacity(3u64)
+    let secrets: [str; 1] = ["sk-topsecret-99999"]
+    logs.push(1u64, "info", "srv", "token=sk-topsecret-99999 ok", secrets)
+    logs.push(2u64, "info", "srv", "second", secrets)
+    logs.push(3u64, "info", "other", "third", secrets)
+    logs.push(4u64, "warn", "srv", "fourth sk-topsecret-99999", secrets)
+    assert logs.len() == 3u64
+    assert logs.dropped() == 1u64
+    let filtered: Vec<LogEntry> = logs.entries_for(Option.Some { value: "srv" }, 10u64)
+    assert filtered.len() == 2u64
+    assert !filtered[1u64].message.contains("sk-topsecret-99999")
+}
+
+test "diff_configs classifies added, updated, removed, and unchanged by (slug, fingerprint)" {
+    let a1: Vec<str> = Vec.new<str>()
+    a1.push("-u")
+    let a2: Vec<str> = Vec.new<str>()
+    a2.push("-v")
+
+    let old_list: Vec<bexec.config.DedupServer> = Vec.new<bexec.config.DedupServer>()
+    old_list.push(dt_make_dedup(dt_make_stdio_cfg("keep", "echo", a1.clone())))
+    old_list.push(dt_make_dedup(dt_make_stdio_cfg("change", "echo", a1.clone())))
+    old_list.push(dt_make_dedup(dt_make_stdio_cfg("drop", "echo", a1.clone())))
+
+    let new_list: Vec<bexec.config.DedupServer> = Vec.new<bexec.config.DedupServer>()
+    new_list.push(dt_make_dedup(dt_make_stdio_cfg("keep", "echo", a1.clone())))
+    new_list.push(dt_make_dedup(dt_make_stdio_cfg("change", "echo", a2)))
+    new_list.push(dt_make_dedup(dt_make_stdio_cfg("fresh", "echo", a1)))
+
+    let diff: ConfigDiff = diff_configs(old_list, new_list)
+    assert diff.unchanged_count == 1u64
+    assert diff.added.len() == 1u64
+    assert diff.added[0u64].canonical_slug == "fresh"
+    assert diff.updated.len() == 1u64
+    assert diff.updated[0u64].canonical_slug == "change"
+    assert diff.removed_slugs.len() == 1u64
+    assert diff.removed_slugs[0u64] == "drop"
+}
+
+test "live stdio_spawn_and_discover handles modern noisy banner+stderr flood and legacy fallback with clean shutdown" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp: str = dt_temp_dir("stdio")?
+        let script_path: str = std.path.join(tmp.clone(), "mock_mcp.py")
+        defer dt_cleanup_dir(tmp)
+        defer dt_cleanup_path(script_path.clone())
+        dt_write_mock_mcp_script(script_path.clone())?
+
+        // 1. Modern 2026-07-28 with stray stdout banner & >64 KiB stderr flood
+        let m_args: Vec<str> = Vec.new<str>()
+        m_args.push("python3")
+        m_args.push("-u")
+        m_args.push(script_path.clone())
+        m_args.push("modern_noisy")
+        let m_cfg: bexec.config.ServerConfig = dt_make_stdio_cfg("mod", "/usr/bin/env", m_args)
+        let m_logs: LogRing = LogRing.new()
+        let m_res = stdio_spawn_and_discover(m_cfg, Vec.new<(str, str)>(), 10_000u64, mut m_logs)
+        match m_res {
+            .Ok { value: pair } => {
+                let (u, cat) = pair
+                assert cat.era is bexec.proto.Era.Modern
+                assert cat.version == bexec.proto.ProtoVersion.V2026_07_28
+                assert cat.tools.len() == 1u64
+                assert cat.resources.len() == 1u64
+                assert u.stderr_ring.total_bytes() > 0u64
+                let call_res = stdio_send_request(
+                    mut u,
+                    "tools/call",
+                    "{\"name\":\"echo\",\"arguments\":{\"msg\":\"modern-ok\"}}",
+                    5_000u64,
+                    mut m_logs,
+                )
+                match call_res {
+                    .Ok { value: rjson } => assert rjson.contains("echo:modern-ok"),
+                    .Err { .. } => assert false,
+                }
+                let _ex: i64 = stdio_shutdown(move u)
+            },
+            .Err { .. } => assert false,
+        }
+
+        // 2. Legacy 2025-11-25 fallback
+        let l_args: Vec<str> = Vec.new<str>()
+        l_args.push("python3")
+        l_args.push("-u")
+        l_args.push(script_path.clone())
+        l_args.push("legacy")
+        let l_cfg: bexec.config.ServerConfig = dt_make_stdio_cfg("leg", "/usr/bin/env", l_args)
+        let l_logs: LogRing = LogRing.new()
+        let l_res = stdio_spawn_and_discover(l_cfg, Vec.new<(str, str)>(), 10_000u64, mut l_logs)
+        match l_res {
+            .Ok { value: pair } => {
+                let (u, cat) = pair
+                assert cat.era is bexec.proto.Era.Legacy
+                assert cat.version == bexec.proto.ProtoVersion.V2025_11_25
+                assert cat.tools.len() == 1u64
+                let call_res = stdio_send_request(
+                    mut u,
+                    "tools/call",
+                    "{\"name\":\"echo\",\"arguments\":{\"msg\":\"legacy-ok\"}}",
+                    5_000u64,
+                    mut l_logs,
+                )
+                match call_res {
+                    .Ok { value: rjson } => assert rjson.contains("echo:legacy-ok"),
+                    .Err { .. } => assert false,
+                }
+                let _ex: i64 = stdio_shutdown(move u)
+            },
+            .Err { .. } => assert false,
+        }
+    }
+}
+
+priv fn dt_run_router_e2e_scoped(
+    core: std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    shutdown_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+    parsed: bexec.config.ParsedConfig,
+    dedup: bexec.config.DedupResult,
+) needs {
+    std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll,
+    std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env,
+    std.sys.Process, std.sys.ProcSys
+} {
+    scope {
+        let slot_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for si in 0..slot_chs.len {
+            let s_idx: u64 = si
+            let t = fork {
+                slot_actor_loop(s_idx, core, slot_chs[s_idx], worker_chs, shutdown_flag)
+            }
+            slot_tasks.push(move t)
+        }
+
+        let summary: ApplyConfigSummary = core_apply_config(core, parsed, dedup, slot_chs, worker_chs)
+        assert summary.added == 2u64
+
+        // Wait up to 12s for healthy -> Ready and crashy -> Quarantined
+        let deadline: u64 = std.sys.Clock.now() + 12_000_000_000u64
+        let healthy_ready: bool = false
+        let crashy_quarantined: bool = false
+        while std.sys.Clock.now() < deadline {
+            match dt_slot_state(core, "healthy") {
+                .Some { value: st } => if st is ServerState.Ready { healthy_ready = true },
+                .None => (),
+            }
+            match dt_slot_state(core, "crashy") {
+                .Some { value: st } => if st is ServerState.Quarantined { crashy_quarantined = true },
+                .None => (),
+            }
+            if healthy_ready && crashy_quarantined {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        assert healthy_ready
+        assert crashy_quarantined
+
+        // Verify Legacy 2025-11-25 era routing + exact raw ID preservation + -32002 error
+        let cid_leg: u64 = core_register_conn(core, 0u64)
+        let leg_conn: ConnState = conn_state_new(0u64, cid_leg)
+
+        let init_rep: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}",
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert init_rep.len() == 1u64
+        assert init_rep[0u64].contains("\"id\":7")
+        assert init_rep[0u64].contains("2025-11-25")
+
+        let tlist_leg: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"leg-list\",\"method\":\"tools/list\",\"params\":{}}",
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert tlist_leg.len() == 1u64
+        assert tlist_leg[0u64].contains("\"id\":\"leg-list\"")
+        assert tlist_leg[0u64].contains("healthy__echo")
+        assert !tlist_leg[0u64].contains("crashy")
+
+        let tcall_leg: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"healthy__echo\",\"arguments\":{\"msg\":\"from-legacy\"}}}",
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert tcall_leg.len() == 1u64
+        assert tcall_leg[0u64].contains("\"id\":11")
+        assert tcall_leg[0u64].contains("echo:from-legacy")
+
+        let rread_leg: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"resources/read\",\"params\":{\"uri\":\"bexec+healthy+file:///hello.txt\"}}",
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert rread_leg.len() == 1u64
+        assert rread_leg[0u64].contains("hello-world")
+        assert rread_leg[0u64].contains("bexec+healthy+file:///hello.txt")
+
+        let rmiss_leg: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"resources/read\",\"params\":{\"uri\":\"bexec+healthy+file:///missing.txt\"}}",
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert rmiss_leg.len() == 1u64
+        assert rmiss_leg[0u64].contains("-32002")
+        core_unregister_conn(core, 0u64, cid_leg)
+
+        // Verify Modern 2026-07-28 era routing + -32002 -> -32602 error translation
+        let cid_mod: u64 = core_register_conn(core, 1u64)
+        let mod_conn: ConnState = conn_state_new(1u64, cid_mod)
+
+        let disc_rep: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"mod-1\",\"method\":\"server/discover\",\"params\":{}}",
+            mut mod_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert disc_rep.len() == 1u64
+        assert disc_rep[0u64].contains("\"id\":\"mod-1\"")
+        assert disc_rep[0u64].contains("2026-07-28")
+
+        let tcall_mod: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"mod-2\",\"method\":\"tools/call\",\"params\":{\"name\":\"healthy__echo\",\"arguments\":{\"msg\":\"from-modern\"}}}",
+            mut mod_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert tcall_mod.len() == 1u64
+        assert tcall_mod[0u64].contains("\"id\":\"mod-2\"")
+        assert tcall_mod[0u64].contains("echo:from-modern")
+
+        let rmiss_mod: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"mod-3\",\"method\":\"resources/read\",\"params\":{\"uri\":\"bexec+healthy+file:///missing.txt\"}}",
+            mut mod_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert rmiss_mod.len() == 1u64
+        assert rmiss_mod[0u64].contains("-32602")
+        core_unregister_conn(core, 1u64, cid_mod)
+
+        // Verify Control RPC actions return valid JSON with expected fields
+        let cid_ctrl: u64 = core_register_conn(core, 2u64)
+        let st_json: str = handle_control_rpc("{\"action\":\"status\"}", 2u64, cid_ctrl, core, slot_chs, worker_chs, shutdown_flag)
+        assert st_json.contains("\"ok\":true")
+        assert st_json.contains("\"ready_count\":1")
+        assert st_json.contains("\"quarantined_count\":1")
+
+        let sl_json: str = handle_control_rpc("{\"action\":\"servers/list\"}", 2u64, cid_ctrl, core, slot_chs, worker_chs, shutdown_flag)
+        assert sl_json.contains("\"ok\":true")
+        assert sl_json.contains("\"slug\":\"healthy\"")
+        assert sl_json.contains("\"state\":\"ready\"")
+        assert sl_json.contains("\"slug\":\"crashy\"")
+        assert sl_json.contains("\"state\":\"quarantined\"")
+
+        let tl_json: str = handle_control_rpc("{\"action\":\"tools/list\"}", 2u64, cid_ctrl, core, slot_chs, worker_chs, shutdown_flag)
+        assert tl_json.contains("\"ok\":true")
+        assert tl_json.contains("\"public_name\":\"healthy__echo\"")
+
+        let tc_json: str = handle_control_rpc(
+            "{\"action\":\"tools/call\",\"name\":\"healthy__echo\",\"params\":{\"msg\":\"from-ctrl\"}}",
+            2u64,
+            cid_ctrl,
+            core,
+            slot_chs,
+            worker_chs,
+            shutdown_flag,
+        )
+        assert tc_json.contains("\"ok\":true")
+        assert tc_json.contains("echo:from-ctrl")
+        assert tc_json.contains("\"is_error\":false")
+        core_unregister_conn(core, 2u64, cid_ctrl)
+
+        // Clean shutdown
+        dt_set_shutdown(shutdown_flag, true)
+        for si in 0..slot_chs.len {
+            let _ = std.sync.Channel.try_send(slot_chs[si], SlotMsg.Stop)
+            std.sync.Channel.close(slot_chs[si])
+        }
+        Vec.drain_with(move slot_tasks, |move t: std.tasks.Task<(), std.tasks.NoError>| {
+            std.tasks.Task.join_ok(move t)
+        })
+    }
+}
+
+test "end-to-end router isolates crashing exit-42 server into Quarantine while healthy server serves both eras and Control RPC" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Env = std.sys.Env.Snapshot } {
+        let tmp: str = dt_temp_dir("e2e")?
+        let script_path: str = std.path.join(tmp.clone(), "mock_mcp.py")
+        dt_write_mock_mcp_script(script_path.clone())?
+
+        let paths: bexec.config.AppPaths = bexec.config.paths_in_root(tmp.clone())
+
+        let h_args: Vec<str> = Vec.new<str>()
+        h_args.push("python3")
+        h_args.push("-u")
+        h_args.push(script_path.clone())
+        h_args.push("modern")
+        let healthy_cfg: bexec.config.ServerConfig = dt_make_stdio_cfg("healthy", "/usr/bin/env", h_args)
+
+        let c_args: Vec<str> = Vec.new<str>()
+        c_args.push("-c")
+        c_args.push("echo boom >&2; exit 42")
+        let crashy_cfg: bexec.config.ServerConfig = dt_make_stdio_cfg("crashy", "/bin/sh", c_args)
+
+        let servers: Vec<bexec.config.ServerConfig> = Vec.new<bexec.config.ServerConfig>()
+        servers.push(healthy_cfg)
+        servers.push(crashy_cfg)
+        let dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(servers.clone())
+        let parsed: bexec.config.ParsedConfig = bexec.config.ParsedConfig {
+            defaults: bexec.config.GatewayDefaults {
+                startup_timeout_ms: 5_000u64,
+                tool_timeout_ms: 5_000u64,
+                initial_settle_ms: 200u64,
+                max_public_name_len: 44u64,
+            },
+            servers: servers,
+            warnings: Vec.new<bexec.config.ConfigWarning>(),
+            raw_sha256_hex: "test-sha",
+        }
+
+        let core_val: DaemonCore = daemon_core_new(
+            paths.clone(),
+            std.path.join(tmp.clone(), "daemon.sock"),
+            std.sys.Process.pid(),
+            std.sys.Clock.now() / 1_000_000u64,
+            Vec.filled<u8>(32u64, 0x42u8),
+        )
+        let core = std.sync.Shared.new_mutex(move core_val)
+        let shutdown_flag = std.sync.Shared.new_atomic(false)
+
+        let slot_chs: Vec<std.sync.Channel<SlotMsg>> = Vec.new_linear<std.sync.Channel<SlotMsg>>()
+        for _i in 0..4u64 {
+            slot_chs.push(std.sync.Channel.new<SlotMsg>(32u64))
+        }
+        let worker_chs: Vec<std.sync.Channel<SessionReply>> = Vec.new_linear<std.sync.Channel<SessionReply>>()
+        for _i in 0..4u64 {
+            worker_chs.push(std.sync.Channel.new<SessionReply>(32u64))
+        }
+
+        dt_run_router_e2e_scoped(
+            core,
+            shutdown_flag,
+            slot_chs.view_of(),
+            worker_chs.view_of(),
+            parsed,
+            dedup,
+        )
+
+        Vec.drain_with(move slot_chs, |move ch: std.sync.Channel<SlotMsg>| {
+            std.sync.Channel.release(move ch)
+        })
+        Vec.drain_with(move worker_chs, |move ch: std.sync.Channel<SessionReply>| {
+            std.sync.Channel.release(move ch)
+        })
+        std.sync.Shared.release_atomic(move shutdown_flag)
+        std.sync.Shared.release_mutex(move core)
+        dt_cleanup_path(script_path)
+        }
+    }
+}

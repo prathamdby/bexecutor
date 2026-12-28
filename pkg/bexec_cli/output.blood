@@ -1,0 +1,372 @@
+/// Strict stdout/stderr stream writers, Vercel gutter/table layouts,
+/// `--json` + `--fields` projection, and machine error envelopes.
+namespace bexec.cli
+
+pub struct NextStep {
+    pub command: str
+    pub argv: Vec<str>
+    pub when: str
+}
+
+pub struct CliError {
+    pub exit_code: u8
+    pub status: str
+    pub reason: str
+    pub message: str
+    pub detail: str
+    pub user_action_required: bool
+    pub retryable: bool
+    pub data_json: str
+    pub next: Vec<NextStep>
+}
+
+pub fn next_step(command: str, argv: Vec<str>, when: str) -> NextStep {
+    NextStep { command: command.clone(), argv: argv.clone(), when: when.clone() }
+}
+
+pub fn err_usage(reason: str, message: str, next: Vec<NextStep>) -> CliError {
+    CliError {
+        exit_code: EXIT_USAGE,
+        status: "error",
+        reason: reason.clone(),
+        message: message.clone(),
+        detail: "",
+        user_action_required: false,
+        retryable: false,
+        data_json: "",
+        next: next.clone(),
+    }
+}
+
+pub fn err_action_required(reason: str, message: str, user_action: bool, data_json: str, next: Vec<NextStep>) -> CliError {
+    CliError {
+        exit_code: EXIT_USAGE,
+        status: "action_required",
+        reason: reason.clone(),
+        message: message.clone(),
+        detail: "",
+        user_action_required: user_action,
+        retryable: false,
+        data_json: data_json.clone(),
+        next: next.clone(),
+    }
+}
+
+pub fn err_op(exit_code: u8, reason: str, message: str, detail: str, retryable: bool, next: Vec<NextStep>) -> CliError {
+    CliError {
+        exit_code: exit_code,
+        status: "error",
+        reason: reason.clone(),
+        message: message.clone(),
+        detail: detail.clone(),
+        user_action_required: false,
+        retryable: retryable,
+        data_json: "",
+        next: next.clone(),
+    }
+}
+
+pub fn write_stdout_line(s: str) needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    buf.push_str(s)
+    if !s.ends_with("\n") { buf.push_byte('\n') }
+    let _ = std.sys.Stdio.write_out_no_sigpipe(buf.view_of()) ?? ()
+}
+
+pub fn write_stderr_line(s: str) needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    buf.push_str(s)
+    if !s.ends_with("\n") { buf.push_byte('\n') }
+    let _ = std.sys.Stdio.write_err_bytes(buf.view_of()) ?? ()
+}
+
+/// Projects top-level comma-separated `--fields` from a JSON object string.
+pub fn project_json_fields(raw_json: str, fields_csv: str) -> Result<str, str> {
+    if fields_csv.trim().is_empty() { return .Ok(raw_json.clone()) }
+    let val: std.json.Value = match try std.json.Value.parse(raw_json) {
+        .Ok(v) => v,
+        .Err(_) => return .Ok(raw_json.clone()),
+    }
+    let want: Vec<str> = []
+    let parts: Vec<str> = fields_csv.split(",")
+    for i in 0u64..parts.len() {
+        let f: str = parts[i].trim()
+        if !f.is_empty() { want.push(f) }
+    }
+    if want.is_empty() { return .Ok(raw_json.clone()) }
+    match val {
+        .Object { keys, values } => {
+            // Validate every requested field exists on object
+            for wi in 0u64..want.len() {
+                let mut_found: bool = false
+                for ki in 0u64..keys.len() {
+                    if keys[ki] == want[wi] { mut_found = true; break }
+                }
+                if !mut_found {
+                    let avail: Vec<str> = []
+                    for ki in 0u64..keys.len() { avail.push(keys[ki].clone()) }
+                    return .Err("Unknown field '${want[wi]}'. Valid fields: ${std.text.join(avail, ", ")}")
+                }
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_byte('{')
+            let first: bool = true
+            for ki in 0u64..keys.len() {
+                let k: str = keys[ki].clone()
+                if !want.contains(k) { continue }
+                if !first { out.push_byte(',') }
+                first = false
+                std.json.push_str(mut out, k)
+                out.push_byte(':')
+                out.push_str(std.json.Value.encode(values[ki]))
+            }
+            out.push_byte('}')
+            .Ok(out.to_str() ?? "{}")
+        },
+        _ => .Ok(raw_json.clone()),
+    }
+}
+
+/// Writes one JSON result document to stdout (pretty on TTY, compact on pipe).
+pub fn emit_json_result(modes: CliModes, raw_json: str, fields_csv: str) -> u8 needs { std.sys.Stdio } {
+    let projected: str = match project_json_fields(raw_json, fields_csv) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            emit_error(modes, err_usage("invalid_fields", msg, []))
+            return EXIT_USAGE
+        },
+    }
+    if modes.stdout_tty {
+        let pretty: str = std.json.format_pretty(projected) ?? projected
+        write_stdout_line(pretty)
+    } else {
+        write_stdout_line(projected)
+    }
+    EXIT_OK
+}
+
+/// Formats one single-line JSON error envelope for stderr.
+pub fn encode_error_json(e: CliError) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"status\":")
+    std.json.push_str(mut out, e.status)
+    out.push_str(",\"reason\":")
+    std.json.push_str(mut out, e.reason)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, bexec.config.sanitize_terminal_text(e.message))
+    if e.user_action_required {
+        out.push_str(",\"userActionRequired\":true")
+    }
+    if e.retryable {
+        out.push_str(",\"retryable\":true")
+    }
+    if !e.detail.is_empty() {
+        out.push_str(",\"detail\":")
+        std.json.push_str(mut out, bexec.config.sanitize_terminal_text(e.detail))
+    }
+    if !e.data_json.is_empty() {
+        out.push_str(",\"data\":")
+        out.push_str(e.data_json)
+    }
+    if !e.next.is_empty() {
+        out.push_str(",\"next\":[")
+        for i in 0u64..e.next.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let ns: view NextStep = e.next.get_view(i) ?? continue
+            out.push_str("{\"command\":")
+            std.json.push_str(mut out, ns.command)
+            out.push_str(",\"argv\":[")
+            for ai in 0u64..ns.argv.len() {
+                if ai > 0u64 { out.push_byte(',') }
+                std.json.push_str(mut out, ns.argv[ai])
+            }
+            out.push_byte(']')
+            if !ns.when.is_empty() {
+                out.push_str(",\"when\":")
+                std.json.push_str(mut out, ns.when)
+            }
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{\"status\":\"error\",\"reason\":\"internal_error\",\"message\":\"error\"}"
+}
+
+/// Emits an error to stderr (single-line JSON in `--json` mode, Vercel recovery layout in human mode).
+/// Never touches stdout!
+pub fn emit_error(modes: CliModes, e: CliError) needs { std.sys.Stdio } {
+    if modes.json {
+        write_stderr_line(encode_error_json(e))
+        return
+    }
+    let clean_msg: str = bexec.config.sanitize_terminal_text(e.message)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if modes.stderr_rich {
+        out.push_str(style_red("✗", modes.stderr_color))
+        out.push_byte(' ')
+        out.push_str(style_bold(clean_msg, modes.stderr_color))
+        out.push_byte('\n')
+    } else {
+        out.push_str(style_red("Error:", modes.stderr_color))
+        out.push_byte(' ')
+        out.push_str(clean_msg)
+        out.push_byte('\n')
+    }
+    if !e.detail.is_empty() {
+        let lines: Vec<str> = e.detail.lines()
+        for i in 0u64..lines.len() {
+            out.push_str("  ")
+            out.push_str(bexec.config.sanitize_terminal_text(lines[i]))
+            out.push_byte('\n')
+        }
+    }
+    if !e.next.is_empty() {
+        out.push_byte('\n')
+        for i in 0u64..e.next.len() {
+            let ns: view NextStep = e.next.get_view(i) ?? continue
+            if !ns.when.is_empty() {
+                out.push_str("  ")
+                out.push_str(ns.when)
+                out.push_str(":\n")
+            } else {
+                out.push_str("  Run:\n")
+            }
+            out.push_str("    ")
+            out.push_str(style_cyan(ns.command, modes.stderr_color))
+            out.push_byte('\n')
+        }
+    }
+    write_stderr_line(out.to_str() ?? "")
+}
+
+/// Emits a Vercel-styled success receipt row to stderr.
+pub fn emit_receipt(modes: CliModes, verb_past: str, target: str, rows: Vec<(str, str)>) needs { std.sys.Stdio } {
+    if modes.json || modes.quiet { return }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let clean_target: str = bexec.config.sanitize_terminal_text(target)
+    if modes.stderr_rich {
+        out.push_str(style_green("✓", modes.stderr_color))
+        out.push_byte(' ')
+        out.push_str(style_bold(verb_past, modes.stderr_color))
+        if verb_past.len() < 16u64 {
+            for _ in 0u64..(16u64 - verb_past.len()) { out.push_byte(' ') }
+        } else {
+            out.push_str("  ")
+        }
+        out.push_str(clean_target)
+        out.push_byte('\n')
+        for i in 0u64..rows.len() {
+            let (k, v) = rows[i].clone()
+            out.push_str("  ")
+            out.push_str(k)
+            if k.len() < 16u64 {
+                for _ in 0u64..(16u64 - k.len()) { out.push_byte(' ') }
+            } else {
+                out.push_str("  ")
+            }
+            out.push_str(bexec.config.sanitize_terminal_text(v))
+            out.push_byte('\n')
+        }
+    } else {
+        out.push_str(verb_past)
+        out.push_byte(' ')
+        out.push_str(clean_target)
+        out.push_byte('\n')
+        for i in 0u64..rows.len() {
+            let (k, v) = rows[i].clone()
+            out.push_str("  ")
+            out.push_str(k)
+            out.push_str(": ")
+            out.push_str(bexec.config.sanitize_terminal_text(v))
+            out.push_byte('\n')
+        }
+    }
+    write_stderr_line(out.to_str() ?? "")
+}
+
+/// Emits a warning to stderr in human mode (no-op in JSON mode where warnings live in JSON).
+pub fn emit_warning(modes: CliModes, message: str) needs { std.sys.Stdio } {
+    if modes.json || modes.quiet { return }
+    let clean: str = bexec.config.sanitize_terminal_text(message)
+    if modes.stderr_rich {
+        write_stderr_line("${style_yellow("!", modes.stderr_color)} $clean")
+    } else {
+        write_stderr_line("${style_yellow("Warning:", modes.stderr_color)} $clean")
+    }
+}
+
+/// Renders a table to stdout: tab-separated verbatim on non-TTY, aligned (or compact records at <60 cols) on TTY.
+pub fn emit_table(modes: CliModes, headers: Vec<str>, rows: Vec<Vec<str>>) needs { std.sys.Stdio } {
+    if !modes.stdout_tty {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for hi in 0u64..headers.len() {
+            if hi > 0u64 { out.push_byte('\t') }
+            out.push_str(headers[hi])
+        }
+        out.push_byte('\n')
+        for ri in 0u64..rows.len() {
+            let r: view Vec<str> = rows.get_view(ri) ?? continue
+            for ci in 0u64..r.len() {
+                if ci > 0u64 { out.push_byte('\t') }
+                out.push_str(bexec.config.sanitize_terminal_text(r[ci]).replace("\t", "\\t").replace("\n", "\\n"))
+            }
+            out.push_byte('\n')
+        }
+        write_stdout_line(out.to_str() ?? "")
+        return
+    }
+
+    // Compact record layout on narrow terminals (<60 cols)
+    if modes.term_width < 60u64 {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        for ri in 0u64..rows.len() {
+            if ri > 0u64 { out.push_byte('\n') }
+            let r: view Vec<str> = rows.get_view(ri) ?? continue
+            for ci in 0u64..r.len() {
+                let h: str = if ci < headers.len() { headers[ci].clone() } else { "Field" }
+                out.push_str(style_bold(h, modes.stdout_color))
+                out.push_str(": ")
+                out.push_str(bexec.config.sanitize_terminal_text(r[ci]))
+                out.push_byte('\n')
+            }
+        }
+        write_stdout_line(out.to_str() ?? "")
+        return
+    }
+
+    // Aligned borderless TTY table
+    let widths: Vec<u64> = []
+    for hi in 0u64..headers.len() { widths.push(headers[hi].len()) }
+    for ri in 0u64..rows.len() {
+        let r: view Vec<str> = rows.get_view(ri) ?? continue
+        for ci in 0u64..r.len() {
+            let clean: str = bexec.config.sanitize_terminal_text(r[ci])
+            if ci < widths.len() && clean.len() > widths[ci] {
+                widths[ci] = clean.len()
+            }
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for hi in 0u64..headers.len() {
+        if hi > 0u64 { out.push_str("  ") }
+        out.push_str(style_bold(headers[hi], modes.stdout_color))
+        if hi + 1u64 < headers.len() && headers[hi].len() < widths[hi] {
+            for _ in 0u64..(widths[hi] - headers[hi].len()) { out.push_byte(' ') }
+        }
+    }
+    out.push_byte('\n')
+    for ri in 0u64..rows.len() {
+        let r: view Vec<str> = rows.get_view(ri) ?? continue
+        for ci in 0u64..r.len() {
+            if ci > 0u64 { out.push_str("  ") }
+            let clean: str = bexec.config.sanitize_terminal_text(r[ci])
+            out.push_str(clean)
+            if ci + 1u64 < r.len() && ci < widths.len() && clean.len() < widths[ci] {
+                for _ in 0u64..(widths[ci] - clean.len()) { out.push_byte(' ') }
+            }
+        }
+        out.push_byte('\n')
+    }
+    write_stdout_line(out.to_str() ?? "")
+}

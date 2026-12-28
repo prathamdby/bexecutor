@@ -1,0 +1,1087 @@
+/// Single-source-of-truth command metadata registry driving human help,
+/// `--help --json`, `help --all --json`, `help search`, and shell completions.
+namespace bexec.cli
+
+pub struct OptMeta {
+    pub long_name: str
+    pub short_name: str
+    pub value_hint: str
+    pub summary: str
+    pub default_val: str
+    pub repeatable: bool
+}
+
+pub struct ArgMeta {
+    pub name: str
+    pub summary: str
+    pub required: bool
+}
+
+pub struct ExampleMeta {
+    pub summary: str
+    pub command: str
+}
+
+pub struct CmdMeta {
+    pub path: str
+    pub group: str
+    pub usage: str
+    pub summary: str
+    pub is_group: bool
+    pub destructive: bool
+    pub args: Vec<ArgMeta>
+    pub options: Vec<OptMeta>
+    pub examples: Vec<ExampleMeta>
+    pub notes: Vec<str>
+}
+
+priv fn opt(long_name: str, short_name: str, value_hint: str, summary: str, default_val: str, repeatable: bool) -> OptMeta {
+    OptMeta {
+        long_name: long_name.clone(),
+        short_name: short_name.clone(),
+        value_hint: value_hint.clone(),
+        summary: summary.clone(),
+        default_val: default_val.clone(),
+        repeatable: repeatable,
+    }
+}
+
+priv fn arg(name: str, summary: str, required: bool) -> ArgMeta {
+    ArgMeta { name: name.clone(), summary: summary.clone(), required: required }
+}
+
+priv fn ex(summary: str, command: str) -> ExampleMeta {
+    ExampleMeta { summary: summary.clone(), command: command.clone() }
+}
+
+/// Global options accepted at any command depth.
+pub fn global_options() -> Vec<OptMeta> {
+    [
+        opt("accessible", "", "", "Use screen-reader and ASCII-safe prompts and layouts", "", false),
+        opt("agent", "", "<MODE>", "Override agent detection (auto, yes, no)", "auto", false),
+        opt("config", "", "<FILE>", "Path to global mcp.json config file", "", false),
+        opt("debug", "d", "", "Print redacted diagnostics to stderr", "", false),
+        opt("fields", "", "<FIELDS>", "Comma-separated JSON fields to project on stdout", "", false),
+        opt("help", "h", "", "Show help for the selected command and exit", "", false),
+        opt("json", "", "", "Output machine-readable JSON on stdout", "", false),
+        opt("no-color", "", "", "Disable ANSI color on all streams", "", false),
+        opt("non-interactive", "", "", "Never prompt; fail fast with required inputs", "", false),
+        opt("quiet", "q", "", "Suppress non-essential stderr receipts", "", false),
+        opt("runtime-dir", "", "<DIR>", "Override daemon Unix-socket runtime directory", "", false),
+        opt("version", "v", "", "Print the bexecutor version and exit", "", false),
+    ]
+}
+
+/// Complete canonical command registry.
+pub fn all_commands() -> Vec<CmdMeta> {
+    [
+        CmdMeta {
+            path: "serve",
+            group: "Gateway",
+            usage: "bexecutor serve [options]",
+            summary: "Run the agent-facing STDIO MCP gateway shim",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [
+                ex("Connect an MCP host over STDIO", "bexecutor serve"),
+                ex("Serve using an alternate global config", "bexecutor serve --config /path/to/mcp.json"),
+            ],
+            notes: [
+                "Auto-starts the persistent single-instance daemon if not already running.",
+                "stdout carries newline-delimited JSON-RPC only; diagnostics go to stderr.",
+            ],
+        },
+        CmdMeta {
+            path: "daemon",
+            group: "Gateway",
+            usage: "bexecutor daemon <action> [options]",
+            summary: "Manage the persistent single-instance gateway daemon",
+            is_group: true,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [],
+            notes: [],
+        },
+        CmdMeta {
+            path: "daemon start",
+            group: "Gateway",
+            usage: "bexecutor daemon start [options]",
+            summary: "Start the persistent single-instance daemon",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [opt("foreground", "", "", "Run the daemon in the foreground instead of detaching", "", false)],
+            examples: [
+                ex("Start the daemon in the background", "bexecutor daemon start"),
+                ex("Start in the foreground for debugging", "bexecutor daemon start --foreground"),
+            ],
+            notes: [],
+        },
+        CmdMeta {
+            path: "daemon stop",
+            group: "Gateway",
+            usage: "bexecutor daemon stop [options]",
+            summary: "Gracefully drain and stop the running daemon",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [opt("force", "", "", "Force-stop without waiting for active calls", "", false)],
+            examples: [ex("Stop the daemon", "bexecutor daemon stop")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "daemon restart",
+            group: "Gateway",
+            usage: "bexecutor daemon restart [options]",
+            summary: "Stop and restart the persistent daemon",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [ex("Restart the daemon", "bexecutor daemon restart")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "daemon status",
+            group: "Gateway",
+            usage: "bexecutor daemon status [options]",
+            summary: "Show daemon PID, uptime, socket, and server counts",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [ex("Inspect daemon status as JSON", "bexecutor daemon status --json")],
+            notes: ["Never auto-starts a stopped daemon."],
+        },
+        CmdMeta {
+            path: "daemon reload",
+            group: "Gateway",
+            usage: "bexecutor daemon reload [options]",
+            summary: "Reload mcp.json immediately without dropping healthy servers",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [ex("Trigger an immediate hot reload", "bexecutor daemon reload")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "setup",
+            group: "Onboarding & Diagnostics",
+            usage: "bexecutor setup [agent...] [options]",
+            summary: "Detect installed coding agents, import global MCP servers, and wire bexecutor",
+            is_group: false,
+            destructive: true,
+            args: [arg("[agent...]", "Optional agent ids (claude-code, codex, cursor, vscode, windsurf, zed, opencode, claude-desktop, cline)", false)],
+            options: [
+                opt("dry-run", "", "", "Preview detected imports and config edits without writing", "", false),
+                opt("yes", "y", "", "Approve importing servers and updating agent configs", "", false),
+            ],
+            examples: [
+                ex("Preview setup without changing any file", "bexecutor setup --dry-run"),
+                ex("Import servers and wire all detected agents non-interactively", "bexecutor setup --yes --json"),
+            ],
+            notes: ["Writes 0600 backups under state/backups before editing any agent config."],
+        },
+        CmdMeta {
+            path: "doctor",
+            group: "Onboarding & Diagnostics",
+            usage: "bexecutor doctor [options]",
+            summary: "Diagnose config syntax, PATH binaries, daemon health, and OAuth status",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [
+                opt("list-checks", "", "", "List available diagnostic checks without running them", "", false),
+            ],
+            examples: [ex("Run all diagnostic checks as JSON", "bexecutor doctor --json")],
+            notes: ["Read-only: never auto-starts the daemon or refreshes OAuth tokens."],
+        },
+        CmdMeta {
+            path: "logs",
+            group: "Onboarding & Diagnostics",
+            usage: "bexecutor logs [server] [options]",
+            summary: "Show recent daemon and upstream server logs",
+            is_group: false,
+            destructive: false,
+            args: [arg("[server]", "Filter log entries to one server slug", false)],
+            options: [
+                opt("follow", "f", "", "Stream new log entries until stopped", "", false),
+                opt("limit", "n", "<NUMBER>", "Maximum log entries to return", "50", false),
+                opt("timeout", "", "<DURATION>", "Stop --follow after N milliseconds", "", false),
+            ],
+            examples: [
+                ex("Show the last 50 log entries", "bexecutor logs"),
+                ex("Inspect logs for one server as JSON", "bexecutor logs github --limit 100 --json"),
+            ],
+            notes: [],
+        },
+        CmdMeta {
+            path: "servers",
+            group: "Servers",
+            usage: "bexecutor servers <action> [options]",
+            summary: "Manage upstream MCP servers in global mcp.json",
+            is_group: true,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [],
+            notes: [],
+        },
+        CmdMeta {
+            path: "servers list",
+            group: "Servers",
+            usage: "bexecutor servers list [options]",
+            summary: "List configured MCP servers and their live health state",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [ex("List all servers", "bexecutor servers list --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "servers add",
+            group: "Servers",
+            usage: "bexecutor servers add <slug> [options] [-- <args>...]",
+            summary: "Add an upstream STDIO, HTTP, or SSE MCP server to global mcp.json",
+            is_group: false,
+            destructive: false,
+            args: [arg("<slug>", "Lowercase server slug ([a-z0-9][a-z0-9-]{0,15})", true)],
+            options: [
+                opt("allow-http", "", "", "Allow cleartext http:// for a local remote server", "", false),
+                opt("allow-private-ips", "", "", "Allow private/loopback IP connections for this server", "", false),
+                opt("command", "", "<PATH>", "Executable command for a STDIO server", "", false),
+                opt("cwd", "", "<DIR>", "Working directory for a STDIO server", "", false),
+                opt("env", "", "<KEY=VALUE>", "Environment variable for a STDIO server", "", true),
+                opt("force", "", "", "Replace an existing server with the same slug", "", false),
+                opt("header", "", "<KEY:VALUE>", "HTTP header for a remote server", "", true),
+                opt("type", "", "<TYPE>", "Transport type (stdio, http, sse)", "auto", false),
+                opt("url", "", "<URL>", "Endpoint URL for an HTTP or SSE server", "", false),
+            ],
+            examples: [
+                ex("Add a remote Streamable HTTP MCP server", "bexecutor servers add exa --url https://mcp.exa.ai/mcp"),
+                ex("Add a local STDIO MCP server", "bexecutor servers add fs --command npx -- -y @modelcontextprotocol/server-filesystem /tmp"),
+            ],
+            notes: [],
+        },
+        CmdMeta {
+            path: "servers inspect",
+            group: "Servers",
+            usage: "bexecutor servers inspect <slug> [options]",
+            summary: "Show effective config, health state, stderr tail, and tools for a server",
+            is_group: false,
+            destructive: false,
+            args: [arg("<slug>", "Server slug to inspect", true)],
+            options: [],
+            examples: [ex("Inspect a server", "bexecutor servers inspect exa --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "servers remove",
+            group: "Servers",
+            usage: "bexecutor servers remove <slug> [options]",
+            summary: "Remove a server entry from global mcp.json",
+            is_group: false,
+            destructive: true,
+            args: [arg("<slug>", "Server slug to remove", true)],
+            options: [
+                opt("dry-run", "", "", "Preview removal without editing mcp.json", "", false),
+                opt("yes", "y", "", "Confirm removing the server entry", "", false),
+            ],
+            examples: [ex("Remove a server non-interactively", "bexecutor servers remove demo --yes")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "servers enable",
+            group: "Servers",
+            usage: "bexecutor servers enable <slug> [options]",
+            summary: "Enable a disabled or quarantined server",
+            is_group: false,
+            destructive: false,
+            args: [arg("<slug>", "Server slug to enable", true)],
+            options: [],
+            examples: [ex("Clear quarantine and enable a server", "bexecutor servers enable github")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "servers disable",
+            group: "Servers",
+            usage: "bexecutor servers disable <slug> [options]",
+            summary: "Disable a server without removing its config",
+            is_group: false,
+            destructive: false,
+            args: [arg("<slug>", "Server slug to disable", true)],
+            options: [],
+            examples: [ex("Disable a server", "bexecutor servers disable faulty")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "servers restart",
+            group: "Servers",
+            usage: "bexecutor servers restart <slug> [options]",
+            summary: "Restart an upstream server and clear crash-loop quarantine",
+            is_group: false,
+            destructive: false,
+            args: [arg("<slug>", "Server slug to restart", true)],
+            options: [],
+            examples: [ex("Restart a server", "bexecutor servers restart exa")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "servers approve",
+            group: "Servers",
+            usage: "bexecutor servers approve <slug> [options]",
+            summary: "Approve drifted tool schemas for a pinned server",
+            is_group: false,
+            destructive: false,
+            args: [arg("<slug>", "Server slug to approve", true)],
+            options: [],
+            examples: [ex("Approve updated schemas", "bexecutor servers approve exa")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "servers login",
+            group: "Servers",
+            usage: "bexecutor servers login <slug> [options]",
+            summary: "Authenticate to an OAuth 2.1 remote MCP server",
+            is_group: false,
+            destructive: false,
+            args: [arg("<slug>", "Remote server slug", true)],
+            options: [
+                opt("no-open", "", "", "Print the authorization URL without opening a browser", "", false),
+                opt("port", "", "<PORT>", "Loopback callback port (0 for ephemeral)", "0", false),
+            ],
+            examples: [ex("Authenticate to a remote server", "bexecutor servers login linear")],
+            notes: ["Stores OAuth tokens in the encrypted 0600 local vault."],
+        },
+        CmdMeta {
+            path: "servers logout",
+            group: "Servers",
+            usage: "bexecutor servers logout <slug> [options]",
+            summary: "Remove stored OAuth tokens for a server from the local vault",
+            is_group: false,
+            destructive: true,
+            args: [arg("<slug>", "Remote server slug", true)],
+            options: [opt("yes", "y", "", "Confirm removing stored OAuth tokens", "", false)],
+            examples: [ex("Log out of a server", "bexecutor servers logout linear --yes")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "tools",
+            group: "MCP Primitives",
+            usage: "bexecutor tools <action> [options]",
+            summary: "List, inspect, and invoke aggregated MCP tools",
+            is_group: true,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [],
+            notes: [],
+        },
+        CmdMeta {
+            path: "tools list",
+            group: "MCP Primitives",
+            usage: "bexecutor tools list [options]",
+            summary: "List all active prefixed tools across healthy servers",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [opt("server", "", "<SLUG>", "Filter tools to one server", "", false)],
+            examples: [ex("List all available tools", "bexecutor tools list --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "tools inspect",
+            group: "MCP Primitives",
+            usage: "bexecutor tools inspect <name> [options]",
+            summary: "Show full schema and routing metadata for one tool",
+            is_group: false,
+            destructive: false,
+            args: [arg("<name>", "Prefixed public tool name (<server>__<tool>)", true)],
+            options: [],
+            examples: [ex("Inspect a tool schema", "bexecutor tools inspect exa__web_search_exa --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "tools call",
+            group: "MCP Primitives",
+            usage: "bexecutor tools call <name> [options]",
+            summary: "Invoke a tool directly through the gateway daemon",
+            is_group: false,
+            destructive: false,
+            args: [arg("<name>", "Prefixed public tool name (<server>__<tool>)", true)],
+            options: [
+                opt("args", "", "<JSON>", "JSON object of tool arguments", "{}", false),
+                opt("file", "", "<FILE>", "Read JSON arguments from a file (or - for stdin)", "", false),
+            ],
+            examples: [ex("Call a tool with JSON arguments", "bexecutor tools call modern1__echo --args '{\"msg\":\"hi\"}' --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "resources",
+            group: "MCP Primitives",
+            usage: "bexecutor resources <action> [options]",
+            summary: "List and read aggregated MCP resources",
+            is_group: true,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [],
+            notes: [],
+        },
+        CmdMeta {
+            path: "resources list",
+            group: "MCP Primitives",
+            usage: "bexecutor resources list [options]",
+            summary: "List active resources and URI templates",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [opt("server", "", "<SLUG>", "Filter resources to one server", "", false)],
+            examples: [ex("List resources", "bexecutor resources list --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "resources read",
+            group: "MCP Primitives",
+            usage: "bexecutor resources read <uri> [options]",
+            summary: "Read a resource by its namespaced gateway URI",
+            is_group: false,
+            destructive: false,
+            args: [arg("<uri>", "Public resource URI (e.g. bexec+<server>+<uri>)", true)],
+            options: [],
+            examples: [ex("Read a resource", "bexecutor resources read bexec+modern1+file:///readme.txt --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "prompts",
+            group: "MCP Primitives",
+            usage: "bexecutor prompts <action> [options]",
+            summary: "List and fetch aggregated MCP prompts",
+            is_group: true,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [],
+            notes: [],
+        },
+        CmdMeta {
+            path: "prompts list",
+            group: "MCP Primitives",
+            usage: "bexecutor prompts list [options]",
+            summary: "List active prefixed prompts",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [opt("server", "", "<SLUG>", "Filter prompts to one server", "", false)],
+            examples: [ex("List prompts", "bexecutor prompts list --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "prompts get",
+            group: "MCP Primitives",
+            usage: "bexecutor prompts get <name> [options]",
+            summary: "Fetch a prompt by prefixed name",
+            is_group: false,
+            destructive: false,
+            args: [arg("<name>", "Prefixed public prompt name", true)],
+            options: [opt("args", "", "<JSON>", "JSON object of prompt arguments", "{}", false)],
+            examples: [ex("Get a prompt", "bexecutor prompts get modern1__greet --args '{\"who\":\"world\"}' --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "skills",
+            group: "MCP Primitives",
+            usage: "bexecutor skills <action> [options]",
+            summary: "List and read MCP Skills extension entries",
+            is_group: true,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [],
+            notes: [],
+        },
+        CmdMeta {
+            path: "skills list",
+            group: "MCP Primitives",
+            usage: "bexecutor skills list [options]",
+            summary: "List available agent skills exposed by upstream MCP servers",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [opt("server", "", "<SLUG>", "Filter skills to one server", "", false)],
+            examples: [ex("List skills", "bexecutor skills list --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "skills read",
+            group: "MCP Primitives",
+            usage: "bexecutor skills read <uri> [options]",
+            summary: "Read a skill document by its skill:// URI",
+            is_group: false,
+            destructive: false,
+            args: [arg("<uri>", "Public skill URI (skill://<server>/...)", true)],
+            options: [],
+            examples: [ex("Read a skill", "bexecutor skills read skill://modern1/demo/SKILL.md --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "rpc",
+            group: "MCP Primitives",
+            usage: "bexecutor rpc <method> [options]",
+            summary: "Send a raw MCP JSON-RPC method through the gateway daemon",
+            is_group: false,
+            destructive: false,
+            args: [arg("<method>", "MCP JSON-RPC method name", true)],
+            options: [
+                opt("file", "", "<FILE>", "Read params JSON from a file (or - for stdin)", "", false),
+                opt("params", "", "<JSON>", "JSON object of method params", "{}", false),
+            ],
+            examples: [ex("Call server/discover directly", "bexecutor rpc server/discover --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "secrets",
+            group: "Security & Config",
+            usage: "bexecutor secrets <action> [options]",
+            summary: "Manage encrypted secrets referenced by $${secret:NAME} in mcp.json",
+            is_group: true,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [],
+            notes: [],
+        },
+        CmdMeta {
+            path: "secrets list",
+            group: "Security & Config",
+            usage: "bexecutor secrets list [options]",
+            summary: "List secret names stored in the encrypted local vault",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [ex("List secret names", "bexecutor secrets list --json")],
+            notes: ["Secret values are never printed."],
+        },
+        CmdMeta {
+            path: "secrets set",
+            group: "Security & Config",
+            usage: "bexecutor secrets set <name> [options]",
+            summary: "Store or update a secret in the encrypted local vault",
+            is_group: false,
+            destructive: false,
+            args: [arg("<name>", "Secret name (referenced as $${secret:NAME})", true)],
+            options: [opt("stdin", "", "", "Read secret value from piped stdin", "", false)],
+            examples: [ex("Store a secret from stdin", "printf '%s' \"$$TOKEN\" | bexecutor secrets set GITHUB_TOKEN --stdin")],
+            notes: ["Never accepts secret values in argv so they never leak to process lists."],
+        },
+        CmdMeta {
+            path: "secrets remove",
+            group: "Security & Config",
+            usage: "bexecutor secrets remove <name> [options]",
+            summary: "Delete a secret from the encrypted local vault",
+            is_group: false,
+            destructive: true,
+            args: [arg("<name>", "Secret name to delete", true)],
+            options: [opt("yes", "y", "", "Confirm deleting the secret", "", false)],
+            examples: [ex("Delete a secret", "bexecutor secrets remove OLD_KEY --yes")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "secrets rotate",
+            group: "Security & Config",
+            usage: "bexecutor secrets rotate <name> [options]",
+            summary: "Replace an existing secret value in the encrypted local vault",
+            is_group: false,
+            destructive: false,
+            args: [arg("<name>", "Secret name to rotate", true)],
+            options: [opt("stdin", "", "", "Read replacement secret value from piped stdin", "", false)],
+            examples: [ex("Rotate a secret from stdin", "printf '%s' \"$$NEW_TOKEN\" | bexecutor secrets rotate GITHUB_TOKEN --stdin")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "auth",
+            group: "Security & Config",
+            usage: "bexecutor auth <action> [options]",
+            summary: "Manage passphrase-mode vault unlock and passphrase setup",
+            is_group: true,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [],
+            notes: [],
+        },
+        CmdMeta {
+            path: "auth unlock",
+            group: "Security & Config",
+            usage: "bexecutor auth unlock [options]",
+            summary: "Verify and unlock a passphrase-protected local vault",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [opt("password-stdin", "", "", "Read vault passphrase from stdin", "", false)],
+            examples: [ex("Unlock vault from stdin", "printf '%s' \"$$PASS\" | bexecutor auth unlock --password-stdin")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "config",
+            group: "Security & Config",
+            usage: "bexecutor config <action> [options]",
+            summary: "Inspect and validate the global mcp.json configuration",
+            is_group: true,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [],
+            notes: [],
+        },
+        CmdMeta {
+            path: "config path",
+            group: "Security & Config",
+            usage: "bexecutor config path [options]",
+            summary: "Print the resolved global mcp.json file path",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [ex("Print config path", "bexecutor config path")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "config inspect",
+            group: "Security & Config",
+            usage: "bexecutor config inspect [options]",
+            summary: "Show resolved global config, defaults, and deduplication warnings (redacted)",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [ex("Inspect effective config as JSON", "bexecutor config inspect --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "config validate",
+            group: "Security & Config",
+            usage: "bexecutor config validate [options]",
+            summary: "Validate global mcp.json syntax, schema, and deduplication rules",
+            is_group: false,
+            destructive: false,
+            args: [],
+            options: [],
+            examples: [ex("Validate mcp.json", "bexecutor config validate --json")],
+            notes: [],
+        },
+        CmdMeta {
+            path: "help",
+            group: "Help",
+            usage: "bexecutor help [command...] | bexecutor help search <query>",
+            summary: "Show help for any command or search commands offline",
+            is_group: false,
+            destructive: false,
+            args: [arg("[command...]", "Command path or 'search <query>'", false)],
+            options: [opt("all", "a", "", "Emit the entire command catalog (with --json)", "", false)],
+            examples: [
+                ex("Search commands by keyword", "bexecutor help search oauth"),
+                ex("Export machine-readable command catalog", "bexecutor help --all --json"),
+            ],
+            notes: [],
+        },
+        CmdMeta {
+            path: "completions",
+            group: "Help",
+            usage: "bexecutor completions <shell>",
+            summary: "Generate shell completion script (bash, zsh, fish)",
+            is_group: false,
+            destructive: false,
+            args: [arg("<shell>", "Target shell: bash, zsh, or fish", true)],
+            options: [],
+            examples: [ex("Generate bash completions", "bexecutor completions bash")],
+            notes: [],
+        },
+    ]
+}
+
+pub fn find_command_meta(path: str) -> Option<CmdMeta> {
+    let cmds: Vec<CmdMeta> = all_commands()
+    for i in 0u64..cmds.len() {
+        if cmds[i].path == path {
+            return .Some(cmds[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn push_pad(mut out: std.bytes.Bytes, count: u64) {
+    for _ in 0u64..count {
+        out.push_byte(' ')
+    }
+}
+
+priv fn format_opt_syntax(o: OptMeta) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !o.short_name.is_empty() {
+        out.push_byte('-')
+        out.push_str(o.short_name)
+        out.push_str(", ")
+    }
+    out.push_str("--")
+    out.push_str(o.long_name)
+    if !o.value_hint.is_empty() {
+        out.push_byte(' ')
+        out.push_str(o.value_hint)
+    }
+    out.to_str() ?? ""
+}
+
+/// Renders root human help grouped by task.
+pub fn render_root_help(color: bool) -> str {
+    let cmds: Vec<CmdMeta> = all_commands()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(style_bold("bexecutor <command> [options]", color))
+    out.push_byte('\n')
+    out.push_str(style_faint("Single-instance local MCP gateway for coding agents", color))
+    out.push_str("\n\n")
+
+    let groups: Vec<str> = ["Gateway", "Onboarding & Diagnostics", "Servers", "MCP Primitives", "Security & Config", "Help"]
+    for gi in 0u64..groups.len() {
+        let g: str = groups[gi].clone()
+        out.push_str(style_magenta_bold("$g:", color))
+        out.push_byte('\n')
+        for ci in 0u64..cmds.len() {
+            let c: view CmdMeta = cmds.get_view(ci) ?? continue
+            if c.group != g { continue }
+            if c.path.contains(" ") { continue }
+            out.push_str("  ")
+            out.push_str(style_bold(c.path, color))
+            if c.path.len() < 16u64 {
+                push_pad(mut out, 16u64 - c.path.len())
+            } else {
+                out.push_str("  ")
+            }
+            out.push_str(c.summary)
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+    }
+
+    out.push_str(style_magenta_bold("Global Options:", color))
+    out.push_byte('\n')
+    let gopts: Vec<OptMeta> = global_options()
+    for oi in 0u64..gopts.len() {
+        let o: view OptMeta = gopts.get_view(oi) ?? continue
+        let syn: str = format_opt_syntax(o.clone())
+        out.push_str("  ")
+        out.push_str(style_bold(syn, color))
+        if syn.len() < 26u64 {
+            push_pad(mut out, 26u64 - syn.len())
+        } else {
+            out.push_str("\n    ")
+        }
+        out.push_str(o.summary)
+        if !o.default_val.is_empty() {
+            out.push_str(" (default: ")
+            out.push_str(o.default_val)
+            out.push_byte(')')
+        }
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// Renders help for a specific command or group.
+pub fn render_command_help(meta: CmdMeta, color: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(style_bold(meta.usage, color))
+    out.push_byte('\n')
+    out.push_str(style_faint(meta.summary, color))
+    out.push_byte('\n')
+
+    if meta.is_group {
+        let cmds: Vec<CmdMeta> = all_commands()
+        let prefix: str = "${meta.path} "
+        out.push_byte('\n')
+        out.push_str(style_magenta_bold("Commands:", color))
+        out.push_byte('\n')
+        for i in 0u64..cmds.len() {
+            let c: view CmdMeta = cmds.get_view(i) ?? continue
+            if !c.path.starts_with(prefix) { continue }
+            let leaf: view str = c.path[prefix.len()..]
+            out.push_str("  ")
+            out.push_str(style_bold(leaf.to_owned(), color))
+            if leaf.len() < 16u64 {
+                push_pad(mut out, 16u64 - leaf.len())
+            } else {
+                out.push_str("  ")
+            }
+            out.push_str(c.summary)
+            out.push_byte('\n')
+        }
+    }
+
+    if !meta.args.is_empty() {
+        out.push_byte('\n')
+        out.push_str(style_magenta_bold("Arguments:", color))
+        out.push_byte('\n')
+        for i in 0u64..meta.args.len() {
+            let a: view ArgMeta = meta.args.get_view(i) ?? continue
+            out.push_str("  ")
+            out.push_str(a.name)
+            if a.name.len() < 22u64 {
+                push_pad(mut out, 22u64 - a.name.len())
+            } else {
+                out.push_str("  ")
+            }
+            out.push_str(a.summary)
+            out.push_byte('\n')
+        }
+    }
+
+    if !meta.options.is_empty() {
+        out.push_byte('\n')
+        out.push_str(style_magenta_bold("Options:", color))
+        out.push_byte('\n')
+        for i in 0u64..meta.options.len() {
+            let o: view OptMeta = meta.options.get_view(i) ?? continue
+            let syn: str = format_opt_syntax(o.clone())
+            out.push_str("  ")
+            out.push_str(style_bold(syn, color))
+            if syn.len() < 26u64 {
+                push_pad(mut out, 26u64 - syn.len())
+            } else {
+                out.push_str("\n    ")
+            }
+            out.push_str(o.summary)
+            if !o.default_val.is_empty() {
+                out.push_str(" (default: ")
+                out.push_str(o.default_val)
+                out.push_byte(')')
+            }
+            out.push_byte('\n')
+        }
+    }
+
+    out.push_byte('\n')
+    out.push_str(style_magenta_bold("Global Options:", color))
+    out.push_str(" See `bexecutor --help`\n")
+
+    if !meta.examples.is_empty() {
+        out.push_byte('\n')
+        out.push_str(style_magenta_bold("Examples:", color))
+        out.push_byte('\n')
+        for i in 0u64..meta.examples.len() {
+            let e: view ExampleMeta = meta.examples.get_view(i) ?? continue
+            if i > 0u64 { out.push_byte('\n') }
+            out.push_str("  ")
+            out.push_str(e.summary)
+            out.push_byte('\n')
+            out.push_str("    ")
+            out.push_str(style_cyan(e.command, color))
+            out.push_byte('\n')
+        }
+    }
+
+    if !meta.notes.is_empty() {
+        out.push_byte('\n')
+        out.push_str(style_magenta_bold("Notes:", color))
+        out.push_byte('\n')
+        for i in 0u64..meta.notes.len() {
+            out.push_str("  ")
+            out.push_str(meta.notes[i])
+            out.push_byte('\n')
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn push_cmd_meta_json(mut out: std.bytes.Bytes, m: CmdMeta) {
+    out.push_str("{\"path\":")
+    std.json.push_str(mut out, m.path)
+    out.push_str(",\"group\":")
+    std.json.push_str(mut out, m.group)
+    out.push_str(",\"usage\":")
+    std.json.push_str(mut out, m.usage)
+    out.push_str(",\"summary\":")
+    std.json.push_str(mut out, m.summary)
+    out.push_str(",\"isGroup\":")
+    out.push_str(if m.is_group { "true" } else { "false" })
+    out.push_str(",\"destructive\":")
+    out.push_str(if m.destructive { "true" } else { "false" })
+    out.push_str(",\"arguments\":[")
+    for i in 0u64..m.args.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let a: view ArgMeta = m.args.get_view(i) ?? continue
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, a.name)
+        out.push_str(",\"summary\":")
+        std.json.push_str(mut out, a.summary)
+        out.push_str(",\"required\":")
+        out.push_str(if a.required { "true}" } else { "false}" })
+    }
+    out.push_str("],\"options\":[")
+    for i in 0u64..m.options.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let o: view OptMeta = m.options.get_view(i) ?? continue
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, o.long_name)
+        out.push_str(",\"short\":")
+        if o.short_name.is_empty() { out.push_str("null") } else { std.json.push_str(mut out, o.short_name) }
+        out.push_str(",\"valueHint\":")
+        if o.value_hint.is_empty() { out.push_str("null") } else { std.json.push_str(mut out, o.value_hint) }
+        out.push_str(",\"summary\":")
+        std.json.push_str(mut out, o.summary)
+        out.push_str(",\"repeatable\":")
+        out.push_str(if o.repeatable { "true}" } else { "false}" })
+    }
+    out.push_str("]}")
+}
+
+/// Renders machine-readable `--help --json` for root or one command.
+pub fn render_help_json(target: Option<CmdMeta>, all: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if all || target.is_none() {
+        let cmds: Vec<CmdMeta> = all_commands()
+        out.push_str("{\"name\":\"bexecutor\",\"version\":")
+        std.json.push_str(mut out, CLI_VERSION)
+        out.push_str(",\"summary\":\"Single-instance local MCP gateway for coding agents\",\"commands\":[")
+        for i in 0u64..cmds.len() {
+            if i > 0u64 { out.push_byte(',') }
+            push_cmd_meta_json(mut out, cmds[i].clone())
+        }
+        out.push_str("],\"globalOptions\":[")
+        let gopts: Vec<OptMeta> = global_options()
+        for i in 0u64..gopts.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let o: view OptMeta = gopts.get_view(i) ?? continue
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, o.long_name)
+            out.push_str(",\"summary\":")
+            std.json.push_str(mut out, o.summary)
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return out.to_str() ?? "{}"
+    }
+    let m: CmdMeta = match target {
+        .Some(v) => v,
+        .None => return "{}",
+    }
+    push_cmd_meta_json(mut out, m)
+    out.to_str() ?? "{}"
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bs: Vec<u8> = std.bytes.of_str(s)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        let c: u8 = bs[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Offline ranked command search (returns up to 10 matches).
+pub fn search_commands(query: str) -> Vec<CmdMeta> {
+    let q: str = ascii_lower(query.trim())
+    let cmds: Vec<CmdMeta> = all_commands()
+    let hits: Vec<CmdMeta> = []
+    if q.is_empty() { return hits }
+    // Pass 1: path matches
+    for i in 0u64..cmds.len() {
+        if hits.len() >= 10u64 { break }
+        if ascii_lower(cmds[i].path).contains(q) {
+            hits.push(cmds[i].clone())
+        }
+    }
+    // Pass 2: summary / group matches
+    for i in 0u64..cmds.len() {
+        if hits.len() >= 10u64 { break }
+        let path: str = cmds[i].path.clone()
+        if ascii_lower(path).contains(q) { continue }
+        if ascii_lower(cmds[i].summary).contains(q) || ascii_lower(cmds[i].group).contains(q) {
+            hits.push(cmds[i].clone())
+        }
+    }
+    hits
+}
+
+/// Generates shell completion scripts from the single command metadata registry.
+pub fn render_completions(shell: str) -> Option<str> {
+    let cmds: Vec<CmdMeta> = all_commands()
+    let top: Vec<str> = []
+    for i in 0u64..cmds.len() {
+        if !cmds[i].path.contains(" ") {
+            top.push(cmds[i].path.clone())
+        }
+    }
+    let top_joined: str = std.text.join(top, " ")
+
+    if shell == "bash" {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str(r#"# bash completion for bexecutor
+_bexecutor_completions() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  if [ "$COMP_CWORD" -eq 1 ]; then
+    COMPREPLY=( $(compgen -W ""#)
+        out.push_str(top_joined)
+        out.push_str(r#"" -- "$cur") )
+    return 0
+  fi
+  case "${COMP_WORDS[1]}" in
+    daemon) COMPREPLY=( $(compgen -W "start stop restart status reload" -- "$cur") ) ;;
+    servers) COMPREPLY=( $(compgen -W "list add inspect remove enable disable restart approve login logout" -- "$cur") ) ;;
+    tools) COMPREPLY=( $(compgen -W "list inspect call" -- "$cur") ) ;;
+    resources) COMPREPLY=( $(compgen -W "list read" -- "$cur") ) ;;
+    prompts) COMPREPLY=( $(compgen -W "list get" -- "$cur") ) ;;
+    skills) COMPREPLY=( $(compgen -W "list read" -- "$cur") ) ;;
+    secrets) COMPREPLY=( $(compgen -W "list set remove rotate" -- "$cur") ) ;;
+    auth) COMPREPLY=( $(compgen -W "unlock" -- "$cur") ) ;;
+    config) COMPREPLY=( $(compgen -W "path inspect validate" -- "$cur") ) ;;
+    completions) COMPREPLY=( $(compgen -W "bash zsh fish" -- "$cur") ) ;;
+  esac
+}
+complete -F _bexecutor_completions bexecutor
+"#)
+        return .Some(out.to_str() ?? "")
+    }
+    if shell == "zsh" {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("#compdef bexecutor\n")
+        out.push_str("_bexecutor() {\n")
+        out.push_str("  local -a commands\n")
+        out.push_str("  commands=(\n")
+        for i in 0u64..cmds.len() {
+            if cmds[i].path.contains(" ") { continue }
+            out.push_str("    '")
+            out.push_str(cmds[i].path)
+            out.push_str(":")
+            out.push_str(cmds[i].summary)
+            out.push_str("'\n")
+        }
+        out.push_str("  )\n")
+        out.push_str("  _describe 'command' commands\n")
+        out.push_str("}\n")
+        out.push_str("compdef _bexecutor bexecutor\n")
+        return .Some(out.to_str() ?? "")
+    }
+    if shell == "fish" {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("# fish completion for bexecutor\n")
+        for i in 0u64..cmds.len() {
+            if !cmds[i].path.contains(" ") {
+                out.push_str("complete -c bexecutor -n '__fish_use_subcommand' -a '")
+                out.push_str(cmds[i].path)
+                out.push_str("' -d '")
+                out.push_str(cmds[i].summary)
+                out.push_str("'\n")
+            }
+        }
+        return .Some(out.to_str() ?? "")
+    }
+    .None
+}

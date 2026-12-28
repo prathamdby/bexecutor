@@ -1,0 +1,711 @@
+// Bidirectional dual-era MCP bridge, SEP-2164 error translation, SEP-2243 headers, URI rewriting.
+namespace bexec.proto
+
+priv fn br_obj_new() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn br_get_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match std.json.Value.get_view(v, key) {
+        .Some(fv) => .Some(fv.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn br_set_field(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let replaced: bool = false
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == key {
+                    if !replaced {
+                        nk.push(k)
+                        nv.push(value.clone())
+                        replaced = true
+                    }
+                } else {
+                    nk.push(k)
+                    nv.push(values.get(i).clone())
+                }
+            }
+            if !replaced {
+                nk.push(key.clone())
+                nv.push(value.clone())
+            }
+            .Object { keys: nk, values: nv }
+        },
+        _ => v,
+    }
+}
+
+priv fn br_remove_field(v: std.json.Value, key: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k != key {
+                    nk.push(k)
+                    nv.push(values.get(i).clone())
+                }
+            }
+            .Object { keys: nk, values: nv }
+        },
+        _ => v,
+    }
+}
+
+priv fn br_remove_fields(v: std.json.Value, names: [str]) -> std.json.Value {
+    let out: std.json.Value = v.clone()
+    for i in 0..names.len() {
+        out = br_remove_field(out, names[i].clone())
+    }
+    out
+}
+
+priv fn br_u64_text(value: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    out.push_u64(value)
+    out.into_str_lossy()
+}
+
+priv fn br_parse_object(raw: str) -> Option<std.json.Value> {
+    try {
+        let v: std.json.Value = std.json.Value.parse(raw)?
+        if !(v is .Object) { return .None }
+        .Some(v)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn br_escape_into(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+priv fn br_push_server_info(mut out: std.bytes.Bytes, name: str, version: str) {
+    out.push_str("{\"name\":")
+    br_escape_into(mut out, name)
+    out.push_str(",\"version\":")
+    br_escape_into(mut out, version)
+    out.push_byte('}')
+}
+
+priv fn br_push_capabilities(mut out: std.bytes.Bytes, modern: bool, has_skills: bool) {
+    out.push_str("{\"tools\":{\"listChanged\":true}")
+    out.push_str(",\"resources\":{\"subscribe\":true,\"listChanged\":true}")
+    out.push_str(",\"prompts\":{\"listChanged\":true}")
+    out.push_str(",\"logging\":{}")
+    if has_skills {
+        if modern {
+            out.push_str(",\"extensions\":{\"io.modelcontextprotocol/skills\":{}}")
+        } else {
+            out.push_str(",\"experimental\":{\"io.modelcontextprotocol/skills\":{}}")
+        }
+    }
+    out.push_byte('}')
+}
+
+/// Builds a legacy `initialize` result for `client_ver`, advertising MCP capabilities.
+pub fn build_initialize_result(
+    client_ver: ProtoVersion,
+    server_name: str,
+    server_version: str,
+    instructions: str,
+    has_skills: bool,
+) -> str {
+    let modern: bool = client_ver.era() is .Modern
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        server_name.len() + server_version.len() + instructions.len() + 512u64,
+    )
+    out.push_str("{\"protocolVersion\":\"")
+    out.push_str(client_ver.to_str())
+    out.push_str("\",\"capabilities\":")
+    br_push_capabilities(mut out, modern, has_skills)
+    out.push_str(",\"serverInfo\":")
+    br_push_server_info(mut out, server_name, server_version)
+    if instructions.len > 0u64 {
+        out.push_str(",\"instructions\":")
+        br_escape_into(mut out, instructions)
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Builds a modern `server/discover` result with cache hints and `_meta` serverInfo.
+pub fn build_discover_result(
+    server_name: str,
+    server_version: str,
+    instructions: str,
+    ttl_ms: u64,
+    is_private: bool,
+    has_skills: bool,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        server_name.len() + server_version.len() + instructions.len() + 512u64,
+    )
+    out.push_str("{\"resultType\":\"complete\",\"supportedVersions\":")
+    out.push_str(SUPPORTED_VERSIONS_JSON)
+    out.push_str(",\"capabilities\":")
+    br_push_capabilities(mut out, true, has_skills)
+    if instructions.len > 0u64 {
+        out.push_str(",\"instructions\":")
+        br_escape_into(mut out, instructions)
+    }
+    out.push_str(",\"ttlMs\":")
+    out.push_u64(ttl_ms)
+    out.push_str(",\"cacheScope\":\"")
+    out.push_str(if is_private { "private" } else { "public" })
+    out.push_str("\",\"_meta\":{\"")
+    out.push_str(META_KEY_SERVER_INFO)
+    out.push_str("\":")
+    br_push_server_info(mut out, server_name, server_version)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+priv fn br_json_str_value(s: str) -> std.json.Value {
+    .Str { value: s.clone() }
+}
+
+/// Translates an upstream raw result object for the client's target era and version.
+pub fn translate_result_for_era(
+    raw_result_json: str,
+    target_era: Era,
+    target_ver: ProtoVersion,
+    server_name: str,
+    server_version: str,
+    is_cacheable: bool,
+    ttl_ms: u64,
+    is_private: bool,
+) -> str {
+    let parsed_opt: Option<std.json.Value> = br_parse_object(raw_result_json)
+    let parsed: std.json.Value = match parsed_opt {
+        .Some(v) => v,
+        .None => return raw_result_json.clone(),
+    }
+    match target_era {
+        .Legacy => {
+            let out: std.json.Value = br_remove_fields(
+                parsed,
+                ["resultType", "ttlMs", "cacheScope"],
+            )
+            let meta_opt: Option<std.json.Value> = br_get_field(out, "_meta")
+            let mut_out: std.json.Value = out
+            match meta_opt {
+                .Some(mv) => match mv {
+                    .Object { keys, values } => {
+                        let reserved: [str; 3] = [
+                            META_KEY_PROTOCOL_VERSION,
+                            META_KEY_CLIENT_CAPABILITIES,
+                            META_KEY_SERVER_INFO,
+                        ]
+                        let nk: buf<str> = std.buf.new<str>()
+                        let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                        for i in 0..n {
+                            let k: str = keys.get(i).clone()
+                            let is_reserved: bool = k == reserved[0]
+                                || k == reserved[1]
+                                || k == reserved[2]
+                            if !is_reserved {
+                                nk.push(k)
+                                nv.push(values.get(i).clone())
+                            }
+                        }
+                        if nk.len() == 0u64 {
+                            mut_out = br_remove_field(mut_out, "_meta")
+                        } else {
+                            mut_out = br_set_field(
+                                mut_out,
+                                "_meta",
+                                .Object { keys: nk, values: nv },
+                            )
+                        }
+                    },
+                    _ => (),
+                },
+                .None => (),
+            }
+            std.json.Value.encode(mut_out)
+        },
+        .Modern => {
+            let mut_out: std.json.Value = br_set_field(
+                parsed,
+                "resultType",
+                br_json_str_value("complete"),
+            )
+            if is_cacheable {
+                mut_out = br_set_field(
+                    mut_out,
+                    "ttlMs",
+                    .Number { value: std.json.Number { text: br_u64_text(ttl_ms) } },
+                )
+                mut_out = br_set_field(
+                    mut_out,
+                    "cacheScope",
+                    br_json_str_value(if is_private { "private" } else { "public" }),
+                )
+            } else {
+                mut_out = br_remove_fields(mut_out, ["ttlMs", "cacheScope"])
+            }
+            let meta_base: std.json.Value = match br_get_field(mut_out, "_meta") {
+                .Some(mv) => match mv {
+                    .Object { .. } => mv,
+                    _ => br_obj_new(),
+                },
+                .None => br_obj_new(),
+            }
+            let mut_meta: std.json.Value = meta_base
+            mut_meta = br_set_field(
+                mut_meta,
+                META_KEY_PROTOCOL_VERSION,
+                br_json_str_value(target_ver.to_str()),
+            )
+            mut_meta = br_set_field(
+                mut_meta,
+                META_KEY_CLIENT_CAPABILITIES,
+                br_obj_new(),
+            )
+            let mut_info: std.json.Value = br_set_field(
+                br_set_field(br_obj_new(), "name", br_json_str_value(server_name)),
+                "version",
+                br_json_str_value(server_version),
+            )
+            mut_meta = br_set_field(mut_meta, META_KEY_SERVER_INFO, mut_info)
+            mut_out = br_set_field(mut_out, "_meta", mut_meta)
+            std.json.Value.encode(mut_out)
+        },
+    }
+}
+
+/// Translates a JSON-RPC error code between legacy and modern MCP conventions:
+/// SEP-2164 maps `-32002 <-> -32602` on `resources/read`, and protocol-version errors
+/// map `-32022 <-> -32602` around handshake/discovery methods.
+pub fn translate_error_code(method: str, code: i64, target_era: Era) -> i64 {
+    let is_read_resource: bool = method == "resources/read"
+    let is_version_method: bool = method == "initialize" || method == "server/discover"
+    match target_era {
+        .Modern => {
+            if is_read_resource && code == ERR_RESOURCE_NOT_FOUND {
+                return ERR_INVALID_PARAMS
+            }
+            if is_version_method && code == ERR_INVALID_PARAMS {
+                return ERR_UNSUPPORTED_PROTOCOL_VERSION
+            }
+            code
+        },
+        .Legacy => {
+            if is_read_resource && code == ERR_INVALID_PARAMS {
+                return ERR_RESOURCE_NOT_FOUND
+            }
+            if code == ERR_UNSUPPORTED_PROTOCOL_VERSION {
+                return ERR_INVALID_PARAMS
+            }
+            code
+        },
+    }
+}
+
+priv fn br_b64_char(idx: u8) -> u8 {
+    if idx < 26u8 {
+        65u8 + idx
+    } else if idx < 52u8 {
+        97u8 + (idx - 26u8)
+    } else if idx < 62u8 {
+        48u8 + (idx - 52u8)
+    } else if idx == 62u8 {
+        '+'
+    } else {
+        '/'
+    }
+}
+
+priv fn br_b64_encode(data: [u8]) -> str {
+    let n: u64 = data.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(((n + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i + 3u64 <= n {
+        let b0: u32 = data[i].to_u32()
+        let b1: u32 = data[i + 1u64].to_u32()
+        let b2: u32 = data[i + 2u64].to_u32()
+        let v: u32 = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(br_b64_char(((v >> 18u32) & 63u32).to_u8()))
+        out.push_byte(br_b64_char(((v >> 12u32) & 63u32).to_u8()))
+        out.push_byte(br_b64_char(((v >> 6u32) & 63u32).to_u8()))
+        out.push_byte(br_b64_char((v & 63u32).to_u8()))
+        i += 3u64
+    }
+    let rem: u64 = n - i
+    if rem == 1u64 {
+        let b0: u32 = data[i].to_u32()
+        let v: u32 = b0 << 16u32
+        out.push_byte(br_b64_char(((v >> 18u32) & 63u32).to_u8()))
+        out.push_byte(br_b64_char(((v >> 12u32) & 63u32).to_u8()))
+        out.push_byte('=')
+        out.push_byte('=')
+    } else if rem == 2u64 {
+        let b0: u32 = data[i].to_u32()
+        let b1: u32 = data[i + 1u64].to_u32()
+        let v: u32 = (b0 << 16u32) | (b1 << 8u32)
+        out.push_byte(br_b64_char(((v >> 18u32) & 63u32).to_u8()))
+        out.push_byte(br_b64_char(((v >> 12u32) & 63u32).to_u8()))
+        out.push_byte(br_b64_char(((v >> 6u32) & 63u32).to_u8()))
+        out.push_byte('=')
+    }
+    out.into_str_lossy()
+}
+
+/// Encodes an HTTP header value using the SEP-2243 base64 sentinel when required.
+pub fn encode_sep2243_header_value(raw: str) -> str {
+    let bytes: [u8] = raw
+    let need: bool = bytes.len > 0u64 && (
+        (
+            (bytes[0u64] == ' ' || bytes[0u64] == '\t')
+            || (bytes[bytes.len - 1u64] == ' ' || bytes[bytes.len - 1u64] == '\t')
+        )
+        || (raw.starts_with("=?base64?") && raw.ends_with("?="))
+    )
+    let mut_need: bool = need
+    if !mut_need {
+        for i in 0..bytes.len {
+            let b: u8 = bytes[i]
+            if b < 0x20u8 || b == 0x7fu8 || b >= 0x80u8 {
+                mut_need = true
+                break
+            }
+        }
+    }
+    if !mut_need {
+        return raw.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len + 32u64)
+    out.push_str("=?base64?")
+    out.push_str(br_b64_encode(bytes))
+    out.push_str("?=")
+    out.into_str_lossy()
+}
+
+/// Validates an `x-mcp-header` name as a non-empty RFC 9110 token (`1*tchar`).
+pub fn validate_x_mcp_header_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len == 0u64 { return false }
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        let alpha: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        let digit: bool = c >= '0' && c <= '9'
+        let special: bool = c == '!'
+            || c == '#'
+            || c == '$'
+            || c == '%'
+            || c == '&'
+            || c == '\''
+            || c == '*'
+            || c == '+'
+            || c == '-'
+            || c == '.'
+            || c == '^'
+            || c == '_'
+            || c == '`'
+            || c == '|'
+            || c == '~'
+        if !(alpha || digit || special) { return false }
+    }
+    true
+}
+
+priv struct XHeaderAnnot {
+    path: Vec<str>,
+    name: str,
+}
+
+priv struct XWalkState {
+    entries: Vec<XHeaderAnnot>,
+    names_lower: Vec<str>,
+    bad: bool,
+}
+
+priv fn br_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn br_clone_path(path: Vec<str>, extra: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(path.len() + 1u64)
+    for i in 0..path.len() {
+        match path.get_cloned(i) {
+            .Some(item) => out.push(item),
+            .None => (),
+        }
+    }
+    out.push(extra.clone())
+    out
+}
+
+priv fn br_walk_schema(
+    node: std.json.Value,
+    path: Vec<str>,
+    mut mut_state: XWalkState,
+) {
+    if !(node is .Object { .. }) { return }
+    let xh_opt: Option<std.json.Value> = br_get_field(node, "x-mcp-header")
+    match xh_opt {
+        .Some(xv) => {
+            match xv {
+                .Str { value: hname } => {
+                    if path.len() == 0u64 || !validate_x_mcp_header_name(hname) {
+                        mut_state.bad = true
+                    } else {
+                        let lower: str = br_ascii_lower(hname)
+                        let mut_dup: bool = for i in 0..mut_state.names_lower.len() {
+                            if mut_state.names_lower.get_cloned(i) == .Some(lower.clone()) {
+                                break true
+                            }
+                        } else { false }
+                        if mut_dup {
+                            mut_state.bad = true
+                        } else {
+                            let type_opt: Option<str> = match br_get_field(node, "type") {
+                                .Some(tv) => match tv {
+                                    .Str { value: ts } => .Some(ts),
+                                    _ => .None,
+                                },
+                                .None => .None,
+                            }
+                            let primitive: bool = match type_opt {
+                                .Some(ts) => ts == "string" || ts == "integer" || ts == "boolean",
+                                .None => false,
+                            }
+                            if !primitive {
+                                mut_state.bad = true
+                            } else {
+                                mut_state.names_lower.push(lower)
+                                mut_state.entries.push(XHeaderAnnot { path: path.clone(), name: hname })
+                            }
+                        }
+                    }
+                },
+                _ => mut_state.bad = true,
+            }
+        },
+        .None => (),
+    }
+    let props_opt: Option<std.json.Value> = br_get_field(node, "properties")
+    match props_opt {
+        .Some(pv) => match pv {
+            .Object { keys, values } => {
+                let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                for i in 0..n {
+                    let child: Vec<str> = br_clone_path(path, keys.get(i).clone())
+                    let child_val: std.json.Value = values.get(i).clone()
+                    br_walk_schema(child_val, child, mut mut_state)
+                }
+            },
+            _ => (),
+        },
+        .None => (),
+    }
+}
+
+priv fn br_count_x_headers(v: std.json.Value) -> u64 {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let total: u64 = 0u64
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == "x-mcp-header" { total += 1u64 }
+                total += br_count_x_headers(values.get(i).clone())
+            }
+            total
+        },
+        .List { items } => {
+            let total: u64 = 0u64
+            for i in 0..items.len() {
+                total += br_count_x_headers(items.get(i).clone())
+            }
+            total
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn br_navigate(args: std.json.Value, path: Vec<str>) -> Option<std.json.Value> {
+    let cur: std.json.Value = args.clone()
+    for i in 0..path.len() {
+        if !(cur is .Object { .. }) { return .None }
+        let seg: str = match path.get_cloned(i) {
+            .Some(s) => s,
+            .None => return .None,
+        }
+        match br_get_field(cur, seg) {
+            .Some(next) => {
+                cur = next
+            },
+            .None => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+priv fn br_primitive_to_header_string(move v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some(value),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        .Number { value } => {
+            let text: str = value.text
+            let b: [u8] = text
+            if b.len == 0u64 { return .None }
+            for i in 0..b.len {
+                let c: u8 = b[i]
+                if c == '.' || c == 'e' || c == 'E' || c == '+' {
+                    return .None
+                }
+            }
+            let parsed_opt: Option<i64> = try {
+                .Some(std.text.parse_i64(text)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            match parsed_opt {
+                .None => .None,
+                .Some(n) => {
+                    if n < -9007199254740991i64 || n > 9007199254740991i64 {
+                        .None
+                    } else {
+                        .Some(text)
+                    }
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Extracts `(header_name, encoded_value)` pairs from `arguments` for every valid
+/// `x-mcp-header` annotation reachable exclusively through `properties` chains.
+/// Returns an empty vector when the schema contains any annotation violation.
+pub fn extract_x_mcp_headers(input_schema_json: str, arguments_json: str) -> Vec<(str, str)> {
+    let schema_opt: Option<std.json.Value> = br_parse_object(input_schema_json)
+    let state: XWalkState = XWalkState {
+        entries: Vec.with_capacity(4u64),
+        names_lower: Vec.with_capacity(4u64),
+        bad: false,
+    }
+    let schema: std.json.Value = match schema_opt {
+        .Some(v) => v,
+        .None => return Vec.with_capacity(0u64),
+    }
+    br_walk_schema(schema, Vec.with_capacity(0u64), mut state)
+    let total_annotations: u64 = br_count_x_headers(schema)
+    if state.bad || total_annotations != state.entries.len() {
+        return Vec.with_capacity(0u64)
+    }
+    let args_opt: Option<std.json.Value> = br_parse_object(arguments_json)
+    let args: std.json.Value = match args_opt {
+        .Some(v) => v,
+        .None => return Vec.with_capacity(0u64),
+    }
+    let out: Vec<(str, str)> = Vec.with_capacity(state.entries.len())
+    for i in 0..state.entries.len() {
+        let entry: XHeaderAnnot = match state.entries.get_cloned(i) {
+            .Some(v) => v,
+            .None => break,
+        }
+        match br_navigate(args, entry.path) {
+            .Some(leaf) => match br_primitive_to_header_string(move leaf) {
+                .Some(raw_val) => {
+                    out.push((entry.name, encode_sep2243_header_value(raw_val)))
+                },
+                .None => (),
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+priv fn br_maybe_prefix_uri(server: str, raw: str) -> str {
+    match unprefix_resource_uri(raw) {
+        .Some((srv, _raw_inner)) => {
+            if srv == server {
+                raw.clone()
+            } else {
+                prefix_resource_uri(server, raw)
+            }
+        },
+        .None => prefix_resource_uri(server, raw),
+    }
+}
+
+priv fn br_rewrite_uri_value(raw: str, key: str, server: str) -> str {
+    if key == "uri" || key == "resourceUri" || key == "uriTemplate" || key == "ui.resourceUri" {
+        br_maybe_prefix_uri(server, raw)
+    } else {
+        raw
+    }
+}
+
+priv fn br_rewrite_value(v: std.json.Value, server: str) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let vv: std.json.Value = values.get(i).clone()
+                match vv {
+                    .Str { value } => {
+                        nk.push(k.clone())
+                        nv.push(.Str { value: br_rewrite_uri_value(value, k, server) })
+                    },
+                    _ => {
+                        nk.push(k)
+                        nv.push(br_rewrite_value(vv, server))
+                    },
+                }
+            }
+            .Object { keys: nk, values: nv }
+        },
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                let it: std.json.Value = items.get(i).clone()
+                out.push(br_rewrite_value(it, server))
+            }
+            .List { items: out }
+        },
+        _ => v,
+    }
+}
+
+/// Recursively prefixes resource URI strings (`uri`, `ui.resourceUri`, `_meta.ui.resourceUri`)
+/// inside a tool, prompt, or resource result JSON value.
+pub fn rewrite_uris_in_json(raw_json: str, server: str) -> str {
+    let parsed_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(raw_json)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    match parsed_opt {
+        .Some(v) => std.json.Value.encode(br_rewrite_value(v, server)),
+        .None => raw_json.clone(),
+    }
+}

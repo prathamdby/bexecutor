@@ -1,0 +1,342 @@
+// Config diffing, transient-tolerant load+dedup, and the parent-dir config watcher
+// (inotify/watch Create+Update + overflow rescan + 2s SHA-256 poll fallback + 150ms debounce).
+namespace bexec.daemon
+
+pub const WATCH_POLL_FALLBACK_NS: u64 = 2_000_000_000u64
+pub const WATCH_DEBOUNCE_NS: u64 = 150_000_000u64
+pub const WATCH_WAIT_MS: u64 = 50u64
+pub const WATCH_PENDING_WAIT_MS: u64 = 20u64
+pub const WATCH_RELOAD_SIGNAL: u8 = 1u8
+pub const WATCH_COALESCE_MS: u64 = 20u64
+
+/// Difference between two deduplicated server sets, keyed by `(canonical_slug, fingerprint)`.
+pub struct ConfigDiff {
+    pub added: Vec<bexec.config.DedupServer>,
+    pub updated: Vec<bexec.config.DedupServer>,
+    pub removed_slugs: Vec<str>,
+    pub unchanged_count: u64,
+}
+
+priv fn copy_dedup_server(s: bexec.config.DedupServer) -> bexec.config.DedupServer {
+    bexec.config.DedupServer {
+        canonical_slug: s.canonical_slug.clone(),
+        aliases: s.aliases.clone(),
+        fingerprint: s.fingerprint.clone(),
+        config: s.config.clone(),
+    }
+}
+
+priv fn find_dedup_by_slug(servers: Vec<bexec.config.DedupServer>, slug: str) -> Option<u64> {
+    for i in 0..servers.len() {
+        if servers[i].canonical_slug == slug {
+            return Option.Some { value: i }
+        }
+    }
+    Option.None {}
+}
+
+/// Diffs two deduplicated server sets by `(canonical_slug, fingerprint)`.
+pub fn diff_configs(
+    old_servers: Vec<bexec.config.DedupServer>,
+    new_servers: Vec<bexec.config.DedupServer>,
+) -> ConfigDiff {
+    let added: Vec<bexec.config.DedupServer> = Vec.new<bexec.config.DedupServer>()
+    let updated: Vec<bexec.config.DedupServer> = Vec.new<bexec.config.DedupServer>()
+    let removed: Vec<str> = Vec.new<str>()
+    let unchanged: u64 = 0u64
+    for i in 0..new_servers.len() {
+        let slug: str = new_servers[i].canonical_slug.clone()
+        match find_dedup_by_slug(old_servers, slug) {
+            Option.Some { value: oi } => {
+                let old_fp: str = old_servers[oi].fingerprint.clone()
+                let new_fp: str = new_servers[i].fingerprint.clone()
+                if old_fp == new_fp {
+                    unchanged += 1u64
+                } else {
+                    updated.push(copy_dedup_server(new_servers[i]))
+                }
+            },
+            Option.None => {
+                added.push(copy_dedup_server(new_servers[i]))
+            },
+        }
+    }
+    for i in 0..old_servers.len() {
+        let slug_old: str = old_servers[i].canonical_slug.clone()
+        if find_dedup_by_slug(new_servers, slug_old) is Option.None {
+            removed.push(slug_old)
+        }
+    }
+    ConfigDiff {
+        added: added,
+        updated: updated,
+        removed_slugs: removed,
+        unchanged_count: unchanged,
+    }
+}
+
+priv fn config_issue_is_transient(issue: bexec.config.ConfigIssue) -> bool {
+    let frame: str = issue.code_frame.clone()
+    frame.contains("E_JSON_EOF")
+        || frame.contains("E_JSON_EMPTY")
+        || frame.contains("E_JSON_SYNTAX")
+        || frame.contains("E_JSON_STRING")
+        || frame.contains("E_JSON_ESCAPE")
+        || frame.contains("E_JSON_NUMBER")
+        || frame.contains("E_JSON_TOKEN")
+        || frame.contains("E_JSON_TRAILING")
+        || frame.contains("E_CONFIG_IO")
+        || frame.contains("E_INVALID_UTF8")
+}
+
+priv fn config_issues_transient(issues: Vec<bexec.config.ConfigIssue>) -> bool {
+    for i in 0..issues.len() {
+        if config_issue_is_transient(issues[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// Loads the config and deduplicates its servers. Retries twice (+50ms each) when parsing fails
+/// with a transient JSON/IO error from a mid-write/truncated save.
+pub fn load_and_dedup_config(
+    config_path: str,
+) -> Result<(bexec.config.ParsedConfig, bexec.config.DedupResult), Vec<bexec.config.ConfigIssue>>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let attempt: u64 = 0u64
+    while attempt < 3u64 {
+        let load_res: Result<bexec.config.ParsedConfig, Vec<bexec.config.ConfigIssue>> = bexec.config.load_config_file(config_path)
+        match load_res {
+            .Ok { value: cfg } => {
+                let dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(cfg.servers)
+                return Result.Ok { value: (cfg, dedup) }
+            },
+            .Err { error: issues } => {
+                let retryable: bool = attempt < 2u64 && config_issues_transient(issues)
+                if retryable {
+                    attempt += 1u64
+                    std.sys.Clock.sleep(std.time.millis(50i64))
+                    continue
+                }
+                return Result.Err { error: issues }
+            },
+        }
+    }
+    Result.Err { error: Vec.new<bexec.config.ConfigIssue>() }
+}
+
+priv fn read_file_sha256(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Fs.read(path)? }
+    } catch { e => Result.Err { error: e } }
+    match res {
+        .Ok { value: bytes } => Option.Some { value: bexec.proto.sha256_hex(bytes.view_of()) },
+        .Err { .. } => Option.None {},
+    }
+}
+
+priv fn shared_atomic_load_bool(s: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(s, |a: std.sync.Atomic<bool>| -> bool {
+        std.sync.Atomic.load(a, .Acquire)
+    })
+}
+
+priv fn shared_atomic_store_bool(s: std.sync.Shared<std.sync.Atomic<bool>>, v: bool) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(s, |a: std.sync.Atomic<bool>| -> () {
+        std.sync.Atomic.store(a, v, .Release)
+    })
+}
+
+/// A parent-directory watch opened on `config_dir`, tracking the config file identity/hash.
+pub linear struct WatchHandle {
+    pub watch: watch.Watch,
+    pub root_id: Option<u32>,
+    pub config_dir: str,
+    pub config_basename: str,
+    pub config_path: str,
+    pub last_sha256: str,
+}
+
+/// Opens `watch.Watch` and attaches it to the config's parent directory.
+pub fn open_watch_handle(
+    config_dir: str,
+    config_basename: str,
+    config_path: str,
+    last_sha256: str,
+) -> Result<WatchHandle, str> needs { std.sys.Fs } {
+    let cfg: watch.Config = watch.Config.new()
+    cfg.coalesce_ms = WATCH_COALESCE_MS
+    let opened: Result<watch.Watch, std.sys.IoError> = try {
+        Result.Ok { value: watch.Watch.open(move cfg)? }
+    } catch { e => Result.Err { error: e } }
+    let w: watch.Watch = match opened {
+        .Ok { value: ww } => ww,
+        .Err { error: e } => return Result.Err { error: "watch open failed: ${e}" },
+    }
+    let root_id: Option<u32> = w.attach(config_dir.clone())
+    match root_id {
+        Option.Some { .. } => Result.Ok { value: WatchHandle {
+            watch: move w,
+            root_id: root_id,
+            config_dir: config_dir.clone(),
+            config_basename: config_basename.clone(),
+            config_path: config_path.clone(),
+            last_sha256: last_sha256.clone(),
+        } },
+        Option.None => {
+            watch.Watch.close(move w)
+            Result.Err { error: "watch attach failed for ${config_dir}" }
+        },
+    }
+}
+
+pub fn close_watch_handle(move h: WatchHandle) needs { std.sys.Fs } {
+    let WatchHandle { watch: w, .. } = move h
+    watch.Watch.close(move w)
+}
+
+priv fn events_touch_config(
+    events: Vec<watch.Event>,
+    config_basename: str,
+    config_suffix: str,
+    config_path: str,
+) -> bool {
+    for i in 0..events.len() {
+        let kind: watch.Kind = events[i].kind
+        let touches_kind: bool = kind is watch.Kind.Create || kind is watch.Kind.Update
+        if !touches_kind { continue }
+        let path: str = events[i].path.clone()
+        if path == config_path || path == config_basename || path.ends_with(config_suffix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn reload_if_changed(
+    config_path: str,
+    last_sha256: str,
+    reload_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_reload_ch: std.sync.Channel<u8>,
+) -> str needs { std.sys.Fs } {
+    match read_file_sha256(config_path) {
+        Option.Some { value: cur } => {
+            if cur.len > 0u64 && cur != last_sha256 {
+                shared_atomic_store_bool(reload_flag, true)
+                let _sig: Result<(), std.sync.SendError<u8>> = wake_reload_ch.try_send(WATCH_RELOAD_SIGNAL)
+                return cur
+            }
+            last_sha256.clone()
+        },
+        Option.None => last_sha256.clone(),
+    }
+}
+
+/// Runs until `shutdown_flag` is set: watches the config's parent directory for Create/Update
+/// events on `config_basename`, drains overflow rescans, falls back to 2s SHA-256 polling, and
+/// fires the trailing 150ms debounce by setting `reload_flag` and sending on `wake_reload_ch`.
+pub fn run_config_watcher(
+    config_dir: str,
+    config_basename: str,
+    config_path: str,
+    last_sha256: str,
+    reload_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    shutdown_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_reload_ch: std.sync.Channel<u8>,
+) -> () needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    let config_suffix: str = "/${config_basename}"
+    let opened: Result<WatchHandle, str> = open_watch_handle(
+        config_dir.clone(),
+        config_basename.clone(),
+        config_path.clone(),
+        last_sha256.clone(),
+    )
+    match opened {
+        .Ok { value: h } => {
+            let cur_sha: str = last_sha256.clone()
+            let pending: bool = false
+            let pending_since: u64 = 0u64
+            let last_poll: u64 = std.sys.Clock.now()
+            let events: Vec<watch.Event> = Vec.with_capacity<watch.Event>(64u64)
+            let overflows: Vec<watch.Overflow> = Vec.with_capacity<watch.Overflow>(8u64)
+            while !shared_atomic_load_bool(shutdown_flag) {
+                events.clear()
+                overflows.clear()
+                let wait_ms: u64 = if pending { WATCH_PENDING_WAIT_MS } else { WATCH_WAIT_MS }
+                let nb_res: Result<u64, std.sys.IoError> = try {
+                    Result.Ok { value: watch.Watch.next_batch(mut h.watch, mut events, wait_ms)? }
+                } catch { e => Result.Err { error: e } }
+                match nb_res {
+                    .Ok { .. } => (),
+                    .Err { .. } => std.sys.Clock.sleep(std.time.millis(20i64)),
+                }
+                if events_touch_config(events, config_basename, config_suffix, config_path) {
+                    pending = true
+                    pending_since = std.sys.Clock.now()
+                }
+                let ov_n: u64 = watch.Watch.take_overflow(mut h.watch, mut overflows)
+                if ov_n > 0u64 {
+                    pending = true
+                    pending_since = std.sys.Clock.now()
+                }
+                let now: u64 = std.sys.Clock.now()
+                if now >= last_poll + WATCH_POLL_FALLBACK_NS {
+                    last_poll = now
+                    match read_file_sha256(config_path) {
+                        Option.Some { value: cur } => {
+                            if cur.len > 0u64 && cur != cur_sha {
+                                pending = true
+                                pending_since = now
+                            }
+                        },
+                        Option.None => (),
+                    }
+                }
+                if pending && now >= pending_since + WATCH_DEBOUNCE_NS {
+                    cur_sha = reload_if_changed(
+                        config_path,
+                        cur_sha,
+                        reload_flag,
+                        wake_reload_ch,
+                    )
+                    pending = false
+                    pending_since = 0u64
+                }
+            }
+            close_watch_handle(move h)
+        },
+        .Err { .. } => {
+            let cur_sha: str = last_sha256.clone()
+            let pending: bool = false
+            let pending_since: u64 = 0u64
+            let last_poll: u64 = std.sys.Clock.now()
+            while !shared_atomic_load_bool(shutdown_flag) {
+                let now: u64 = std.sys.Clock.now()
+                if now >= last_poll + WATCH_POLL_FALLBACK_NS {
+                    last_poll = now
+                    match read_file_sha256(config_path) {
+                        Option.Some { value: cur } => {
+                            if cur.len > 0u64 && cur != cur_sha {
+                                pending = true
+                                pending_since = now
+                            }
+                        },
+                        Option.None => (),
+                    }
+                }
+                if pending && now >= pending_since + WATCH_DEBOUNCE_NS {
+                    cur_sha = reload_if_changed(
+                        config_path,
+                        cur_sha,
+                        reload_flag,
+                        wake_reload_ch,
+                    )
+                    pending = false
+                    pending_since = 0u64
+                }
+                std.sys.Clock.sleep(std.time.millis(50i64))
+            }
+        },
+    }
+}

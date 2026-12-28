@@ -1,0 +1,580 @@
+namespace bexec.vault
+
+priv const TEST_VAULT_FILE: str = "vault.bxv"
+priv const TEST_KEY_FILE: str = "vault.key"
+
+priv fn clone_raw(raw: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    out.push_bytes(raw.view_of())
+    out
+}
+
+priv fn write_raw(path: str, raw: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, clone_raw(raw))?
+}
+
+priv fn file_mode_perm(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    st.mode & 511u16
+}
+
+priv fn open_file_only_error(state_dir: str) -> Option<VaultError>
+    needs { std.sys.Fs, std.sys.Random } {
+    let result: Result<Vault, VaultError> = try {
+        Result.Ok { value: Vault.open_in_dir_file_only(state_dir)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match result {
+        Result.Ok { value: v } => {
+            Vault.close(move v)
+            Option.None {}
+        },
+        Result.Err { error } => Option.Some { value: error },
+    }
+}
+
+priv fn open_passphrase_error(state_dir: str, passphrase: str) -> Option<VaultError>
+    needs { std.sys.Fs, std.sys.Random } {
+    let result: Result<Vault, VaultError> = try {
+        Result.Ok { value: Vault.open_with_passphrase(state_dir, passphrase)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match result {
+        Result.Ok { value: v } => {
+            Vault.close(move v)
+            Option.None {}
+        },
+        Result.Err { error } => Option.Some { value: error },
+    }
+}
+
+priv fn unlock_error(mut v: Vault, passphrase: str) -> VaultError needs { std.sys.Fs } {
+    let result: Result<(), VaultError> = try {
+        Result.Ok { value: Vault.unlock(mut v, passphrase)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match result {
+        Result.Ok { .. } => {
+            assert false
+            VaultError.NotFound
+        },
+        Result.Err { error } => error,
+    }
+}
+
+priv fn set_secret_error(mut v: Vault, name: str, value: str) -> VaultError
+    needs { std.sys.Fs, std.sys.Random } {
+    let result: Result<(), VaultError> = try {
+        Result.Ok { value: Vault.set_secret(mut v, name, value)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match result {
+        Result.Ok { .. } => {
+            assert false
+            VaultError.NotFound
+        },
+        Result.Err { error } => error,
+    }
+}
+
+priv fn make_grant(
+    server: str,
+    issuer: str,
+    resource: str,
+    client_id: str,
+    access_token: str,
+) -> OAuthGrant {
+    OAuthGrant {
+        server: server.clone(),
+        issuer: issuer.clone(),
+        resource: resource.clone(),
+        client_id: client_id.clone(),
+        access_token: access_token.clone(),
+        refresh_token: "refresh-${client_id}",
+        expires_at_s: 1767225600u64,
+        scopes: "read write",
+        generation: 0u64,
+    }
+}
+
+priv fn make_reg(server: str, issuer: str, client_id: str) -> ClientReg {
+    ClientReg {
+        server: server.clone(),
+        issuer: issuer.clone(),
+        client_id: client_id.clone(),
+        client_secret: "secret-${client_id}",
+        redirect_uri: "https://app.example/callback",
+    }
+}
+
+priv fn open_initial_shared_vault(state_dir: str) -> Vault needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    let v: Vault = Vault.open_in_dir_file_only(state_dir)?
+    let result: Result<(), VaultError> = try {
+        Result.Ok { value: Vault.set_secret(mut v, "baseline", "base-value")? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match result {
+        Result.Ok { .. } => v,
+        Result.Err { error } => {
+            Vault.close(move v)
+            fail error
+        },
+    }
+}
+
+priv fn shared_worker(sh: std.sync.Shared<std.sync.Mutex<Vault>>, tid: u64) -> u64
+    needs { std.sys.Fs, std.sys.Random } {
+    let ok_count: u64 = 0u64
+    for i in 0u64..6u64 {
+        let name: str = "worker-${tid}-${i}"
+        let value: str = "token-${tid}-${i}"
+        let ok: bool = std.sync.Shared.with_mutex<Vault, bool>(
+            sh,
+            |mut v: Vault| -> bool {
+                let result: Result<(), VaultError> = try {
+                    Result.Ok { value: Vault.set_secret(mut v, name, value)? }
+                } catch {
+                    e => Result.Err { error: e },
+                }
+                match result {
+                    Result.Ok { .. } => true,
+                    Result.Err { .. } => false,
+                }
+            },
+        )
+        if ok {
+            ok_count += 1u64
+        }
+    }
+    ok_count
+}
+
+test "roundtrip secrets oauth grants client regs and persistence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bexec_vault_roundtrip")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = std.r#test.TempDir.path(td)
+        let state: str = std.path.join_in(std.path.host_flavor(), base, "state")
+        let v: Vault = Vault.open_in_dir_file_only(state)?
+         defer Vault.close(move v)
+        let m0: VaultMeta = Vault.meta(v)
+        assert m0.key_source == MasterKeySource.LocalKeyFile
+        assert !m0.locked
+        assert m0.secret_count == 0u64
+        assert m0.oauth_count == 0u64
+        assert m0.generation == 1u64
+        assert m0.vault_path.ends_with(TEST_VAULT_FILE)
+        assert Vault.get_secret(v, "missing") is Option.None { .. }
+
+        Vault.set_secret(mut v, "alpha", "secret-alpha")?
+        Vault.set_secret(mut v, "beta", "secret-beta")?
+        Vault.set_secret(mut v, "alpha", "secret-alpha-2")?
+        assert Vault.get_secret(v, "alpha") is Option.Some { .. }
+        let alpha_val: str = match Vault.get_secret(v, "alpha") {
+            Option.Some { value } => value,
+            Option.None {} => "",
+        }
+        assert alpha_val == "secret-alpha-2"
+        let names: Vec<str> = Vault.list_secret_names(v)
+        assert names.len() == 2u64
+        assert names[0] == "alpha" && names[1] == "beta"
+        assert Vault.meta(v).secret_count == 2u64
+        assert Vault.meta(v).generation == 4u64
+
+        let g1: OAuthGrant = make_grant("srv-a", "iss-1", "res-1", "client-1", "access-1")
+        Vault.put_oauth_grant(mut v, g1)?
+        let stored_g1: OAuthGrant = match Vault.get_oauth_grant(v, "srv-a", "iss-1", "res-1") {
+            Option.Some { value } => value,
+            Option.None {} => {
+                assert false
+                make_grant("", "", "", "", "")
+            },
+        }
+        assert stored_g1.access_token == "access-1"
+        assert stored_g1.generation == 5u64
+        assert Vault.meta(v).oauth_count == 1u64
+
+        let g2: OAuthGrant = make_grant("srv-a", "iss-2", "res-1", "client-2", "access-2")
+        Vault.put_oauth_grant(mut v, g2)?
+        assert Vault.meta(v).oauth_count == 2u64
+        assert Vault.get_oauth_grant(v, "srv-a", "iss-1", "res-1") is Option.Some { .. }
+        assert Vault.get_oauth_grant(v, "srv-a", "iss-2", "res-1") is Option.Some { .. }
+        assert Vault.get_oauth_grant(v, "srv-a", "iss-3", "res-1") is Option.None { .. }
+        assert Vault.get_oauth_grant(v, "srv-a", "iss-1", "res-2") is Option.None { .. }
+        assert Vault.get_oauth_grant(v, "srv-b", "iss-1", "res-1") is Option.None { .. }
+        let newest: OAuthGrant = match Vault.get_oauth_grant_for_server(v, "srv-a") {
+            Option.Some { value } => value,
+            Option.None {} => {
+                assert false
+                make_grant("", "", "", "", "")
+            },
+        }
+        assert newest.issuer == "iss-2" && newest.access_token == "access-2"
+        assert Vault.get_oauth_grant_for_server(v, "missing") is Option.None { .. }
+
+        let r1: ClientReg = make_reg("srv-a", "iss-1", "client-1")
+        Vault.put_client_reg(mut v, r1)?
+        let r2: ClientReg = make_reg("srv-a", "iss-2", "client-2")
+        Vault.put_client_reg(mut v, r2)?
+        let r1_updated: ClientReg = make_reg("srv-a", "iss-1", "client-1-renamed")
+        Vault.put_client_reg(mut v, r1_updated)?
+        let got_r1: ClientReg = match Vault.get_client_reg(v, "srv-a", "iss-1") {
+            Option.Some { value } => value,
+            Option.None {} => {
+                assert false
+                make_reg("", "", "")
+            },
+        }
+        assert got_r1.client_id == "client-1-renamed"
+        assert got_r1.client_secret == "secret-client-1-renamed"
+        assert Vault.get_client_reg(v, "srv-a", "iss-2") is Option.Some { .. }
+        assert Vault.get_client_reg(v, "srv-a", "iss-3") is Option.None { .. }
+        assert Vault.get_client_reg(v, "srv-b", "iss-1") is Option.None { .. }
+
+        assert state.len() > 0u64
+        assert file_mode_perm(state)? == 448u16
+        let vault_file: str = std.path.join_in(std.path.host_flavor(), state, TEST_VAULT_FILE)
+        let key_file: str = std.path.join_in(std.path.host_flavor(), state, TEST_KEY_FILE)
+        assert file_mode_perm(vault_file)? == 384u16
+        assert file_mode_perm(key_file)? == 384u16
+        let gen_before_close: u64 = Vault.meta(v).generation
+
+        let reopened: Vault = Vault.open_in_dir_file_only(state)?
+         defer Vault.close(move reopened)
+        assert Vault.meta(reopened).generation == gen_before_close
+        assert Vault.get_secret(reopened, "alpha") is Option.Some { .. }
+        assert Vault.get_secret(reopened, "beta") is Option.Some { .. }
+        assert Vault.get_oauth_grant(reopened, "srv-a", "iss-1", "res-1") is Option.Some { .. }
+        assert Vault.get_client_reg(reopened, "srv-a", "iss-1") is Option.Some { .. }
+        assert Vault.get_oauth_grant_for_server(reopened, "srv-a") is Option.Some { .. }
+        assert Vault.remove_oauth_grants(mut reopened, "srv-a")?
+        assert Vault.get_oauth_grant_for_server(reopened, "srv-a") is Option.None { .. }
+        assert !Vault.remove_oauth_grants(mut reopened, "srv-a")?
+        assert Vault.remove_secret(mut reopened, "beta")?
+        assert !Vault.remove_secret(mut reopened, "beta")?
+        assert Vault.list_secret_names(reopened).len() == 1u64
+
+        let final_v: Vault = Vault.open_in_dir_file_only(state)?
+         defer Vault.close(move final_v)
+        assert Vault.get_secret(final_v, "beta") is Option.None { .. }
+        assert Vault.get_secret(final_v, "alpha") is Option.Some { .. }
+        assert Vault.get_oauth_grant_for_server(final_v, "srv-a") is Option.None { .. }
+        assert Vault.get_client_reg(final_v, "srv-a", "iss-2") is Option.Some { .. }
+    }
+}
+
+test "open honors BEXECUTOR_VAULT_KEY_FILE override and creates private files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bexec_vault_env")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = std.r#test.TempDir.path(td)
+        let flavor: std.path.PathFlavor = std.path.host_flavor()
+        let state: str = std.path.join_in(flavor, base, "state")
+        let override_dir: str = std.path.join_in(flavor, base, "keys")
+        let override_path: str = std.path.join_in(flavor, override_dir, "override.key")
+        let pairs: [(str, str)] = [("BEXECUTOR_VAULT_KEY_FILE", override_path.clone())]
+        let env_map: std.sys.EnvMap = std.sys.EnvMap.from(pairs)?
+        provide {
+            std.sys.SystemFs,
+            std.sys.SystemProcess,
+            std.sys.Random.Live,
+            std.sys.Env.Fixed(move env_map),
+        } {
+        let v: Vault = Vault.open(state)?
+         defer Vault.close(move v)
+        assert Vault.meta(v).key_source == MasterKeySource.LocalKeyFile
+        Vault.set_secret(mut v, "override-secret", "override-value")?
+        assert file_mode_perm(state)? == 448u16
+        assert file_mode_perm(override_dir)? == 448u16
+        assert file_mode_perm(override_path)? == 384u16
+        let default_key: str = std.path.join_in(flavor, state, TEST_KEY_FILE)
+        assert !(std.sys.Fs.exists(default_key)?)
+        let vault_file: str = std.path.join_in(flavor, state, TEST_VAULT_FILE)
+        assert file_mode_perm(vault_file)? == 384u16
+
+        let reopened: Vault = Vault.open(state)?
+         defer Vault.close(move reopened)
+        assert Vault.meta(reopened).key_source == MasterKeySource.LocalKeyFile
+            assert Vault.get_secret(reopened, "override-secret") is Option.Some { .. }
+        }
+    }
+}
+
+test "ciphertext and AAD tampering fails BadTag and malformed headers are rejected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bexec_vault_tamper")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = std.r#test.TempDir.path(td)
+        let state: str = std.path.join_in(std.path.host_flavor(), base, "state")
+        let v: Vault = Vault.open_in_dir_file_only(state)?
+         defer Vault.close(move v)
+        Vault.set_secret(mut v, "tamper-key", "tamper-value")?
+
+        let vault_file: str = std.path.join_in(std.path.host_flavor(), state, TEST_VAULT_FILE)
+        let raw: Vec<u8> = std.sys.Fs.read(vault_file)?
+        let ct_len: u64 = raw.len() - 54u64
+        assert ct_len >= 16u64
+
+        let offsets: [u64; 7] = [raw.len() - 1u64, 54u64, 6u64, 14u64, 30u64, 42u64, 46u64]
+        for i in 0..offsets.len() {
+            let bad: Vec<u8> = clone_raw(raw)
+            let at: u64 = offsets[i]
+            bad[at] = bad[at] ^ 1u8
+            write_raw(vault_file, bad)?
+            let err: Option<VaultError> = open_file_only_error(state)
+            match err {
+                Option.Some { value: e } => assert e == VaultError.BadTag,
+                Option.None {} => assert false,
+            }
+            write_raw(vault_file, clone_raw(raw))?
+        }
+
+        let short: Vec<u8> = Vec.with_capacity<u8>(20u64)
+        short.push_bytes(raw.view_of()[0u64..20u64])
+        write_raw(vault_file, short)?
+        match open_file_only_error(state) {
+            Option.Some { value: e } => assert e == VaultError.InvalidFormat,
+            Option.None {} => assert false,
+        }
+        write_raw(vault_file, clone_raw(raw))?
+
+        let bad_magic: Vec<u8> = clone_raw(raw)
+        bad_magic[0u64] = 65u8
+        write_raw(vault_file, bad_magic)?
+        match open_file_only_error(state) {
+            Option.Some { value: e } => assert e == VaultError.InvalidFormat,
+            Option.None {} => assert false,
+        }
+        write_raw(vault_file, clone_raw(raw))?
+
+        let bad_version: Vec<u8> = clone_raw(raw)
+        bad_version[4u64] = 2u8
+        write_raw(vault_file, bad_version)?
+        match open_file_only_error(state) {
+            Option.Some { value: e } => assert e == VaultError.InvalidFormat,
+            Option.None {} => assert false,
+        }
+        write_raw(vault_file, clone_raw(raw))?
+
+        let bad_mode: Vec<u8> = clone_raw(raw)
+        bad_mode[5u64] = 7u8
+        write_raw(vault_file, bad_mode)?
+        match open_file_only_error(state) {
+            Option.Some { value: e } => assert e == VaultError.InvalidFormat,
+            Option.None {} => assert false,
+        }
+        write_raw(vault_file, clone_raw(raw))?
+
+        let ok_v: Vault = Vault.open_in_dir_file_only(state)?
+         defer Vault.close(move ok_v)
+        assert Vault.get_secret(ok_v, "tamper-key") is Option.Some { .. }
+    }
+}
+
+test "passphrase mode locks wrong passphrase BadTag and unlock restores data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bexec_vault_pass")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = std.r#test.TempDir.path(td)
+        let state: str = std.path.join_in(std.path.host_flavor(), base, "state")
+        let v: Vault = Vault.open_with_passphrase(state, "correct horse battery staple")?
+         defer Vault.close(move v)
+        assert Vault.meta(v).key_source == MasterKeySource.Passphrase
+        assert !Vault.meta(v).locked
+        Vault.set_secret(mut v, "pass-key", "pass-value")?
+        assert Vault.get_secret(v, "pass-key") is Option.Some { .. }
+        assert file_mode_perm(state)? == 448u16
+        assert file_mode_perm(Vault.meta(v).vault_path)? == 384u16
+        Vault.lock(mut v)
+        assert Vault.meta(v).locked
+        assert Vault.meta(v).secret_count == 0u64
+        assert Vault.get_secret(v, "pass-key") is Option.None { .. }
+        assert Vault.list_secret_names(v).len() == 0u64
+        assert set_secret_error(mut v, "blocked", "nope") == VaultError.Locked
+        assert unlock_error(mut v, "wrong passphrase") == VaultError.BadTag
+        assert Vault.meta(v).locked
+        Vault.unlock(mut v, "correct horse battery staple")?
+        assert !Vault.meta(v).locked
+        assert Vault.get_secret(v, "pass-key") is Option.Some { .. }
+        Vault.set_secret(mut v, "pass-key-2", "pass-value-2")?
+
+        let locked: Vault = Vault.open_in_dir_file_only(state)?
+         defer Vault.close(move locked)
+        assert Vault.meta(locked).locked
+        assert Vault.meta(locked).key_source == MasterKeySource.Passphrase
+
+        assert open_passphrase_error(state, "wrong passphrase") is Option.Some { value: VaultError.BadTag }
+        let reopened: Vault = Vault.open_with_passphrase(state, "correct horse battery staple")?
+         defer Vault.close(move reopened)
+        assert Vault.get_secret(reopened, "pass-key") is Option.Some { .. }
+        assert Vault.get_secret(reopened, "pass-key-2") is Option.Some { .. }
+        assert Vault.meta(reopened).generation == 3u64
+        Vault.set_passphrase(mut reopened, "new passphrase")?
+        assert Vault.meta(reopened).key_source == MasterKeySource.Passphrase
+        assert Vault.get_secret(reopened, "pass-key") is Option.Some { .. }
+
+        assert open_passphrase_error(state, "correct horse battery staple") is Option.Some { value: VaultError.BadTag }
+        let final_v: Vault = Vault.open_with_passphrase(state, "new passphrase")?
+         defer Vault.close(move final_v)
+        assert Vault.get_secret(final_v, "pass-key-2") is Option.Some { .. }
+    }
+}
+
+test "set_passphrase migrates a raw vault and wrong passphrase is BadTag" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bexec_vault_migrate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = std.r#test.TempDir.path(td)
+        let state: str = std.path.join_in(std.path.host_flavor(), base, "state")
+        let v: Vault = Vault.open_in_dir_file_only(state)?
+         defer Vault.close(move v)
+        Vault.set_secret(mut v, "migrate", "value")?
+        Vault.set_passphrase(mut v, "migration-pass")?
+        assert Vault.meta(v).key_source == MasterKeySource.Passphrase
+        assert Vault.get_secret(v, "migrate") is Option.Some { .. }
+
+        let locked: Vault = Vault.open_in_dir_file_only(state)?
+         defer Vault.close(move locked)
+        assert Vault.meta(locked).locked
+        assert unlock_error_standalone(state, "bad-pass") == VaultError.BadTag
+        let good: Vault = Vault.open_with_passphrase(state, "migration-pass")?
+         defer Vault.close(move good)
+        assert Vault.get_secret(good, "migrate") is Option.Some { .. }
+    }
+}
+
+priv fn unlock_error_standalone(state_dir: str, passphrase: str) -> VaultError
+    needs { std.sys.Fs, std.sys.Random } {
+    let result: Result<Vault, VaultError> = try {
+        Result.Ok { value: Vault.open_in_dir_file_only(state_dir)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match result {
+        Result.Ok { value: v } => {
+            let lv: Vault = v
+            let err: VaultError = unlock_error(mut lv, passphrase)
+            Vault.close(move lv)
+            err
+        },
+        Result.Err { error } => error,
+    }
+}
+
+test "argon2id parameter caps are enforced before derivation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bexec_vault_kdf")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = std.r#test.TempDir.path(td)
+        let state: str = std.path.join_in(std.path.host_flavor(), base, "state")
+        let v: Vault = Vault.open_with_passphrase(state, "caps-pass")?
+        defer Vault.close(move v)
+        Vault.set_secret(mut v, "caps-key", "caps-value")?
+        let vault_file: str = std.path.join_in(std.path.host_flavor(), state, TEST_VAULT_FILE)
+        let raw: Vec<u8> = std.sys.Fs.read(vault_file)?
+
+        let bad_m: Vec<u8> = clone_raw(raw)
+        bad_m[42u64] = 1u8
+        bad_m[43u64] = 0u8
+        bad_m[44u64] = 4u8
+        bad_m[45u64] = 0u8
+        write_raw(vault_file, bad_m)?
+        assert open_passphrase_error(state, "caps-pass") is Option.Some { value: VaultError.InvalidFormat }
+        write_raw(vault_file, clone_raw(raw))?
+
+        let bad_t: Vec<u8> = clone_raw(raw)
+        bad_t[46u64] = 17u8
+        write_raw(vault_file, bad_t)?
+        assert open_passphrase_error(state, "caps-pass") is Option.Some { value: VaultError.InvalidFormat }
+        write_raw(vault_file, clone_raw(raw))?
+
+        let bad_p: Vec<u8> = clone_raw(raw)
+        bad_p[50u64] = 9u8
+        write_raw(vault_file, bad_p)?
+        assert open_passphrase_error(state, "caps-pass") is Option.Some { value: VaultError.InvalidFormat }
+        write_raw(vault_file, clone_raw(raw))?
+
+        let good: Vault = Vault.open_with_passphrase(state, "caps-pass")?
+         defer Vault.close(move good)
+        assert Vault.get_secret(good, "caps-key") is Option.Some { .. }
+    }
+}
+
+test "redact_secrets_in_text removes secrets headers and query credentials" {
+    let secrets: [str] = ["sk-very-long-secret-value", "sk-short", "sk-very"]
+    let input: str = "AUTHORIZATION: Bearer abc.def.ghi\nProxy-Authorization: Basic xyz123\nCookie: session=cookieval; other=1\nGET https://example.test/cb?code=code123&access_token=at123&token=tk123&client_secret=cs123&code_verifier=cv123&error_code=keepme&state=keep HTTP/1.1\nlong=sk-very-long-secret-value short=sk-short nested=sk-very tail\nraw token=standalone"
+    let out: str = redact_secrets_in_text(input, secrets)
+    assert out.contains("AUTHORIZATION: [REDACTED]\n")
+    assert out.contains("Proxy-Authorization: [REDACTED]\n")
+    assert out.contains("Cookie: [REDACTED]\n")
+    assert out.contains("code=[REDACTED]")
+    assert out.contains("access_token=[REDACTED]")
+    assert out.contains("token=[REDACTED]")
+    assert out.contains("client_secret=[REDACTED]")
+    assert out.contains("code_verifier=[REDACTED]")
+    assert out.contains("error_code=keepme")
+    assert out.contains("state=keep")
+    assert out.contains("raw token=[REDACTED]")
+    assert !out.contains("abc.def.ghi")
+    assert !out.contains("xyz123")
+    assert !out.contains("cookieval")
+    assert !out.contains("code123")
+    assert !out.contains("at123")
+    assert !out.contains("tk123")
+    assert !out.contains("cs123")
+    assert !out.contains("cv123")
+    assert !out.contains("sk-very-long-secret-value")
+    assert !out.contains("sk-short")
+    assert !out.contains("sk-very")
+    assert redact_secrets_in_text("plain text https://x.test/?q=1", ["", "nomatch"]) == "plain text https://x.test/?q=1"
+    assert redact_secrets_in_text("token=abc", ["zzz"]) == "token=[REDACTED]"
+    assert redact_secrets_in_text("no credentials", ["secret"]) == "no credentials"
+}
+
+test "Shared Mutex Vault supports concurrent synchronized access" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bexec_vault_shared")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = std.r#test.TempDir.path(td)
+        let state: str = std.path.join_in(std.path.host_flavor(), base, "state")
+        let initial: Vault = open_initial_shared_vault(state)?
+        let sh: std.sync.Shared<std.sync.Mutex<Vault>> =
+            std.sync.Shared.new_mutex<Vault>(move initial)
+        let total: u64 = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+            scope {
+                let f1 = fork { shared_worker(sh, 1u64) }
+                let f2 = fork { shared_worker(sh, 2u64) }
+                let f3 = fork { shared_worker(sh, 3u64) }
+                let f4 = fork { shared_worker(sh, 4u64) }
+                let r1: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f1).ok() ?? 0u64
+                let r2: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f2).ok() ?? 0u64
+                let r3: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f3).ok() ?? 0u64
+                let r4: u64 = std.tasks.Task.join<u64, std.tasks.NoError>(move f4).ok() ?? 0u64
+                r1 + r2 + r3 + r4
+            }
+        }
+        assert total == 24u64
+        let count: u64 = std.sync.Shared.with_mutex<Vault, u64>(
+            sh,
+            |mut v: Vault| -> u64 {
+                assert Vault.get_secret(v, "baseline") is Option.Some { .. }
+                Vault.list_secret_names(v).len()
+            },
+        )
+        assert count == 25u64
+        std.sync.Shared.release_mutex_with<Vault>(
+            move sh,
+            |move v: Vault| -> () { Vault.close(move v) },
+        )
+        let reopened: Vault = Vault.open_in_dir_file_only(state)?
+         defer Vault.close(move reopened)
+        assert Vault.list_secret_names(reopened).len() == 25u64
+        assert Vault.get_secret(reopened, "worker-1-0") is Option.Some { .. }
+        assert Vault.get_secret(reopened, "worker-4-5") is Option.Some { .. }
+    }
+}

@@ -1,0 +1,899 @@
+// Public name/URI namespacing, catalog snapshot routing, pagination, and schema hashing.
+namespace bexec.proto
+
+/// Default maximum length in bytes of a public tool or prompt name.
+pub const DEFAULT_MAX_PUBLIC_NAME: u64 = 44u64
+
+/// Returns true for a valid server slug: `^[a-z0-9][a-z0-9-]{0,15}$`.
+pub fn is_valid_slug(slug: str) -> bool {
+    let b: [u8] = slug
+    let n: u64 = b.len()
+    if n == 0u64 || n > 16u64 { return false }
+    let first: u8 = b[0u64]
+    if !((first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn hex_lower_ns(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn sha256_bytes(data: [u8]) -> [u8; 32] {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    h.update(data)
+    h.finish()
+}
+
+/// Returns the lowercase hex SHA-256 digest of `data`.
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest: [u8; 32] = sha256_bytes(data)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..32u64 {
+        let b: u8 = digest[i]
+        out.push_byte(hex_lower_ns(b >> 4u8))
+        out.push_byte(hex_lower_ns(b & 0x0fu8))
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+}
+
+priv fn name_suffix(server: str, raw_name: str) -> str {
+    let sb: [u8] = server
+    let rb: [u8] = raw_name
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    h.update(sb)
+    let nul: [u8; 1] = [0u8; 1]
+    h.update(nul)
+    h.update(rb)
+    let digest: [u8; 32] = h.finish()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(11u64)
+    out.push_byte('_')
+    for i in 0..5u64 {
+        let b: u8 = digest[i]
+        out.push_byte(hex_lower_ns(b >> 4u8))
+        out.push_byte(hex_lower_ns(b & 0x0fu8))
+    }
+    out.into_str_lossy()
+}
+
+/// Builds `<server>__<sanitized>`, appending `_<10hex sha256(server+"\0"+raw_name)>`
+/// whenever sanitization changed bytes or the base exceeds `max_len`.
+pub fn prefix_name(server: str, raw_name: str, max_len: u64) -> str {
+    if max_len == 0u64 { return "" }
+    let sb: [u8] = server
+    let rb: [u8] = raw_name
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sb.len + rb.len + 16u64)
+    let changed: bool = false
+    for i in 0..sb.len {
+        let b: u8 = sb[i]
+        if is_name_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+            changed = true
+        }
+    }
+    out.push_str("__")
+    for i in 0..rb.len {
+        let b: u8 = rb[i]
+        if is_name_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+            changed = true
+        }
+    }
+    if !changed && out.len() <= max_len {
+        return out.into_str_lossy()
+    }
+    let suffix: str = name_suffix(server, raw_name)
+    let suffix_len: u64 = suffix.len
+    let budget: u64 = if max_len > suffix_len { max_len - suffix_len } else { 0u64 }
+    if out.len() > budget { out.truncate(budget) }
+    out.push_str(suffix)
+    if out.len() > max_len { out.truncate(max_len) }
+    out.into_str_lossy()
+}
+
+/// Prefixes a resource URI: `ui://` and `skill://` retain their scheme under `<server>/`,
+/// while every other URI is wrapped as `bexec+<server>+<raw_uri>`.
+pub fn prefix_resource_uri(server: str, raw_uri: str) -> str {
+    let rb: [u8] = raw_uri
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        server.len() + raw_uri.len + 16u64,
+    )
+    if raw_uri.starts_with("ui://") {
+        out.push_str("ui://")
+        out.push_str(server)
+        out.push_byte('/')
+        out.push_bytes(rb[5u64..rb.len])
+    } else if raw_uri.starts_with("skill://") {
+        out.push_str("skill://")
+        out.push_str(server)
+        out.push_byte('/')
+        out.push_bytes(rb[8u64..rb.len])
+    } else {
+        out.push_str("bexec+")
+        out.push_str(server)
+        out.push_byte('+')
+        out.push_bytes(rb)
+    }
+    out.into_str_lossy()
+}
+
+priv fn find_byte_in(b: [u8], from: u64, needle: u8) -> u64 {
+    let i: u64 = from
+    while i < b.len() {
+        if b[i] == needle { return i }
+        i += 1u64
+    }
+    b.len()
+}
+
+/// Splits a public resource URI back into `(server, raw_uri)`, or `.None` when not namespaced.
+pub fn unprefix_resource_uri(public_uri: str) -> Option<(str, str)> {
+    let b: [u8] = public_uri
+    if public_uri.starts_with("ui://") {
+        let after: u64 = 5u64
+        let slash: u64 = find_byte_in(b, after, '/')
+        if slash >= b.len() || slash == after { return .None }
+        let server: str = public_uri[after..slash].clone()
+        let rest: str = public_uri[slash + 1u64..b.len].clone()
+        let raw: str = "ui://${rest}".clone()
+        return .Some((server, raw))
+    }
+    if public_uri.starts_with("skill://") {
+        let after: u64 = 8u64
+        let slash: u64 = find_byte_in(b, after, '/')
+        if slash >= b.len() || slash == after { return .None }
+        let server: str = public_uri[after..slash].clone()
+        let rest: str = public_uri[slash + 1u64..b.len].clone()
+        let raw: str = "skill://${rest}".clone()
+        return .Some((server, raw))
+    }
+    if public_uri.starts_with("bexec+") {
+        let after: u64 = 6u64
+        let plus: u64 = find_byte_in(b, after, '+')
+        if plus >= b.len() || plus == after { return .None }
+        let server: str = public_uri[after..plus].clone()
+        let raw: str = public_uri[plus + 1u64..b.len].clone()
+        return .Some((server, raw))
+    }
+    .None
+}
+
+priv fn canonical_value(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => out.push_str(value.text),
+        .Str { value } => std.json.push_str(mut out, value),
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                canonical_value(items.get(i).clone(), mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let order: Vec<u64> = Vec.with_capacity(n)
+            for i in 0..n { order.push(i) }
+            let mut_pos: u64 = 1u64
+            while mut_pos < n {
+                let mut_j: u64 = mut_pos
+                while mut_j > 0u64 {
+                    let a: str = keys.get(order[mut_j]).clone()
+                    let b: str = keys.get(order[mut_j - 1u64]).clone()
+                    let ab: [u8] = a
+                    let bb: [u8] = b
+                    if std.bytes.cmp(ab, bb) == .Less {
+                        order.swap(mut_j, mut_j - 1u64)
+                        mut_j -= 1u64
+                    } else {
+                        break
+                    }
+                }
+                mut_pos += 1u64
+            }
+            out.push_byte('{')
+            for oi in 0..n {
+                if oi > 0u64 { out.push_byte(',') }
+                let idx: u64 = order[oi]
+                let key: str = keys.get(idx).clone()
+                std.json.push_str(mut out, key)
+                out.push_byte(':')
+                canonical_value(values.get(idx).clone(), mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn schema_value(raw_tool_json: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(raw_tool_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Computes a canonical SHA-256 hex fingerprint over a tool's `inputSchema` (and
+/// `outputSchema` when present). Malformed input falls back to hashing the raw bytes.
+pub fn schema_hash(raw_tool_json: str) -> str {
+    let parsed_opt: Option<std.json.Value> = schema_value(raw_tool_json)
+    let parsed: std.json.Value = match parsed_opt {
+        .Some(v) => v,
+        .None => {
+            let raw: [u8] = raw_tool_json
+            return sha256_hex(raw)
+        },
+    }
+    let in_schema: Option<std.json.Value> = match std.json.Value.get_view(parsed, "inputSchema") {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+    match in_schema {
+        .None => {
+            let canon: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_tool_json.len + 16u64)
+            canonical_value(parsed, mut canon)
+            sha256_hex(canon.view_of())
+        },
+        .Some(input_val) => {
+            let canon: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_tool_json.len + 16u64)
+            canonical_value(input_val, mut canon)
+            let out_opt: Option<std.json.Value> = match std.json.Value.get_view(parsed, "outputSchema") {
+                .Some(v) => .Some(v.to_owned()),
+                .None => .None,
+            }
+            match out_opt {
+                .Some(out_val) => {
+                    let sep: [u8; 1] = [0u8; 1]
+                    canon.push_bytes(sep)
+                    canonical_value(out_val, mut canon)
+                },
+                .None => (),
+            }
+            sha256_hex(canon.view_of())
+        },
+    }
+}
+
+/// Alias for [[schema_hash]] naming the per-tool use case.
+pub fn tool_schema_hash(raw_tool_json: str) -> str {
+    schema_hash(raw_tool_json)
+}
+
+priv fn sip_key() -> std.crypto.SipKey {
+    let bytes: [u8; 16] = [
+        98u8, 101u8, 120u8, 101u8, 99u8, 117u8, 116u8, 111u8,
+        114u8, 45u8, 112u8, 114u8, 111u8, 116u8, 111u8, 33u8,
+    ]
+    std.crypto.SipKey.from_bytes(bytes)
+}
+
+priv fn route_cmp(a: RouteEntry, b: RouteEntry) -> std.Ordering {
+    let ap: [u8] = a.public_name
+    let bp: [u8] = b.public_name
+    let c1: std.Ordering = std.bytes.cmp(ap, bp)
+    if !(c1 is .Equal) { return c1 }
+    let asv: [u8] = a.server
+    let bsv: [u8] = b.server
+    let c2: std.Ordering = std.bytes.cmp(asv, bsv)
+    if !(c2 is .Equal) { return c2 }
+    let ar: [u8] = a.raw_name
+    let br: [u8] = b.raw_name
+    let c3: std.Ordering = std.bytes.cmp(ar, br)
+    if !(c3 is .Equal) { return c3 }
+    let aj: [u8] = a.raw_json
+    let bj: [u8] = b.raw_json
+    std.bytes.cmp(aj, bj)
+}
+
+priv fn sort_routes(entries: Vec<RouteEntry>) -> Vec<RouteEntry> {
+    let sorted: Vec<RouteEntry> = Vec.with_capacity(entries.len())
+    for i in 0..entries.len() {
+        let item: RouteEntry = match entries.get_cloned(i) {
+            .Some(v) => v,
+            .None => break,
+        }
+        sorted.push(move item)
+        let pos: u64 = sorted.len() - 1u64
+        let j: u64 = pos
+        while j > 0u64 {
+            let cur: RouteEntry = match sorted.get_cloned(j) {
+                .Some(v) => v,
+                .None => break,
+            }
+            let prev: RouteEntry = match sorted.get_cloned(j - 1u64) {
+                .Some(v) => v,
+                .None => break,
+            }
+            if route_cmp(cur, prev) is .Less {
+                sorted.swap(j, j - 1u64)
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+    }
+    sorted
+}
+
+priv fn used_contains(used: Vec<str>, name: str) -> bool {
+    for i in 0..used.len() {
+        if used.get_cloned(i) == .Some(name.clone()) { return true }
+    }
+    false
+}
+
+priv fn collision_candidate(server: str, raw_name: str, base: str, attempt: u64) -> str {
+    let sb: [u8] = server
+    let rb: [u8] = raw_name
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base.len + 32u64)
+    let src: [u8] = base
+    if src.len > 33u64 {
+        out.push_bytes(src[0..33u64])
+    } else {
+        out.push_bytes(src)
+    }
+    out.push_byte('_')
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    h.update(sb)
+    let nul: [u8; 1] = [0u8; 1]
+    h.update(nul)
+    h.update(rb)
+    if attempt > 0u64 {
+        let digit: [u8; 1] = [0u8; 1]
+        let mut_buf: [u8; 24] = [0u8; 24]
+        let ds: u64 = 0u64
+        let v: u64 = attempt
+        let digits: [u8; 24] = [0u8; 24]
+        while v > 0u64 {
+            digits[ds] = '0' + (v % 10u64).to_u8()
+            ds += 1u64
+            v /= 10u64
+        }
+        let k: u64 = 0u64
+        while k < ds {
+            mut_buf[k] = digits[ds - 1u64 - k]
+            k += 1u64
+        }
+        h.update(nul)
+        h.update(mut_buf[0..ds])
+        let _ = digit
+    }
+    let digest: [u8; 32] = h.finish()
+    for i in 0..5u64 {
+        let b: u8 = digest[i]
+        out.push_byte(hex_lower_ns(b >> 4u8))
+        out.push_byte(hex_lower_ns(b & 0x0fu8))
+    }
+    out.into_str_lossy()
+}
+
+priv fn disambiguate_routes(entries: Vec<RouteEntry>) -> Vec<RouteEntry> {
+    let sorted: Vec<RouteEntry> = sort_routes(entries)
+    let out: Vec<RouteEntry> = Vec.with_capacity(sorted.len())
+    let used: Vec<str> = []
+    for i in 0..sorted.len() {
+        let entry_opt: Option<RouteEntry> = sorted.get_cloned(i)
+        let entry: RouteEntry = match entry_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        let mut_name: str = entry.public_name.clone()
+        if used_contains(used, mut_name) {
+            let attempt_base: u64 = 0u64
+            let mut_attempt: u64 = attempt_base
+            while mut_attempt < 32u64 {
+                let cand: str = collision_candidate(
+                    entry.server,
+                    entry.raw_name,
+                    entry.public_name,
+                    mut_attempt,
+                )
+                if !used_contains(used, cand) {
+                    mut_name = cand
+                    break
+                }
+                mut_attempt += 1u64
+            }
+        }
+        used.push(mut_name.clone())
+        out.push(RouteEntry {
+            server: entry.server,
+            raw_name: entry.raw_name,
+            public_name: mut_name.clone(),
+            raw_json: entry.raw_json,
+            schema_hash: entry.schema_hash,
+        })
+    }
+    out
+}
+
+priv fn entries_from_items(items: Vec<CatalogItem>) -> Vec<RouteEntry> {
+    let out: Vec<RouteEntry> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let item_opt: Option<CatalogItem> = items.get_cloned(i)
+        let item: CatalogItem = match item_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        out.push(RouteEntry {
+            server: item.server,
+            raw_name: item.raw_name,
+            public_name: item.public_name,
+            raw_json: item.raw_json,
+            schema_hash: item.schema_hash,
+        })
+    }
+    out
+}
+
+/// Immutable deterministic snapshot of all merged upstream catalog entries.
+pub struct CatalogSnapshot {
+    pub tools: Vec<RouteEntry>
+    pub prompts: Vec<RouteEntry>
+    pub resources: Vec<RouteEntry>
+    pub resource_templates: Vec<RouteEntry>
+    pub skills: Vec<RouteEntry>
+    pub tool_demux: std.SecureMap<str, RouteEntry>
+    pub prompt_demux: std.SecureMap<str, RouteEntry>
+    pub skill_demux: std.SecureMap<str, RouteEntry>
+    pub resource_demux: std.SecureMap<str, RouteEntry>
+    pub template_demux: std.SecureMap<str, RouteEntry>
+    pub generation: u64
+    pub min_ttl_ms: u64
+    pub cache_scope_private: bool
+}
+
+/// Builds a snapshot from resolved routes, sorting and disambiguating public names.
+pub fn CatalogSnapshot.from_routes(
+    move tools: Vec<RouteEntry>,
+    move prompts: Vec<RouteEntry>,
+    move resources: Vec<RouteEntry>,
+    move resource_templates: Vec<RouteEntry>,
+    move skills: Vec<RouteEntry>,
+    generation: u64,
+    min_ttl_ms: u64,
+    cache_scope_private: bool,
+) -> CatalogSnapshot {
+    let st: Vec<RouteEntry> = disambiguate_routes(tools)
+    let sp: Vec<RouteEntry> = disambiguate_routes(prompts)
+    let sr: Vec<RouteEntry> = disambiguate_routes(resources)
+    let sm: Vec<RouteEntry> = disambiguate_routes(resource_templates)
+    let sk: Vec<RouteEntry> = disambiguate_routes(skills)
+    let td: std.SecureMap<str, RouteEntry> = std.SecureMap.with_key_and_capacity(sip_key(), st.len())
+    let pd: std.SecureMap<str, RouteEntry> = std.SecureMap.with_key_and_capacity(sip_key(), sp.len())
+    let rd: std.SecureMap<str, RouteEntry> = std.SecureMap.with_key_and_capacity(sip_key(), sr.len())
+    let md: std.SecureMap<str, RouteEntry> = std.SecureMap.with_key_and_capacity(sip_key(), sm.len())
+    let sd: std.SecureMap<str, RouteEntry> = std.SecureMap.with_key_and_capacity(sip_key(), sk.len())
+    for i in 0..st.len() {
+        let e: RouteEntry = match st.get_cloned(i) {
+            .Some(v) => v,
+            .None => break,
+        }
+        td.insert(e.public_name.clone(), e)
+    }
+    for i in 0..sp.len() {
+        let e: RouteEntry = match sp.get_cloned(i) {
+            .Some(v) => v,
+            .None => break,
+        }
+        pd.insert(e.public_name.clone(), e)
+    }
+    for i in 0..sr.len() {
+        let e: RouteEntry = match sr.get_cloned(i) {
+            .Some(v) => v,
+            .None => break,
+        }
+        rd.insert(e.public_name.clone(), e)
+    }
+    for i in 0..sm.len() {
+        let e: RouteEntry = match sm.get_cloned(i) {
+            .Some(v) => v,
+            .None => break,
+        }
+        md.insert(e.public_name.clone(), e)
+    }
+    for i in 0..sk.len() {
+        let e: RouteEntry = match sk.get_cloned(i) {
+            .Some(v) => v,
+            .None => break,
+        }
+        sd.insert(e.public_name.clone(), e)
+    }
+    CatalogSnapshot {
+        tools: st,
+        prompts: sp,
+        resources: sr,
+        resource_templates: sm,
+        skills: sk,
+        tool_demux: td,
+        prompt_demux: pd,
+        skill_demux: sd,
+        resource_demux: rd,
+        template_demux: md,
+        generation,
+        min_ttl_ms,
+        cache_scope_private,
+    }
+}
+
+/// Builds a snapshot from catalog items (converting each to a route entry).
+pub fn CatalogSnapshot.from_items(
+    move tools: Vec<CatalogItem>,
+    move prompts: Vec<CatalogItem>,
+    move resources: Vec<CatalogItem>,
+    move resource_templates: Vec<CatalogItem>,
+    move skills: Vec<CatalogItem>,
+    generation: u64,
+    min_ttl_ms: u64,
+    cache_scope_private: bool,
+) -> CatalogSnapshot {
+    CatalogSnapshot.from_routes(
+        entries_from_items(tools),
+        entries_from_items(prompts),
+        entries_from_items(resources),
+        entries_from_items(resource_templates),
+        entries_from_items(skills),
+        generation,
+        min_ttl_ms,
+        cache_scope_private,
+    )
+}
+
+/// Builds an empty snapshot.
+pub fn CatalogSnapshot.empty() -> CatalogSnapshot {
+    CatalogSnapshot.from_routes([], [], [], [], [], 0u64, 0u64, true)
+}
+
+/// Resolves a public tool name to its upstream route.
+pub fn CatalogSnapshot.resolve_tool(s: CatalogSnapshot, public_name: str) -> Option<RouteEntry> {
+    std.SecureMap.get_cloned_str(s.tool_demux, public_name)
+}
+
+/// Resolves a public prompt name to its upstream route.
+pub fn CatalogSnapshot.resolve_prompt(s: CatalogSnapshot, public_name: str) -> Option<RouteEntry> {
+    std.SecureMap.get_cloned_str(s.prompt_demux, public_name)
+}
+
+/// Resolves a public resource URI to its upstream route.
+pub fn CatalogSnapshot.resolve_resource(s: CatalogSnapshot, public_uri: str) -> Option<RouteEntry> {
+    std.SecureMap.get_cloned_str(s.resource_demux, public_uri)
+}
+
+/// Resolves a public resource template URI template to its upstream route.
+pub fn CatalogSnapshot.resolve_template(s: CatalogSnapshot, public_uri: str) -> Option<RouteEntry> {
+    std.SecureMap.get_cloned_str(s.template_demux, public_uri)
+}
+
+/// Resolves a public skill URI to its upstream route.
+pub fn CatalogSnapshot.resolve_skill(s: CatalogSnapshot, public_uri: str) -> Option<RouteEntry> {
+    std.SecureMap.get_cloned_str(s.skill_demux, public_uri)
+}
+
+priv fn parse_json_obj(raw_json: str) -> Option<std.json.Value> {
+    try {
+        let v: std.json.Value = std.json.Value.parse(raw_json)?
+        if !(v is .Object) { return .None }
+        .Some(v)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn value_string_field(v: std.json.Value, field: str) -> Option<str> {
+    let fv_opt: Option<view std.json.Value> = std.json.Value.get_view(v, field)
+    match fv_opt {
+        .Some(fv) => match std.json.Value.as_str_view(fv) {
+            .Some(s) => .Some(s.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn rewrite_object_field(v: std.json.Value, field: str, new_val: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let replaced: bool = false
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == field {
+                    if !replaced {
+                        nk.push(k)
+                        nv.push(new_val.clone())
+                        replaced = true
+                    }
+                } else {
+                    nk.push(k)
+                    nv.push(values.get(i).clone())
+                }
+            }
+            if !replaced {
+                nk.push(field.clone())
+                nv.push(new_val.clone())
+            }
+            .Object { keys: nk, values: nv }
+        },
+        _ => .Null,
+    }
+}
+
+priv fn minimal_field_object(field: str, value: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(value.len + field.len + 16u64)
+    out.push_byte('{')
+    std.json.push_str(mut out, field)
+    out.push_byte(':')
+    std.json.push_str(mut out, value)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn rewrite_top_str_field(raw_json: str, field: str, new_value: str) -> str {
+    let parsed_opt: Option<std.json.Value> = parse_json_obj(raw_json)
+    match parsed_opt {
+        .Some(v) => {
+            let updated: std.json.Value = rewrite_object_field(
+                v,
+                field,
+                .Str { value: new_value.clone() },
+            )
+            std.json.Value.encode(updated)
+        },
+        .None => minimal_field_object(field, new_value),
+    }
+}
+
+priv fn rewrite_uri_field_in_resource(item: std.json.Value, server: str) -> std.json.Value {
+    match item {
+        .Object { .. } => {
+            let uri_opt: Option<str> = value_string_field(item, "uri")
+            match uri_opt {
+                .Some(raw_uri) => rewrite_object_field(
+                    item,
+                    "uri",
+                    .Str { value: prefix_resource_uri(server, raw_uri) },
+                ),
+                .None => item,
+            }
+        },
+        _ => item,
+    }
+}
+
+priv fn rewrite_skill_resource_list(v: std.json.Value, server: str) -> std.json.Value {
+    match v {
+        .List { items } => {
+            let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                out.push(rewrite_uri_field_in_resource(items.get(i).clone(), server))
+            }
+            .List { items: out }
+        },
+        _ => v,
+    }
+}
+
+priv fn rewrite_skill_json(raw_json: str, server: str, public_uri: str) -> std.json.Value {
+    let parsed_opt: Option<std.json.Value> = parse_json_obj(raw_json)
+    let base: std.json.Value = match parsed_opt {
+        .Some(v) => v,
+        .None => .Object {
+            keys: std.buf.new<str>(),
+            values: std.buf.new<std.json.Value>(),
+        },
+    }
+    let replaced: std.json.Value = rewrite_object_field(
+        base,
+        "uri",
+        .Str { value: public_uri.clone() },
+    )
+    let res_opt: Option<view std.json.Value> = std.json.Value.get_view(replaced, "resources")
+    match res_opt {
+        .Some(rv) => {
+            let rewritten: std.json.Value = rewrite_skill_resource_list(rv.clone(), server)
+            rewrite_object_field(replaced, "resources", rewritten)
+        },
+        .None => replaced,
+    }
+}
+
+priv fn encode_list_item(kind: u64, e: RouteEntry) -> str {
+    match kind {
+        1u64 => rewrite_top_str_field(e.raw_json, "name", e.public_name),
+        2u64 => rewrite_top_str_field(e.raw_json, "name", e.public_name),
+        3u64 => rewrite_top_str_field(e.raw_json, "uri", e.public_name),
+        4u64 => rewrite_top_str_field(e.raw_json, "uriTemplate", e.public_name),
+        _ => {
+            let v: std.json.Value = rewrite_skill_json(e.raw_json, e.server, e.public_name)
+            std.json.Value.encode(v)
+        },
+    }
+}
+
+priv fn parse_cursor_offset(cursor: Option<str>) -> u64 {
+    match cursor {
+        .None => 0u64,
+        .Some(text) => {
+            if text.len == 0u64 { return 0u64 }
+            let b: [u8] = text
+            for i in 0..b.len {
+                if b[i] < '0' || b[i] > '9' { return 0u64 }
+            }
+            std.text.parse_u64(text) ?? 0u64
+        },
+    }
+}
+
+priv fn assemble_list_result(
+    era: Era,
+    field: str,
+    move items: Vec<str>,
+    start: u64,
+    next_cursor: u64,
+    has_more: bool,
+    min_ttl_ms: u64,
+    cache_scope_private: bool,
+) -> str {
+    let modern: bool = era is .Modern
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = start
+    out.push_byte('{')
+    if modern {
+        out.push_str("\"resultType\":\"complete\",")
+    }
+    std.json.push_str(mut out, field)
+    out.push_str(":[")
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let item_opt: Option<str> = items.get_cloned(i)
+        match item_opt {
+            .Some(item) => out.push_str(item),
+            .None => (),
+        }
+    }
+    out.push_byte(']')
+    if has_more {
+        out.push_str(",\"nextCursor\":\"")
+        out.push_u64(next_cursor)
+        out.push_byte('"')
+    }
+    if modern {
+        out.push_str(",\"ttlMs\":")
+        out.push_u64(min_ttl_ms)
+        out.push_str(",\"cacheScope\":\"")
+        if cache_scope_private {
+            out.push_str("private")
+        } else {
+            out.push_str("public")
+        }
+        out.push_byte('"')
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn encode_paged_list(
+    s: CatalogSnapshot,
+    era: Era,
+    kind: u64,
+    field: str,
+    entries: Vec<RouteEntry>,
+    cursor: Option<str>,
+    page_size: u64,
+) -> str {
+    let total: u64 = entries.len()
+    let start: u64 = parse_cursor_offset(cursor)
+    let begin: u64 = if start > total { total } else { start }
+    let remaining: u64 = total - begin
+    let count: u64 = if page_size == 0u64 || page_size > remaining {
+        remaining
+    } else {
+        page_size
+    }
+    let end: u64 = begin + count
+    let has_more: bool = end < total
+    let items: Vec<str> = Vec.with_capacity(count)
+    let i: u64 = begin
+    while i < end {
+        match entries.get_cloned(i) {
+            .Some(e) => items.push(encode_list_item(kind, e)),
+            .None => break,
+        }
+        i += 1u64
+    }
+    let _ = s.generation
+    assemble_list_result(
+        era,
+        field,
+        items,
+        begin,
+        end,
+        has_more,
+        s.min_ttl_ms,
+        s.cache_scope_private,
+    )
+}
+
+/// Encodes a paginated `tools/list` result for `era`.
+pub fn CatalogSnapshot.encode_tools_list(
+    s: CatalogSnapshot,
+    era: Era,
+    cursor: Option<str>,
+    page_size: u64,
+) -> str {
+    encode_paged_list(s, era, 1u64, "tools", s.tools, cursor, page_size)
+}
+
+/// Encodes a paginated `prompts/list` result for `era`.
+pub fn CatalogSnapshot.encode_prompts_list(
+    s: CatalogSnapshot,
+    era: Era,
+    cursor: Option<str>,
+    page_size: u64,
+) -> str {
+    encode_paged_list(s, era, 2u64, "prompts", s.prompts, cursor, page_size)
+}
+
+/// Encodes a paginated `resources/list` result for `era`.
+pub fn CatalogSnapshot.encode_resources_list(
+    s: CatalogSnapshot,
+    era: Era,
+    cursor: Option<str>,
+    page_size: u64,
+) -> str {
+    encode_paged_list(s, era, 3u64, "resources", s.resources, cursor, page_size)
+}
+
+/// Encodes a paginated `resources/templates/list` result for `era`.
+pub fn CatalogSnapshot.encode_templates_list(
+    s: CatalogSnapshot,
+    era: Era,
+    cursor: Option<str>,
+    page_size: u64,
+) -> str {
+    encode_paged_list(
+        s,
+        era,
+        4u64,
+        "resourceTemplates",
+        s.resource_templates,
+        cursor,
+        page_size,
+    )
+}
+
+/// Encodes a paginated `skills/list` result for `era`.
+pub fn CatalogSnapshot.encode_skills_list(
+    s: CatalogSnapshot,
+    era: Era,
+    cursor: Option<str>,
+    page_size: u64,
+) -> str {
+    encode_paged_list(s, era, 5u64, "skills", s.skills, cursor, page_size)
+}

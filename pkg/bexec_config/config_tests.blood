@@ -1,0 +1,648 @@
+// Unit tests for bexec_config: paths, schema, dedup, sanitize, importers.
+namespace bexec.config
+
+priv fn t_file_mode_perm(path: str) -> u16 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st: std.sys.Stat = std.sys.Fs.stat(path)?
+    st.mode & 511u16
+}
+
+priv fn t_empty_config() -> ParsedConfig {
+    ParsedConfig {
+        defaults: GatewayDefaults {
+            startup_timeout_ms: DEFAULT_STARTUP_TIMEOUT_MS,
+            tool_timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
+            initial_settle_ms: DEFAULT_INITIAL_SETTLE_MS,
+            max_public_name_len: DEFAULT_MAX_PUBLIC_NAME_LEN,
+        },
+        servers: Vec.new<ServerConfig>(),
+        warnings: Vec.new<ConfigWarning>(),
+        raw_sha256_hex: "",
+    }
+}
+
+priv fn t_summary_json(raw: str) -> ParsedConfig {
+    match parse_mcp_json(raw, "test.json") {
+        .Ok { value } => value,
+        .Err { error } => {
+            let _e = error
+            t_empty_config()
+        },
+    }
+}
+
+priv fn t_make_server(slug: str, cmd: str, args: Vec<str>) -> ServerConfig {
+    let mut_s: ServerConfig = ServerConfig {
+        slug: slug.clone(),
+        transport: .Stdio,
+        command: cmd.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: Vec.new<(str, str)>(),
+        url: "",
+        headers: Vec.new<(str, str)>(),
+        oauth: .None,
+        disabled: false,
+        timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
+        startup_timeout_ms: DEFAULT_STARTUP_TIMEOUT_MS,
+        protocol: .Auto,
+        allow_http: false,
+        allow_private_ips: false,
+        pin_schemas: false,
+        enabled_tools: Vec.new<str>(),
+        disabled_tools: Vec.new<str>(),
+    }
+    mut_s
+}
+
+priv fn t_make_http(slug: str, transport: TransportKind, url: str) -> ServerConfig {
+    let mut_s: ServerConfig = t_make_server(slug, "", Vec.new<str>())
+    mut_s.transport = transport
+    mut_s.url = url.clone()
+    mut_s
+}
+
+priv fn t_args3(a: str, b: str, c: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push(a.clone())
+    out.push(b.clone())
+    out.push(c.clone())
+    out
+}
+
+priv fn t_args2(a: str, b: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push(a.clone())
+    out.push(b.clone())
+    out
+}
+
+priv fn t_args4(a: str, b: str, c: str, d: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push(a.clone())
+    out.push(b.clone())
+    out.push(c.clone())
+    out.push(d.clone())
+    out
+}
+
+priv fn t_has_warning(warnings: Vec<ConfigWarning>, code: str) -> bool {
+    for i in 0..warnings.len() {
+        if warnings[i].code == code { return true }
+    }
+    false
+}
+
+priv fn t_find_agent(agents: Vec<DetectedAgent>, id: str) -> DetectedAgent {
+    for i in 0..agents.len() {
+        if agents[i].id == id { return agents[i].clone() }
+    }
+    DetectedAgent {
+        id: id.clone(),
+        display_name: "",
+        config_path: "",
+        exists: false,
+        already_wired: false,
+        servers_found: Vec.new<ServerConfig>(),
+        skipped_notes: Vec.new<str>(),
+    }
+}
+
+priv fn t_toml_missing() -> toml.Value {
+    .Table { entries: Vec.new<toml.Entry>() }
+}
+
+priv fn t_parent(path: str) -> str {
+    let b: [u8] = path
+    let n: u64 = b.len
+    if n == 0u64 { return "" }
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' {
+            if i == 0u64 { return "/" }
+            return std.text.from_utf8_slice(b[0..i]) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn t_write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = t_parent(path)
+    if parent.len > 0u64 {
+        let pb: [u8] = parent
+        let pi: u64 = 1u64
+        while pi <= pb.len {
+            if pi == pb.len || pb[pi] == '/' {
+                let pre: str = std.text.from_utf8_slice(pb[0..pi]) ?? ""
+                if pre.len > 0u64 && pre != "/" && !(std.sys.Fs.exists(pre.clone())?) {
+                    std.sys.Fs.create_dir_mode(pre.clone(), 448u32)?
+                }
+                if pi == pb.len { break }
+            }
+            pi += 1u64
+        }
+    }
+    let af: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 384u32)?
+    let wr: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(af, text)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match wr {
+        .Ok { .. } => (),
+        .Err { error } => {
+            std.sys.AtomicFile.abort(move af)
+            fail error
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?
+}
+
+priv fn t_read_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let b: Vec<u8> = std.sys.Fs.read(path)?
+    std.text.from_utf8(b)?
+}
+
+test "paths_in_root builds Linux XDG layout and resolve_paths honors absolute overrides only" {
+    let root_paths: AppPaths = paths_in_root("/home/alice/")
+    assert root_paths.config_dir == "/home/alice/.config/bexecutor"
+    assert root_paths.config_file == "/home/alice/.config/bexecutor/mcp.json"
+    assert root_paths.state_dir == "/home/alice/.local/state/bexecutor"
+    assert root_paths.cache_dir == "/home/alice/.cache/bexecutor"
+    assert root_paths.backups_dir == "/home/alice/.local/state/bexecutor/backups"
+    assert root_paths.logs_dir == "/home/alice/.local/state/bexecutor/logs"
+
+    let pairs1: [(str, str)] = [
+        ("HOME", "/home/bob"),
+        ("XDG_CONFIG_HOME", "/xdg/cfg"),
+        ("XDG_STATE_HOME", "/xdg/state"),
+        ("XDG_CACHE_HOME", "/xdg/cache"),
+    ]
+    let env1: std.sys.EnvMap = std.sys.EnvMap.from(pairs1) ?
+    provide { std.sys.Env.Fixed(move env1) } {
+        let p: AppPaths = resolve_paths(Option.None {})
+        assert p.config_file == "/xdg/cfg/bexecutor/mcp.json"
+        assert p.state_dir == "/xdg/state/bexecutor"
+        assert p.cache_dir == "/xdg/cache/bexecutor"
+    }
+
+    let pairs2: [(str, str)] = [
+        ("HOME", "/home/bob"),
+        ("BEXECUTOR_CONFIG", "relative/ignored.json"),
+        ("BEXECUTOR_CONFIG_HOME", "/explicit/cfg"),
+        ("BEXECUTOR_STATE_HOME", "/explicit/state/"),
+        ("BEXECUTOR_CACHE_HOME", "/explicit/cache"),
+    ]
+    let env2: std.sys.EnvMap = std.sys.EnvMap.from(pairs2) ?
+    provide { std.sys.Env.Fixed(move env2) } {
+        let p1: AppPaths = resolve_paths(Option.None {})
+        assert p1.config_file == "/explicit/cfg/mcp.json"
+        assert p1.state_dir == "/explicit/state"
+        assert p1.cache_dir == "/explicit/cache"
+        assert p1.backups_dir == "/explicit/state/backups"
+        let p2: AppPaths = resolve_paths(Option.Some { value: "/override/config.json" })
+        assert p2.config_dir == "/override"
+        assert p2.config_file == "/override/config.json"
+        let p3: AppPaths = resolve_paths(Option.Some { value: "still-relative.json" })
+        assert p3.config_file == "/explicit/cfg/mcp.json"
+    }
+}
+
+test "parse_mcp_json accepts aliases, rejects duplicates and malformed JSON with redacted code frames" {
+    let raw: str = "{\n  \"mcpServers\": {\n    \"web\": {\"type\": \"streamable-http\", \"serverUrl\": \"https://example.com/mcp\"},\n    \"api\": {\"url\": \"http://localhost:9000/mcp\", \"command\": \"\"},\n    \"local\": {\"command\": \"npx\", \"args\": [\"-y\", \"pkg\"]}\n  },\n  \"defaults\": {\"tool_timeout_ms\": 1234}\n}"
+    let cfg: ParsedConfig = t_summary_json(raw)
+    assert cfg.servers.len() == 3u64
+    assert cfg.defaults.tool_timeout_ms == 1234u64
+    assert t_has_warning(cfg.warnings.clone(), "W_TRANSPORT_ALIAS")
+    assert t_has_warning(cfg.warnings.clone(), "W_FIELD_ALIAS")
+    assert t_has_warning(cfg.warnings.clone(), "W_TYPE_INFERRED")
+    assert cfg.raw_sha256_hex.len() == 64u64
+    let web: ServerConfig = cfg.servers[0u64].clone()
+    assert web.transport is .Http
+    assert web.url == "https://example.com/mcp"
+    let api: ServerConfig = cfg.servers[1u64].clone()
+    assert api.transport is .Http
+
+    let rendered: str = render_mcp_json(cfg.clone())
+    let reparsed: ParsedConfig = t_summary_json(rendered)
+    assert reparsed.servers.len() == 3u64
+    assert reparsed.servers[0u64].url == "https://example.com/mcp"
+    assert reparsed.servers[2u64].command == "npx"
+
+    // BOM is stripped before parsing.
+    let bom_buf = std.bytes.Bytes.with_capacity(32u64)
+    bom_buf.push_bytes([0xEFu8, 0xBBu8, 0xBFu8])
+    bom_buf.push_str("{\"mcpServers\": {}}")
+    let bom_raw: str = bom_buf.into_str_lossy()
+    let bom_cfg: ParsedConfig = t_summary_json(bom_raw)
+    assert bom_cfg.servers.len() == 0u64
+
+    // Duplicate key after \\u escape decoding must be rejected.
+    let dup_raw: str = "{\"mcpServers\": {}, \"\\u006dcpServers\": {}}"
+    let dup_res: Result<ParsedConfig, Vec<ConfigIssue>> = parse_mcp_json(dup_raw, "dup.json")
+    match dup_res {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.len() >= 1u64
+            assert error[0u64].code_frame.contains("W_JSON_DUP_KEY")
+        },
+    }
+
+    // Malformed JSON renders a clean file:line:col frame and redacts secret-looking values.
+    let bad: str = "{\n  \"mcpServers\": {\n    \"demo\": {\n      \"client_secret\": \"TOPSECRETVALUE\",\n    }\n  }\n}"
+    match parse_mcp_json(bad, "/cfg/mcp.json") {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            let frame: str = error[0u64].code_frame
+            assert frame.contains("/cfg/mcp.json:")
+            assert frame.contains("^\n")
+            assert frame.contains("|")
+            assert !frame.contains("TOPSECRETVALUE")
+            assert frame.contains("REDACTED")
+        },
+    }
+
+    // Oversized config rejected without parsing.
+    let huge: str = std.text.repeat("a", MAX_CONFIG_BYTES + 1u64)
+    match parse_mcp_json(huge, "huge.json") {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error[0u64].message.contains("2 MiB"),
+    }
+
+}
+
+test "invalid utf8 and bad slug are rejected with structured issues" {
+    let raw: str = "{\"mcpServers\": {\"Bad Slug\": {\"command\": \"echo\"}}}"
+    match parse_mcp_json(raw, "slug.json") {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.len() == 1u64
+            assert error[0u64].pointer.contains("Bad Slug")
+            assert error[0u64].code_frame.contains("invalid server slug")
+        },
+    }
+    let raw2: str = "{\"mcpServers\": {\"ok\": {\"command\": \"echo\", \"args\": [1]}}}"
+    match parse_mcp_json(raw2, "type.json") {
+        .Ok { .. } => assert false,
+        .Err { error } => assert error[0u64].code_frame.contains("must be an array of strings"),
+    }
+}
+
+test "save_config_file and load_config_file roundtrip atomically with private permissions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bexec_config_io")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base: str = std.r#test.TempDir.path(td)
+        let missing_cfg: Result<ParsedConfig, Vec<ConfigIssue>> = load_config_file(std.path.join(base.clone(), "missing.json"))
+        match missing_cfg {
+            .Ok { value: c } => assert c.servers.len() == 0u64,
+            .Err { .. } => assert false,
+        }
+        let raw: str = "{\"mcpServers\": {\"local\": {\"type\": \"stdio\", \"command\": \"node\", \"args\": [\"server.js\"]}}}"
+        let cfg: ParsedConfig = t_summary_json(raw)
+        let file_path: str = std.path.join(base.clone(), "nested/config/mcp.json")
+        save_config_file(file_path.clone(), cfg.clone())?
+        assert t_file_mode_perm(file_path.clone())? == 384u16
+        let loaded: ParsedConfig = match load_config_file(file_path.clone()) {
+            .Ok { value: c } => c,
+            .Err { error: ei } => {
+                let _ = ei
+                assert false
+                t_empty_config()
+            },
+        }
+        assert loaded.servers.len() == 1u64
+        assert loaded.servers[0u64].slug == "local"
+        assert loaded.servers[0u64].args.len() == 1u64
+        let dir_st: std.sys.Stat = std.sys.Fs.stat(std.path.join(base.clone(), "nested/config"))?
+        assert dir_st.kind is .Dir
+        assert (dir_st.mode & 511u16) == 448u16
+    }
+}
+
+test "dedup canonicalizes npx uvx uv tool run and preserves pins and --with" {
+    let npx_a: ServerConfig = t_make_server("a", "npx", t_args2("-y", "pkg@1.0"))
+    let npx_b: ServerConfig = t_make_server("b", "npx", t_args2("--yes", "pkg@1.0"))
+    let npx_c: ServerConfig = t_make_server("c", "npm", t_args3("exec", "--yes", "pkg@1.0"))
+    assert fingerprint_server(npx_a.clone()) == fingerprint_server(npx_b.clone())
+    assert fingerprint_server(npx_a.clone()) == fingerprint_server(npx_c.clone())
+    let npx_pin2: ServerConfig = t_make_server("d", "npx", t_args2("-y", "pkg@2.0"))
+    assert fingerprint_server(npx_a.clone()) != fingerprint_server(npx_pin2.clone())
+
+    let npx_p1: ServerConfig = t_make_server("p1", "npx", t_args3("-p", "foo", "bar"))
+    let npx_p2: ServerConfig = t_make_server("p2", "npx", t_args3("--package", "foo", "bar"))
+    assert fingerprint_server(npx_p1.clone()) == fingerprint_server(npx_p2.clone())
+
+    let uvx_a: ServerConfig = t_make_server("u1", "uvx", t_args1_str("foo@1.2"))
+    let uvx_b: ServerConfig = t_make_server("u2", "uv", t_args5("tool", "run", "--from", "foo==1.2", "foo"))
+    assert fingerprint_server(uvx_a.clone()) == fingerprint_server(uvx_b.clone())
+    let uvx_plain: ServerConfig = t_make_server("u3", "uvx", t_args1_str("foo"))
+    assert fingerprint_server(uvx_a.clone()) != fingerprint_server(uvx_plain.clone())
+    let uvx_with_a: ServerConfig = t_make_server("u4", "uvx", t_args5("--with", "helper", "--from", "foo==1.2", "foo"))
+    let uvx_with_b: ServerConfig = t_make_server("u5", "uvx", t_args3("--with", "helper", "foo@1.2"))
+    assert fingerprint_server(uvx_with_a.clone()) == fingerprint_server(uvx_with_b.clone())
+    assert fingerprint_server(uvx_with_a.clone()) != fingerprint_server(uvx_plain.clone())
+}
+
+priv fn t_args1_str(a: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push(a.clone())
+    out
+}
+
+priv fn t_args5(a: str, b: str, c: str, d: str, e: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push(a.clone())
+    out.push(b.clone())
+    out.push(c.clone())
+    out.push(d.clone())
+    out.push(e.clone())
+    out
+}
+
+test "dedup URL normalization distinguishes schemes paths queries and trailing slash" {
+    let h1: ServerConfig = t_make_http("h1", .Http, "HTTP://Example.COM:80/Path/One?X=1#frag")
+    let h2: ServerConfig = t_make_http("h2", .Http, "http://example.com/Path/One?X=1")
+    assert fingerprint_server(h1.clone()) == fingerprint_server(h2.clone())
+    let h3: ServerConfig = t_make_http("h3", .Http, "http://example.com/path/one?X=1")
+    assert fingerprint_server(h2.clone()) != fingerprint_server(h3.clone())
+    let h4: ServerConfig = t_make_http("h4", .Http, "http://example.com/Path/One?X=2")
+    assert fingerprint_server(h2.clone()) != fingerprint_server(h4.clone())
+    let h5: ServerConfig = t_make_http("h5", .Http, "http://example.com/Path/One/?X=1")
+    assert fingerprint_server(h2.clone()) != fingerprint_server(h5.clone())
+    let s1: ServerConfig = t_make_http("s1", .Sse, "https://example.com:443/mcp")
+    let h6: ServerConfig = t_make_http("h6", .Http, "https://example.com/mcp")
+    assert fingerprint_server(s1.clone()) != fingerprint_server(h6.clone())
+    let s2: ServerConfig = t_make_http("s2", .Sse, "https://EXAMPLE.com:443/mcp")
+    assert fingerprint_server(s1.clone()) == fingerprint_server(s2.clone())
+
+    // env/header key ordering is canonical
+    let e1: ServerConfig = t_make_server("e1", "cmd", Vec.new<str>())
+    e1.env.push(("B", "2"))
+    e1.env.push(("A", "1"))
+    e1.headers.push(("X-B", "b"))
+    e1.headers.push(("X-A", "a"))
+    let e2: ServerConfig = t_make_server("e2", "cmd", Vec.new<str>())
+    e2.env.push(("A", "1"))
+    e2.env.push(("B", "2"))
+    e2.headers.push(("X-A", "a"))
+    e2.headers.push(("X-B", "b"))
+    assert fingerprint_server(e1.clone()) == fingerprint_server(e2.clone())
+}
+
+test "deduplicate_servers collapses alias identities and applies last-wins name conflicts" {
+    let s1: ServerConfig = t_make_server("one", "npx", t_args2("-y", "pkg@1.0"))
+    let s2: ServerConfig = t_make_server("two", "npm", t_args3("exec", "--yes", "pkg@1.0"))
+    let s3: ServerConfig = t_make_server("three", "npx", t_args2("--yes", "other"))
+    let input: Vec<ServerConfig> = Vec.new<ServerConfig>()
+    input.push(s1)
+    input.push(s2)
+    input.push(s3)
+    let res: DedupResult = deduplicate_servers(input)
+    assert res.servers.len() == 2u64
+    assert res.duplicates_collapsed == 1u64
+    assert t_has_warning(res.warnings.clone(), "W_DUP_IDENTITY_ALIAS")
+    assert res.servers[0u64].canonical_slug == "one"
+    assert res.servers[0u64].aliases.len() == 1u64
+    assert res.servers[0u64].aliases[0u64] == "two"
+
+    let c1: ServerConfig = t_make_server("same", "cmd1", Vec.new<str>())
+    let c2: ServerConfig = t_make_server("same", "cmd2", Vec.new<str>())
+    let cinput: Vec<ServerConfig> = Vec.new<ServerConfig>()
+    cinput.push(c1)
+    cinput.push(c2)
+    let cres: DedupResult = deduplicate_servers(cinput)
+    assert cres.servers.len() == 1u64
+    assert cres.servers[0u64].config.command == "cmd2"
+    assert t_has_warning(cres.warnings.clone(), "W_DUP_NAME_CONFLICT")
+
+    let t1: ServerConfig = t_make_http("slash-a", .Http, "https://example.com/mcp/")
+    let t2: ServerConfig = t_make_http("slash-b", .Http, "https://example.com/mcp")
+    let tinput: Vec<ServerConfig> = Vec.new<ServerConfig>()
+    tinput.push(t1)
+    tinput.push(t2)
+    let tres: DedupResult = deduplicate_servers(tinput)
+    assert tres.servers.len() == 2u64
+    assert t_has_warning(tres.warnings.clone(), "W_URL_TRAILING_SLASH")
+
+    let f1: ServerConfig = t_make_http("frag", .Http, "https://example.com/mcp#section")
+    let finput: Vec<ServerConfig> = Vec.new<ServerConfig>()
+    finput.push(f1)
+    let fres: DedupResult = deduplicate_servers(finput)
+    assert t_has_warning(fres.warnings.clone(), "W_URL_FRAGMENT")
+}
+
+test "env sanitization blocks dangerous names and expands secret and defaults" {
+    assert is_blocked_env_name("LD_PRELOAD")
+    assert is_blocked_env_name("ld_library_path")
+    assert is_blocked_env_name("DYLD_INSERT_LIBRARIES")
+    assert is_blocked_env_name("NODE_OPTIONS")
+    assert is_blocked_env_name("PYTHONSTARTUP")
+    assert is_blocked_env_name("GIT_CONFIG_GLOBAL")
+    assert is_blocked_env_name("npm_config_registry")
+    assert is_blocked_env_name("UV_INDEX_URL")
+    assert is_blocked_env_name("DOCKER_HOST")
+    assert is_blocked_env_name("BAD=NAME")
+    assert is_blocked_env_name("BAD\x01NAME")
+    assert !is_blocked_env_name("PATH")
+    assert !is_blocked_env_name("MY_API_URL")
+
+    let pairs: [(str, str)] = [("FOO", "value-from-env"), ("EMPTY", "")]
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.from(pairs) ?
+    provide { std.sys.Env.Fixed(move env_map) } {
+        let secrets: Vec<(str, str)> = Vec.new<(str, str)>()
+        secrets.push(("API_KEY", "s3cr3t"))
+        let r1: (str, Vec<str>) = expand_value("x-$${secret:API_KEY}-$${env:FOO}-$${FOO}-$${MISSING:-fallback}", secrets.clone())
+        assert r1.0 == "x-s3cr3t-value-from-env-value-from-env-fallback"
+        assert r1.1.len() == 0u64
+        let r2: (str, Vec<str>) = expand_value("a-$${secret:NOPE}-$${EMPTY:-def}", secrets.clone())
+        assert r2.0 == "a--def"
+        assert r2.1.len() == 1u64
+        assert r2.1[0u64].contains("secret:NOPE")
+        assert !r2.1[0u64].contains("s3cr3t")
+        let r3: (str, Vec<str>) = expand_value("$${EMPTY:-d2}-$${env:FOO}", secrets.clone())
+        assert r3.0 == "d2-value-from-env"
+    }
+}
+
+test "build_child_env keeps only minimal baseline and warns on blocked vars" {
+    let pairs: [(str, str)] = [
+        ("PATH", "/usr/bin"),
+        ("HOME", "/home/test"),
+        ("LD_PRELOAD", "/evil.so"),
+        ("SECRET_SHOULD_NOT_LEAK", "hidden"),
+    ]
+    let env_map: std.sys.EnvMap = std.sys.EnvMap.from(pairs) ?
+    provide { std.sys.Env.Fixed(move env_map) } {
+        let server_env: Vec<(str, str)> = Vec.new<(str, str)>()
+        server_env.push(("LD_PRELOAD", "/evil.so"))
+        server_env.push(("NODE_OPTIONS", "--inspect"))
+        server_env.push(("SAFE_VAR", "$${secret:API_KEY}-$${MISSING_ENV:-ok}"))
+        server_env.push(("MISSING_REF", "$${NO_SUCH_ENV}"))
+        let secrets: Vec<(str, str)> = Vec.new<(str, str)>()
+        secrets.push(("API_KEY", "tok"))
+        let res: (Vec<(str, str)>, Vec<ConfigWarning>) = build_child_env(server_env.clone(), secrets.clone())
+        let out: Vec<(str, str)> = res.0
+        let warnings: Vec<ConfigWarning> = res.1
+        assert t_has_warning(warnings.clone(), "W_ENV_BLOCKED")
+        assert t_has_warning(warnings.clone(), "W_ENV_MISSING")
+        assert !t_pairs_has(out.clone(), "LD_PRELOAD")
+        assert !t_pairs_has(out.clone(), "NODE_OPTIONS")
+        assert !t_pairs_has(out.clone(), "SECRET_SHOULD_NOT_LEAK")
+        assert t_pairs_get(out.clone(), "PATH") == "/usr/bin"
+        assert t_pairs_get(out.clone(), "HOME") == "/home/test"
+        assert t_pairs_get(out.clone(), "DOTENV_CONFIG_QUIET") == "true"
+        assert t_pairs_get(out.clone(), "SAFE_VAR") == "tok-ok"
+    }
+}
+
+priv fn t_pairs_has(pairs: Vec<(str, str)>, key: str) -> bool {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key { return true }
+    }
+    false
+}
+
+priv fn t_pairs_get(pairs: Vec<(str, str)>, key: str) -> str {
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key { return pairs[i].1.clone() }
+    }
+    ""
+}
+
+test "sanitize_terminal_text strips ANSI C0 C1 DEL and Unicode bidi controls" {
+    let ansi_in: str = "A\x1b[31mRED\x1b[0m B\x07\tC\nD\rE\x7f"
+    let out1: str = sanitize_terminal_text(ansi_in)
+    assert out1 == "ARED B\tC\nDE"
+    let osc_in: str = "pre\x1b]0;window title\x07post"
+    assert sanitize_terminal_text(osc_in) == "prepost"
+    // U+0085 (NEL), U+009B (CSI), U+061C, U+202E, U+200B, U+FEFF
+    let uni_in: str = "ok"
+    uni_in.push(std.text.from_scalar(0x85u32))
+    uni_in.push(std.text.from_scalar(0x9Bu32))
+    uni_in.push("m")
+    uni_in.push("gone")
+    uni_in.push(std.text.from_scalar(0x061Cu32))
+    uni_in.push(std.text.from_scalar(0x202Eu32))
+    uni_in.push(std.text.from_scalar(0x200Bu32))
+    uni_in.push(std.text.from_scalar(0xFEFFu32))
+    uni_in.push("!")
+    let out2: str = sanitize_terminal_text(uni_in)
+    assert out2 == "okgone!"
+    let cafe_in: str = "caf"
+    cafe_in.push(std.text.from_scalar(0xE9u32))
+    let cafe_want: str = "caf"
+    cafe_want.push(std.text.from_scalar(0xE9u32))
+    assert sanitize_terminal_text(cafe_in) == cafe_want
+}
+
+test "importer detection parses global configs skips self and placeholders, wiring preserves keys and backups" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bexec_config_agents")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+
+        let claude_raw: str = "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"demo\": {\"command\": \"npx\", \"args\": [\"-y\", \"demo-mcp\"]},\n    \"self\": {\"command\": \"/usr/local/bin/bexecutor\", \"args\": [\"serve\"]},\n    \"placeholder\": {\"type\": \"http\", \"url\": \"https://example.com/$${input:token}\"}\n  }\n}"
+        t_write_file(std.path.join(home.clone(), ".claude.json"), claude_raw)?
+
+        let codex_raw: str = "# keep this comment\nmodel = \"gpt-5\"\n\n[mcp_servers.old]\ncommand = \"old-cmd\"\nargs = [\"x\"]\n"
+        t_write_file(std.path.join(home.clone(), ".codex/config.toml"), codex_raw)?
+
+        let zed_raw: str = "{\n  \"vim_mode\": true,\n  \"context_servers\": {\n    \"zed-one\": {\"command\": {\"path\": \"node\", \"args\": [\"srv.js\"], \"env\": {\"A\": \"1\"}}}\n  }\n}"
+        t_write_file(std.path.join(home.clone(), ".config/zed/settings.json"), zed_raw)?
+
+        let oc_raw: str = "{\n  \"theme\": \"x\",\n  \"mcp\": {\n    \"oc-one\": {\"type\": \"local\", \"command\": [\"npx\", \"-y\", \"oc-mcp\"], \"enabled\": true}\n  }\n}"
+        t_write_file(std.path.join(home.clone(), ".config/opencode/opencode.json"), oc_raw)?
+
+        let cursor_raw: str = "{\n  \"foreign\": 42,\n  \"mcpServers\": {\n    \"keepme\": {\"command\": \"keep\", \"args\": []}\n  }\n}"
+        let cursor_path: str = std.path.join(home.clone(), ".cursor/mcp.json")
+        t_write_file(cursor_path.clone(), cursor_raw)?
+
+        let agents: Vec<DetectedAgent> = detect_global_agents_in_home(home.clone())
+        assert agents.len() == 9u64
+        let claude: DetectedAgent = t_find_agent(agents.clone(), "claude-code")
+        assert claude.exists
+        assert claude.already_wired
+        assert claude.servers_found.len() == 1u64
+        assert claude.skipped_notes.len() == 2u64
+        let codex: DetectedAgent = t_find_agent(agents.clone(), "codex")
+        assert codex.exists
+        assert codex.servers_found.len() == 1u64
+        assert codex.servers_found[0u64].command == "old-cmd"
+        let zed: DetectedAgent = t_find_agent(agents.clone(), "zed")
+        assert zed.servers_found.len() == 1u64
+        assert zed.servers_found[0u64].command == "node"
+        let oc: DetectedAgent = t_find_agent(agents.clone(), "opencode")
+        assert oc.servers_found.len() == 1u64
+        assert oc.servers_found[0u64].command == "npx"
+
+        // dry-run leaves cursor file untouched and writes no backup
+        let bdir: str = std.path.join(home.clone(), "state/backups")
+        let dry: Result<str, str> = wire_agent_config("cursor", cursor_path.clone(), "/opt/bin/bexecutor", bdir.clone(), true)
+        let preview: str = match dry { .Ok { value: s } => s, .Err { error } => { let _ = error; assert false; "" } }
+        assert preview.contains("\"bexecutor\"")
+        assert preview.contains("/opt/bin/bexecutor")
+        assert t_read_file(cursor_path.clone())? == cursor_raw
+        assert !(std.sys.Fs.exists(bdir.clone())?)
+
+        // real wiring: backup 0600, updated config 0600, foreign keys/other servers preserved
+        let wired: Result<str, str> = wire_agent_config("cursor", cursor_path.clone(), "/opt/bin/bexecutor", bdir.clone(), false)
+        match wired { .Ok { .. } => (), .Err { error } => { let _ = error; assert false; "" } }
+        assert t_file_mode_perm(cursor_path.clone())? == 384u16
+        let updated: str = t_read_file(cursor_path.clone())?
+        assert updated.contains("\"foreign\": 42")
+        assert updated.contains("\"keepme\"")
+        assert updated.contains("\"/opt/bin/bexecutor\"")
+        assert updated.contains("\"serve\"")
+        let backup_path: str = std.path.join(bdir.clone(), "cursor.bak")
+        assert std.sys.Fs.exists(backup_path.clone())?
+        assert t_file_mode_perm(backup_path.clone())? == 384u16
+        assert t_read_file(backup_path.clone())? == cursor_raw
+
+        // Codex TOML wiring preserves comments and foreign keys
+        let codex_path: str = std.path.join(home.clone(), ".codex/config.toml")
+        let cw: Result<str, str> = wire_agent_config("codex", codex_path.clone(), "/opt/bin/bexecutor", bdir.clone(), false)
+        match cw { .Ok { .. } => (), .Err { error } => { let _ = error; assert false; "" } }
+        let new_codex: str = t_read_file(codex_path.clone())?
+        assert new_codex.contains("# keep this comment")
+        assert new_codex.contains("model = \"gpt-5\"")
+        let parsed_toml: toml.Value = toml.parse(new_codex) ?
+        let mcp_t: toml.Value = toml.Value.get(parsed_toml, "mcp_servers") ?? t_toml_missing()
+        let bes_t: toml.Value = toml.Value.get(mcp_t, "bexecutor") ?? t_toml_missing()
+        assert toml.Value.get_str(bes_t.clone(), "command") == .Some { value: "/opt/bin/bexecutor" }
+        match toml.Value.get(bes_t, "args") {
+            .Some { value: av } => match av {
+                .Array { items } => {
+                    assert items.len() == 1u64
+                    match items[0] {
+                        .Str { v: sv } => assert sv == "serve",
+                        _ => assert false,
+                    }
+                },
+                _ => assert false,
+            },
+            .None => assert false,
+        }
+        let codex_backup: str = std.path.join(bdir.clone(), "codex.bak")
+        assert t_read_file(codex_backup.clone())? == codex_raw
+        assert t_file_mode_perm(codex_backup)? == 384u16
+
+        // Zed context_servers wiring keeps vim_mode and previous server
+        let zed_path: str = std.path.join(home.clone(), ".config/zed/settings.json")
+        match wire_agent_config("zed", zed_path.clone(), "/opt/bin/bexecutor", bdir.clone(), false) {
+            .Ok { .. } => (),
+            .Err { error } => { let _ = error; assert false },
+        }
+        let new_zed: str = t_read_file(zed_path.clone())?
+        assert new_zed.contains("\"vim_mode\": true")
+        assert new_zed.contains("\"zed-one\"")
+        assert new_zed.contains("\"bexecutor\"")
+
+        // Unknown agent is an error
+        match wire_agent_config("nope", cursor_path, "/opt/bin/bexecutor", bdir, false) {
+            .Ok { .. } => assert false,
+            .Err { error } => assert error.contains("unsupported agent"),
+        }
+    }
+}

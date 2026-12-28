@@ -1,0 +1,473 @@
+// Per-upstream Streamable HTTP / Legacy SSE supervisor with vault OAuth refresh and full discovery.
+namespace bexec.daemon
+
+pub const HTTP_DEFAULT_TIMEOUT_MS: u64 = 60_000u64
+pub const HTTP_DEFAULT_STARTUP_MS: u64 = 30_000u64
+
+priv fn http_proto_pref(cfg: bexec.config.ServerConfig) -> bexec.http.ProtocolPref {
+    match cfg.protocol {
+        bexec.config.ProtocolPref.Modern2026 => bexec.http.ProtocolPref.Modern2026,
+        bexec.config.ProtocolPref.Legacy => bexec.http.ProtocolPref.Legacy,
+        bexec.config.ProtocolPref.Auto => bexec.http.ProtocolPref.Auto,
+    }
+}
+
+pub struct HttpWait {
+    pub got: bool,
+    pub is_error: bool,
+    pub result_json: str,
+    pub err_code: i64,
+    pub err_object_json: str,
+    pub status: u16,
+}
+
+pub fn http_wait_new() -> HttpWait {
+    HttpWait {
+        got: false,
+        is_error: false,
+        result_json: "",
+        err_code: 0i64,
+        err_object_json: "",
+        status: 0u16,
+    }
+}
+
+pub fn parse_http_reply(messages: Vec<str>, expected_id: u64) -> HttpWait {
+    let w: HttpWait = http_wait_new()
+    let want: str = "${expected_id}"
+    for i in 0..messages.len() {
+        let msg: str = messages[i].clone()
+        let b: [u8] = msg
+        let chk: Result<bexec.proto.FrameMeta, bexec.proto.ScanError> = try {
+            Result.Ok { value: bexec.proto.scan_frame(b)? }
+        } catch { _ => Result.Err { error: bexec.proto.ScanError.BadJson } }
+        match chk {
+            .Ok { value: meta } => {
+                if meta.kind is bexec.proto.MsgKind.Response || meta.kind is bexec.proto.MsgKind.ErrorResponse {
+                    if meta.has_id {
+                        let id_b: [u8] = bexec.proto.span_bytes(b, meta.id_span)
+                        let got_id: str = std.text.from_utf8_slice(id_b) ?? ""
+                        if got_id == want {
+                            if meta.kind is bexec.proto.MsgKind.Response {
+                                let rb: [u8] = bexec.proto.span_bytes(b, meta.result_span)
+                                w.result_json = std.text.from_utf8_slice(rb) ?? ""
+                                w.is_error = false
+                                w.got = true
+                                return w
+                            }
+                            let eb: [u8] = bexec.proto.span_bytes(b, meta.error_span)
+                            w.err_object_json = std.text.from_utf8_slice(eb) ?? ""
+                            let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+                                Result.Ok { value: std.json.Doc.parse(w.err_object_json.clone())? }
+                            } catch { _ => Result.Err { error: std.json.Bad { at: 0u64, expected: "json", found: std.json.Token.End } } }
+                            match doc_res {
+                                .Ok { value: doc } => w.err_code = json_doc_int(doc.root(), "code"),
+                                .Err { .. } => w.err_code = -32603i64,
+                            }
+                            w.is_error = true
+                            w.got = true
+                            return w
+                        }
+                    }
+                }
+            },
+            .Err { .. } => (),
+        }
+    }
+    w
+}
+
+/// A live HTTP/SSE upstream: owns the negotiated transport state, config, OAuth metadata cache
+/// and bounded stderr/error ring.
+pub struct HttpUpstream {
+    pub state: bexec.http.HttpUpstreamState,
+    pub cfg: bexec.config.ServerConfig,
+    pub metadata: Option<bexec.http.OAuthMetadata>,
+    pub stderr_ring: StderrRing,
+    pub next_id: u64,
+}
+
+/// Returns a usable bearer token from the vault, proactively refreshing near expiry and
+/// persisting a rotated grant atomically. Keeps the discovered OAuth metadata cache.
+priv fn http_obtain_bearer(
+    cfg: bexec.config.ServerConfig,
+    cache: Option<bexec.http.OAuthMetadata>,
+    force_refresh: bool,
+    mut vault: bexec.vault.Vault,
+) -> (Option<str>, Option<bexec.http.OAuthMetadata>) needs {
+    std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs
+} {
+    let grant_opt: Option<bexec.vault.OAuthGrant> = bexec.vault.Vault.get_oauth_grant_for_server(vault, cfg.slug.clone())
+    let grant: bexec.vault.OAuthGrant = match grant_opt {
+        .Some { value: g } => g,
+        .None => return (Option.None {}, cache.clone()),
+    }
+    let now_s: u64 = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000u64
+    if !force_refresh && grant.expires_at_s == 0u64 {
+        return (Option.Some { value: grant.access_token.clone() }, cache.clone())
+    }
+    let remaining: u64 = if grant.expires_at_s > now_s { grant.expires_at_s - now_s } else { 0u64 }
+    let near: bool = force_refresh || (grant.refresh_token.len > 0u64 && grant.expires_at_s > 0u64 && remaining <= 300u64)
+    if !near || grant.refresh_token.len == 0u64 {
+        return (Option.Some { value: grant.access_token.clone() }, cache.clone())
+    }
+    let meta_opt: Option<bexec.http.OAuthMetadata> = match cache {
+        Option.Some { value: m } => Option.Some { value: m.clone() },
+        Option.None => {
+            let meta_res: Result<bexec.http.OAuthMetadata, std.sys.IoError> = try {
+                Result.Ok { value: bexec.http.discover_oauth(cfg.url.clone(), "", cfg.allow_http, cfg.allow_private_ips)? }
+            } catch { _ => Result.Err { error: std.sys.io(.NotFound, "oauth-discovery") } }
+            match meta_res {
+                .Ok { value: m } => Option.Some { value: m },
+                .Err { .. } => Option.None {},
+            }
+        },
+    }
+    let meta: bexec.http.OAuthMetadata = match meta_opt {
+        Option.Some { value: m } => m,
+        Option.None {} => return (Option.Some { value: grant.access_token.clone() }, cache.clone()),
+    }
+    let csecret: str = match cfg.oauth {
+        .Some { value: oa } => {
+            if oa.client_secret.len > 0u64 {
+                oa.client_secret.clone()
+            } else {
+                match bexec.vault.Vault.get_client_reg(vault, cfg.slug.clone(), meta.issuer.clone()) {
+                    .Some { value: reg } => reg.client_secret.clone(),
+                    .None => "",
+                }
+            }
+        },
+        .None => match bexec.vault.Vault.get_client_reg(vault, cfg.slug.clone(), meta.issuer.clone()) {
+            .Some { value: reg2 } => reg2.client_secret.clone(),
+            .None => "",
+        },
+    }
+    let refreshed_res: Result<Option<bexec.vault.OAuthGrant>, std.sys.IoError> = try {
+        Result.Ok { value: bexec.http.refresh_token_if_needed(
+            cfg.slug.clone(),
+            grant.clone(),
+            meta.token_endpoint.clone(),
+            csecret.clone(),
+            now_s,
+            cfg.allow_http,
+            cfg.allow_private_ips,
+        )? }
+    } catch { _ => Result.Err { error: std.sys.io(.Other { code: 0i32 }, "token-refresh") } }
+    match refreshed_res {
+        .Ok { value: opt } => match opt {
+            .Some { value: rotated } => {
+                let put_res: Result<(), bexec.vault.VaultError> = try {
+                    Result.Ok { value: bexec.vault.Vault.put_oauth_grant(mut vault, rotated.clone())? }
+                } catch { e => Result.Err { error: e } }
+                let _ = put_res
+                (Option.Some { value: rotated.access_token.clone() }, Option.Some { value: meta })
+            },
+            .None => (Option.Some { value: grant.access_token.clone() }, Option.Some { value: meta }),
+        },
+        .Err { .. } => {
+            if force_refresh {
+                (Option.None {}, Option.Some { value: meta })
+            } else {
+                (Option.Some { value: grant.access_token.clone() }, Option.Some { value: meta })
+            }
+        },
+    }
+}
+
+priv fn http_error_message(e: bexec.http.HttpUpstreamError) -> str {
+    match e {
+        bexec.http.HttpUpstreamError.Network(d) => "network: ${d}",
+        bexec.http.HttpUpstreamError.Unauthorized(d) => "needs_auth: ${d}",
+        bexec.http.HttpUpstreamError.InsufficientScope(d) => "needs_scope: ${d}",
+        bexec.http.HttpUpstreamError.SessionExpired => "session_expired",
+        bexec.http.HttpUpstreamError.HeaderMismatch(d) => "header_mismatch: ${d}",
+        bexec.http.HttpUpstreamError.RateLimited(s) => "rate_limited: ${s}",
+        bexec.http.HttpUpstreamError.ServerError(status, d) => "server_error: ${status}: ${d}",
+        bexec.http.HttpUpstreamError.BadResponse(d) => "protocol: ${d}",
+    }
+}
+
+/// Connects to an HTTP/SSE upstream, negotiates the protocol era, probes/discoveries the full
+/// catalog over HTTP, and returns the live upstream plus catalog.
+pub fn http_connect_and_discover(
+    cfg: bexec.config.ServerConfig,
+    mut vault: bexec.vault.Vault,
+    timeout_ms: u64,
+    mut logs: LogRing,
+) -> Result<(HttpUpstream, DiscoveredCatalog), str> needs {
+    std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+    std.sys.Fs, std.sys.Env, std.sys.Process
+} {
+    let startup_ms: u64 = if timeout_ms > 0u64 {
+        timeout_ms
+    } else if cfg.startup_timeout_ms > 0u64 {
+        cfg.startup_timeout_ms
+    } else {
+        HTTP_DEFAULT_STARTUP_MS
+    }
+    let slug: str = cfg.slug.clone()
+    let (init_tok, init_meta) = http_obtain_bearer(cfg.clone(), Option.None {}, false, mut vault)
+    let conn_res: Result<(bexec.http.HttpUpstreamState, str), bexec.http.HttpUpstreamError> = try {
+        Result.Ok { value: bexec.http.probe_and_connect(
+            cfg.url.clone(),
+            cfg.headers.clone(),
+            init_tok,
+            http_proto_pref(cfg),
+            cfg.allow_http,
+            cfg.allow_private_ips,
+            startup_ms,
+        )? }
+    } catch { e => Result.Err { error: e } }
+    let conn_pair: (bexec.http.HttpUpstreamState, str) = match conn_res {
+        .Ok { value: p } => p,
+        .Err { error: e } => {
+            let msg: str = http_error_message(e)
+            let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+            logs.push(now_ms, "error", slug.clone(), "http connect failed: ${msg}", [])
+            return Result.Err { error: msg }
+        },
+    }
+    let init_desc: str = conn_pair.1.clone()
+    let u: HttpUpstream = HttpUpstream {
+        state: conn_pair.0.clone(),
+        cfg: cfg.clone(),
+        metadata: init_meta,
+        stderr_ring: StderrRing.new(),
+        next_id: 1u64,
+    }
+    let has_skills: bool = catalog_has_skills(init_desc)
+    let tools_json: str = ""
+    let prompts_json: str = ""
+    let resources_json: str = ""
+    let templates_json: str = ""
+    let skills_json: str = ""
+    let methods: Vec<str> = ["tools/list", "prompts/list", "resources/list", "resources/templates/list"].to_vec()
+    for mi in 0..methods.len() {
+        let method: str = methods[mi].clone()
+        let call_res: Result<str, str> = http_send_request(mut u, method.clone(), "", "{}", mut vault, startup_ms, mut logs)
+        match call_res {
+            .Ok { value: r } => {
+                if method == "tools/list" {
+                    tools_json = r.clone()
+                } else if method == "prompts/list" {
+                    prompts_json = r.clone()
+                } else if method == "resources/list" {
+                    resources_json = r.clone()
+                } else {
+                    templates_json = r.clone()
+                }
+            },
+            .Err { error: msg } => {
+                if msg.starts_with("rpc_error") {
+                    let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                    logs.push(now_ms, "warn", slug, "${method} failed: ${msg}", [])
+                    if method == "tools/list" {
+                        tools_json = discovery_empty_for("tools/list")
+                    } else if method == "prompts/list" {
+                        prompts_json = discovery_empty_for("prompts/list")
+                    } else if method == "resources/list" {
+                        resources_json = discovery_empty_for("resources/list")
+                    } else {
+                        templates_json = discovery_empty_for("resources/templates/list")
+                    }
+                } else {
+                    return Result.Err { error: msg }
+                }
+            },
+        }
+    }
+    if has_skills {
+        match http_send_request(mut u, "skills/list", "", "{}", mut vault, startup_ms, mut logs) {
+            .Ok { value: r } => skills_json = r.clone(),
+            .Err { error: msg } => {
+                if msg.starts_with("rpc_error") {
+                    let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                    logs.push(now_ms, "warn", slug.clone(), "skills/list failed: ${msg}", [])
+                    skills_json = discovery_empty_for("skills/list")
+                } else {
+                    return Result.Err { error: msg }
+                }
+            },
+        }
+    }
+    let catalog: DiscoveredCatalog = catalog_from_results(
+        u.state.era,
+        u.state.version,
+        slug.clone(),
+        init_desc.clone(),
+        tools_json,
+        prompts_json,
+        resources_json,
+        templates_json,
+        skills_json,
+        has_skills,
+    )
+    Result.Ok { value: (u, catalog) }
+}
+
+/// Sends one JSON-RPC request over HTTP with vault OAuth attach/refresh, single 401 retry,
+/// single -32020 header-mismatch refresh+retry, and single 404 SessionExpired re-init.
+/// `body_json` is the JSON params object (e.g. `"{}"`). Returns the raw `result` JSON on success.
+pub fn http_send_request(
+    mut u: HttpUpstream,
+    method: str,
+    raw_name: str,
+    body_json: str,
+    mut vault: bexec.vault.Vault,
+    timeout_ms: u64,
+    mut logs: LogRing,
+) -> Result<str, str> needs {
+    std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+    std.sys.Fs, std.sys.Env, std.sys.Process
+} {
+    let use_ms: u64 = if timeout_ms > 0u64 {
+        timeout_ms
+    } else if u.cfg.timeout_ms > 0u64 {
+        u.cfg.timeout_ms
+    } else {
+        HTTP_DEFAULT_TIMEOUT_MS
+    }
+    let id: u64 = u.next_id
+    u.next_id += 1u64
+    let body: str = build_rpc_request(id, method.clone(), body_json)
+    let raw_opt: Option<str> = if raw_name.len > 0u64 {
+        Option.Some { value: raw_name.clone() }
+    } else {
+        Option.None {}
+    }
+    let slug: str = u.cfg.slug.clone()
+    let tried_auth: bool = false
+    let tried_header: bool = false
+    let tried_reinit: bool = false
+    let attempts: u64 = 0u64
+    while attempts < 5u64 {
+        attempts += 1u64
+        let force_refresh: bool = tried_auth || tried_header
+        let tok_pair: (Option<str>, Option<bexec.http.OAuthMetadata>) = http_obtain_bearer(
+            u.cfg.clone(),
+            u.metadata,
+            force_refresh,
+            mut vault,
+        )
+        let (bearer, next_meta) = tok_pair
+        u.metadata = next_meta
+        let send_res: Result<bexec.http.HttpCallReply, bexec.http.HttpUpstreamError> = try {
+            Result.Ok { value: bexec.http.send_rpc(
+                mut u.state,
+                method,
+                raw_opt,
+                body,
+                u.cfg.headers.clone(),
+                bearer,
+                use_ms,
+            )? }
+        } catch { e => Result.Err { error: e } }
+        match send_res {
+            .Ok { value: reply } => {
+                let wait: HttpWait = parse_http_reply(reply.json_messages.clone(), id)
+                if wait.got {
+                    if wait.is_error {
+                        if wait.err_code == bexec.proto.ERR_HEADER_MISMATCH {
+                            if !tried_header {
+                                tried_header = true
+                                let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                                logs.push(now_ms, "warn", slug, "HTTP -32020 header mismatch; refreshing token and retrying", [])
+                                continue
+                            }
+                            return Result.Err { error: "header_mismatch: ${wait.err_object_json}" }
+                        }
+                        return Result.Err { error: "rpc_error ${wait.err_code}: ${wait.err_object_json}" }
+                    }
+                    return Result.Ok { value: wait.result_json.clone() }
+                }
+                let now_ms2: u64 = std.sys.Clock.now() / 1_000_000u64
+                logs.push(now_ms2, "warn", slug.clone(), "HTTP response contained no matching JSON-RPC reply", [])
+                return Result.Err { error: "protocol: no matching JSON-RPC response" }
+            },
+            .Err { error } => match error {
+                bexec.http.HttpUpstreamError.Unauthorized(www) => {
+                    let now_ms3: u64 = std.sys.Clock.now() / 1_000_000u64
+                    logs.push(now_ms3, "warn", slug, "HTTP 401 unauthorized; refreshing token", [])
+                    if !tried_auth {
+                        tried_auth = true
+                        continue
+                    }
+                    return Result.Err { error: "needs_auth: ${www}" }
+                },
+                bexec.http.HttpUpstreamError.InsufficientScope(www) => {
+                    let now_ms4: u64 = std.sys.Clock.now() / 1_000_000u64
+                    logs.push(now_ms4, "warn", slug.clone(), "HTTP 403 insufficient_scope", [])
+                    return Result.Err { error: "needs_scope: ${www}" }
+                },
+                bexec.http.HttpUpstreamError.HeaderMismatch(detail) => {
+                    let now_ms5: u64 = std.sys.Clock.now() / 1_000_000u64
+                    logs.push(now_ms5, "warn", slug, "HTTP 400 -32020 header mismatch; refreshing token", [])
+                    if !tried_header {
+                        tried_header = true
+                        continue
+                    }
+                    return Result.Err { error: "header_mismatch: ${detail}" }
+                },
+                bexec.http.HttpUpstreamError.SessionExpired => {
+                    let now_ms6: u64 = std.sys.Clock.now() / 1_000_000u64
+                    logs.push(now_ms6, "warn", slug, "HTTP 404 session expired; re-initializing", [])
+                    if !tried_reinit {
+                        tried_reinit = true
+                        let reinit_pair: (Option<str>, Option<bexec.http.OAuthMetadata>) = http_obtain_bearer(
+                            u.cfg.clone(),
+                            u.metadata,
+                            false,
+                            mut vault,
+                        )
+                        let (reinit_tok, reinit_meta) = reinit_pair
+                        u.metadata = reinit_meta
+                        let conn_res: Result<(bexec.http.HttpUpstreamState, str), bexec.http.HttpUpstreamError> = try {
+                            Result.Ok { value: bexec.http.probe_and_connect(
+                                u.cfg.url.clone(),
+                                u.cfg.headers.clone(),
+                                reinit_tok,
+                                http_proto_pref(u.cfg),
+                                u.cfg.allow_http,
+                                u.cfg.allow_private_ips,
+                                use_ms,
+                            )? }
+                        } catch { e => Result.Err { error: e } }
+                        match conn_res {
+                            .Ok { value: pair2 } => {
+                                u.state = pair2.0
+                                continue
+                            },
+                            .Err { error: e2 } => {
+                                let m2: str = http_error_message(e2)
+                                return Result.Err { error: "session_expired: re-init failed: ${m2}" }
+                            },
+                        }
+                    }
+                    return Result.Err { error: "session_expired" }
+                },
+                bexec.http.HttpUpstreamError.RateLimited(secs) => {
+                    let now_ms7: u64 = std.sys.Clock.now() / 1_000_000u64
+                    logs.push(now_ms7, "warn", slug.clone(), "HTTP 429 rate limited for ${secs}s", [])
+                    return Result.Err { error: "rate_limited: ${secs}" }
+                },
+                bexec.http.HttpUpstreamError.ServerError(status, detail) => {
+                    let now_ms8: u64 = std.sys.Clock.now() / 1_000_000u64
+                    logs.push(now_ms8, "error", slug.clone(), "HTTP ${status} server error: ${detail}", [])
+                    return Result.Err { error: "server_error: ${status}: ${detail}" }
+                },
+                bexec.http.HttpUpstreamError.Network(detail) => {
+                    let now_ms9: u64 = std.sys.Clock.now() / 1_000_000u64
+                    logs.push(now_ms9, "error", slug.clone(), "HTTP network error: ${detail}", [])
+                    return Result.Err { error: "network: ${detail}" }
+                },
+                bexec.http.HttpUpstreamError.BadResponse(detail) => {
+                    let now_ms10: u64 = std.sys.Clock.now() / 1_000_000u64
+                    logs.push(now_ms10, "error", slug.clone(), "HTTP bad response: ${detail}", [])
+                    return Result.Err { error: "protocol: ${detail}" }
+                },
+            },
+        }
+    }
+    Result.Err { error: "protocol: HTTP retry budget exhausted" }
+}

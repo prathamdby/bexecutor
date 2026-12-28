@@ -1,0 +1,831 @@
+// Single-instance daemon runtime (Slot-Actor Pool + UDS server + hot-reload + signals)
+// and zero-overhead STDIO <-> AF_UNIX shim.
+namespace bexec.daemon
+
+priv const ACCEPT_POLL_NS: u64 = 100_000_000u64
+priv const CLIENT_POLL_NS: u64 = 50_000_000u64
+priv const SIGNAL_WAIT_NS: u64 = 100_000_000u64
+priv const RELOAD_WAIT_NS: u64 = 100_000_000u64
+
+priv fn srv_atomic_load_bool(s: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(s, |a: std.sync.Atomic<bool>| -> bool {
+        std.sync.Atomic.load(a, .Acquire)
+    })
+}
+
+priv fn srv_atomic_store_bool(s: view std.sync.Shared<std.sync.Atomic<bool>>, v: bool) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(s, |a: std.sync.Atomic<bool>| -> () {
+        std.sync.Atomic.store(a, v, .Release)
+    })
+}
+
+priv fn srv_path_basename(path: str) -> str {
+    let b: [u8] = path
+    let i: u64 = b.len
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' {
+            if i + 1u64 < b.len {
+                return std.text.from_utf8_slice(b[i + 1u64..b.len]) ?? bexec.config.CONFIG_FILE_NAME
+            }
+            return bexec.config.CONFIG_FILE_NAME
+        }
+    }
+    if path.len > 0u64 { path.clone() } else { bexec.config.CONFIG_FILE_NAME }
+}
+
+priv fn srv_generate_hmac_key() -> Vec<u8> needs { std.sys.Random } {
+    let res: Result<Vec<u8>, std.os.Errno> = try {
+        Result.Ok { value: std.sys.Random.bytes(32u64)? }
+    } catch { e => Result.Err { error: e } }
+    match res {
+        .Ok { value: key } => if key.len() == 32u64 { key } else { Vec.filled<u8>(32u64, 0x5Au8) },
+        .Err { .. } => Vec.filled<u8>(32u64, 0x5Au8),
+    }
+}
+
+priv fn srv_resolve_endpoint_paths(runtime_dir_override: Option<str>) -> bexec.ipc.EndpointPaths
+    needs { std.sys.Env, std.os.Libc }
+{
+    match runtime_dir_override {
+        .Some { value: dir } => {
+            if dir.len > 0u64 {
+                return bexec.ipc.endpoint_paths_in(dir)
+            }
+            bexec.ipc.resolve_endpoint_paths()
+        },
+        .None => bexec.ipc.resolve_endpoint_paths(),
+    }
+}
+
+priv fn accept_loop(
+    listener: view std.os.Fd,
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    shutdown_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Clock } {
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Poll.open()? }
+    } catch { e => Result.Err { error: e } }
+    let poller: std.sys.Poller = match poll_res {
+        .Ok { value: p } => p,
+        .Err { .. } => return,
+    }
+    let listen_raw: i32 = listener.borrow().raw_fd()
+    let reg_res: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register(
+            mut poller,
+            listen_raw,
+            std.sys.Token { raw: 1u64 },
+            std.sys.Interest.of(.Readable),
+        )?
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+    match reg_res {
+        .Ok { .. } => (),
+        .Err { .. } => {
+            let _closed: bool = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+            return
+        },
+    }
+
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    loop {
+        if srv_atomic_load_bool(shutdown_flag) {
+            break
+        }
+        events.clear()
+        let n_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok { value: std.sys.Poll.wait(mut poller, mut events, Option.Some { value: ACCEPT_POLL_NS })? }
+        } catch { e => Result.Err { error: e } }
+        match n_res {
+            .Ok { value: n } => {
+                if n == 0u64 {
+                    continue
+                }
+                if srv_atomic_load_bool(shutdown_flag) {
+                    break
+                }
+                let acc_res: Result<std.os.Fd, std.sys.IoError> = try {
+                    Result.Ok { value: std.sys.Net.accept(listener)? }
+                } catch { e => Result.Err { error: e } }
+                match acc_res {
+                    .Ok { value: client_fd } => {
+                        if !bexec.ipc.verify_same_uid(client_fd) {
+                            std.sys.Net.close_quiet(move client_fd)
+                            continue
+                        }
+                        match std.sync.Channel.try_send(conn_ch, move client_fd) {
+                            .Ok { .. } => (),
+                            .Err { error: se } => match se {
+                                std.sync.SendError.Full { item: dropped } => std.sys.Net.close_quiet(move dropped),
+                                std.sync.SendError.Closed { item: dropped } => {
+                                    std.sys.Net.close_quiet(move dropped)
+                                    break
+                                },
+                            },
+                        }
+                    },
+                    .Err { .. } => {
+                        std.sys.Clock.sleep(std.time.millis(5))
+                    },
+                }
+            },
+            .Err { .. } => {
+                if srv_atomic_load_bool(shutdown_flag) {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(10))
+            },
+        }
+    }
+
+    let _dereg: bool = try { std.sys.Poll.deregister(mut poller, listen_raw)?; true } catch { std.sys.IoError { .. } => false }
+    let _closed: bool = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn drain_worker_list_changed(
+    fd: std.os.Fd,
+    worker_ch: std.sync.Channel<SessionReply>,
+) -> bool needs { std.sys.Net } {
+    loop {
+        match std.sync.Channel.try_recv(worker_ch) {
+            .Ok { value: reply } => match reply {
+                SessionReply.ListChanged { method: _, notification_json } => {
+                    let payload: Vec<u8> = std.bytes.of_str(notification_json)
+                    let wr: Result<(), std.sys.IoError> = try {
+                        bexec.ipc.write_frame(fd, bexec.ipc.KIND_MCP_MSG, payload.view_of())?
+                        Result.Ok { value: () }
+                    } catch { e => Result.Err { error: e } }
+                    match wr {
+                        .Ok { .. } => (),
+                        .Err { .. } => return false,
+                    }
+                },
+                SessionReply.RpcResult { .. } => (),
+            },
+            .Err { .. } => return true,
+        }
+    }
+}
+
+priv fn drain_stale_worker_channel(worker_ch: std.sync.Channel<SessionReply>) {
+    loop {
+        match std.sync.Channel.try_recv(worker_ch) {
+            .Ok { .. } => (),
+            .Err { .. } => break,
+        }
+    }
+}
+
+priv fn handle_client_session(
+    worker_idx: u64,
+    move fd: std.os.Fd,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+    shutdown_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+
+    // Handshake: expect KIND_HELLO and reply with KIND_HELLO_ACK
+    let hello_res: Result<Option<bexec.ipc.Frame>, std.sys.IoError> = try {
+        Result.Ok { value: bexec.ipc.read_frame(fd, bexec.ipc.MAX_FRAME_BYTES)? }
+    } catch { e => Result.Err { error: e } }
+    let hello_frame: bexec.ipc.Frame = match hello_res {
+        .Ok { value: opt } => match opt {
+            .Some { value: f } => f,
+            .None => return,
+        },
+        .Err { .. } => return,
+    }
+    if hello_frame.kind != bexec.ipc.KIND_HELLO {
+        return
+    }
+    let major_ok: bool = match bexec.ipc.decode_hello(hello_frame.payload.view_of()) {
+        .Some { value: h } => h.major == bexec.ipc.IPC_MAJOR,
+        .None => match bexec.ipc.decode_hello_major(hello_frame.payload.view_of()) {
+            .Some { value: m } => m == bexec.ipc.IPC_MAJOR,
+            .None => false,
+        },
+    }
+    let (daemon_pid, instance_id) = core_get_identity(core)
+    let ack_bytes: Vec<u8> = bexec.ipc.encode_hello_ack(major_ok, daemon_pid, BUILD_ID, instance_id)
+    let ack_wr: Result<(), std.sys.IoError> = try {
+        bexec.ipc.write_frame(fd, bexec.ipc.KIND_HELLO_ACK, ack_bytes.view_of())?
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+    match ack_wr {
+        .Ok { .. } => (),
+        .Err { .. } => return,
+    }
+    if !major_ok {
+        return
+    }
+
+    drain_stale_worker_channel(worker_chs[worker_idx])
+    let conn_id: u64 = core_register_conn(core, worker_idx)
+    let conn: ConnState = conn_state_new(worker_idx, conn_id)
+
+    let poll_res: Result<std.sys.Poller, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Poll.open()? }
+    } catch { e => Result.Err { error: e } }
+    let has_poller: bool = poll_res is .Ok { .. }
+    let fd_raw: i32 = fd.borrow().raw_fd()
+
+    match poll_res {
+        .Ok { value: poller } => {
+            let reg_ok: bool = try {
+                std.sys.Poll.register(
+                    mut poller,
+                    fd_raw,
+                    std.sys.Token { raw: 1u64 },
+                    std.sys.Interest.of(.Readable),
+                )?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if reg_ok {
+                let events: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4u64)
+                loop {
+                    if srv_atomic_load_bool(shutdown_flag) {
+                        break
+                    }
+                    if !drain_worker_list_changed(fd, worker_chs[worker_idx]) {
+                        break
+                    }
+                    events.clear()
+                    let wait_res: Result<u64, std.sys.IoError> = try {
+                        Result.Ok { value: std.sys.Poll.wait(mut poller, mut events, Option.Some { value: CLIENT_POLL_NS })? }
+                    } catch { e => Result.Err { error: e } }
+                    match wait_res {
+                        .Ok { value: n } => {
+                            if n == 0u64 {
+                                continue
+                            }
+                            let frame_res: Result<Option<bexec.ipc.Frame>, std.sys.IoError> = try {
+                                Result.Ok { value: bexec.ipc.read_frame(fd, bexec.ipc.MAX_FRAME_BYTES)? }
+                            } catch { e => Result.Err { error: e } }
+                            let frame: bexec.ipc.Frame = match frame_res {
+                                .Ok { value: opt } => match opt {
+                                    .Some { value: f } => f,
+                                    .None => break,
+                                },
+                                .Err { .. } => break,
+                            }
+                            if frame.kind == bexec.ipc.KIND_CLOSE_SESSION {
+                                break
+                            }
+                            if frame.kind == bexec.ipc.KIND_PING {
+                                let empty: Vec<u8> = Vec.new<u8>()
+                                let pong_ok: bool = try {
+                                    bexec.ipc.write_frame(fd, bexec.ipc.KIND_PONG, empty.view_of())?
+                                    true
+                                } catch { std.sys.IoError { .. } => false }
+                                if !pong_ok { break }
+                                continue
+                            }
+                            if frame.kind == bexec.ipc.KIND_CONTROL_REQ {
+                                let req_str: str = std.text.from_utf8_slice(frame.payload.view_of()) ?? ""
+                                let resp_str: str = handle_control_rpc(
+                                    req_str,
+                                    worker_idx,
+                                    conn_id,
+                                    core,
+                                    slot_chs,
+                                    worker_chs,
+                                    shutdown_flag,
+                                )
+                                let resp_bytes: Vec<u8> = std.bytes.of_str(resp_str)
+                                let wr_ok: bool = try {
+                                    bexec.ipc.write_frame(fd, bexec.ipc.KIND_CONTROL_RESP, resp_bytes.view_of())?
+                                    true
+                                } catch { std.sys.IoError { .. } => false }
+                                if !wr_ok { break }
+                                continue
+                            }
+                            if frame.kind == bexec.ipc.KIND_MCP_MSG {
+                                let msg_str: str = std.text.from_utf8_slice(frame.payload.view_of()) ?? ""
+                                let replies: Vec<str> = handle_mcp_message(
+                                    msg_str,
+                                    mut conn,
+                                    core,
+                                    slot_chs,
+                                    worker_chs,
+                                )
+                                let write_failed: bool = false
+                                for ri in 0..replies.len() {
+                                    let rbytes: Vec<u8> = std.bytes.of_str(replies[ri].clone())
+                                    let wr_ok: bool = try {
+                                        bexec.ipc.write_frame(fd, bexec.ipc.KIND_MCP_MSG, rbytes.view_of())?
+                                        true
+                                    } catch { std.sys.IoError { .. } => false }
+                                    if !wr_ok {
+                                        write_failed = true
+                                        break
+                                    }
+                                }
+                                if write_failed { break }
+                            }
+                        },
+                        .Err { .. } => break,
+                    }
+                }
+                let _dereg: bool = try { std.sys.Poll.deregister(mut poller, fd_raw)?; true } catch { std.sys.IoError { .. } => false }
+            }
+            let _closed: bool = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
+        },
+        .Err { .. } => {
+            let _ = has_poller
+        },
+    }
+
+    core_unregister_conn(core, worker_idx, conn_id)
+}
+
+priv fn client_worker_loop(
+    worker_idx: u64,
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+    shutdown_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    loop {
+        if srv_atomic_load_bool(shutdown_flag) {
+            break
+        }
+        let rec: Result<std.os.Fd, std.sync.RecvTimeoutError> = std.sync.Channel.recv_timeout(conn_ch, ACCEPT_POLL_NS)
+        match rec {
+            .Ok { value: fd } => {
+                handle_client_session(worker_idx, move fd, core, slot_chs, worker_chs, shutdown_flag)
+            },
+            .Err { error: te } => {
+                if te is std.sync.RecvTimeoutError.Closed {
+                    break
+                }
+            },
+        }
+    }
+}
+
+priv fn reload_coordinator_loop(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    config_file: str,
+    reload_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    shutdown_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_reload_ch: std.sync.Channel<u8>,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+) needs { std.sys.Fs, std.sys.Clock } {
+    loop {
+        if srv_atomic_load_bool(shutdown_flag) {
+            break
+        }
+        let woken: bool = match std.sync.Channel.recv_timeout(wake_reload_ch, RELOAD_WAIT_NS) {
+            .Ok { .. } => true,
+            .Err { error: te } => {
+                if te is std.sync.RecvTimeoutError.Closed {
+                    break
+                }
+                false
+            },
+        }
+        if srv_atomic_load_bool(shutdown_flag) {
+            break
+        }
+        let flagged: bool = srv_atomic_load_bool(reload_flag)
+        if !woken && !flagged {
+            continue
+        }
+        srv_atomic_store_bool(reload_flag, false)
+        match load_and_dedup_config(config_file) {
+            .Ok { value: pair } => {
+                let (parsed, dedup) = pair
+                let summary: ApplyConfigSummary = core_apply_config(core, parsed, dedup, slot_chs, worker_chs)
+                let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                core_push_log(
+                    core,
+                    now_ms,
+                    "info",
+                    "daemon",
+                    "hot-reload applied: added=${summary.added} updated=${summary.updated} removed=${summary.removed}",
+                )
+            },
+            .Err { error: issues } => {
+                let msg: str = if issues.len() > 0u64 {
+                    issues[0u64].message.clone()
+                } else {
+                    "invalid config"
+                }
+                let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                core_push_log(core, now_ms, "error", "daemon", "hot-reload rejected (retaining LKG): ${msg}")
+            },
+        }
+    }
+}
+
+priv fn signal_loop(
+    shutdown_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    reload_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+    wake_reload_ch: std.sync.Channel<u8>,
+) needs { std.sys.Signals, std.sys.Clock } {
+    let wanted: Vec<std.sys.Signal> = Vec.with_capacity<std.sys.Signal>(3u64)
+    wanted.push(std.sys.Signal.Int)
+    wanted.push(std.sys.Signal.Term)
+    wanted.push(std.sys.Signal.Hup)
+
+    let watch_res: Result<std.sys.SignalWatcher, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Signals.open(wanted)? }
+    } catch { e => Result.Err { error: e } }
+    let watcher: std.sys.SignalWatcher = match watch_res {
+        .Ok { value: w } => w,
+        .Err { .. } => {
+            while !srv_atomic_load_bool(shutdown_flag) {
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            return
+        },
+    }
+
+    loop {
+        if srv_atomic_load_bool(shutdown_flag) {
+            break
+        }
+        let sig_res: Result<Option<std.sys.Signal>, std.sys.IoError> = try {
+            Result.Ok { value: std.sys.Signals.wait(watcher, Option.Some { value: SIGNAL_WAIT_NS })? }
+        } catch { e => Result.Err { error: e } }
+        match sig_res {
+            .Ok { value: opt } => match opt {
+                .Some { value: sig } => match sig {
+                    std.sys.Signal.Hup => {
+                        srv_atomic_store_bool(reload_flag, true)
+                        let _ = std.sync.Channel.try_send(wake_reload_ch, WATCH_RELOAD_SIGNAL)
+                    },
+                    std.sys.Signal.Int => {
+                        srv_atomic_store_bool(shutdown_flag, true)
+                        break
+                    },
+                    std.sys.Signal.Term => {
+                        srv_atomic_store_bool(shutdown_flag, true)
+                        break
+                    },
+                    _ => (),
+                },
+                .None => (),
+            },
+            .Err { .. } => {
+                if srv_atomic_load_bool(shutdown_flag) {
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(50))
+            },
+        }
+    }
+
+    let _closed: bool = try { std.sys.Signals.close(move watcher)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn close_all_slot_channels(slot_chs: [std.sync.Channel<SlotMsg>]) {
+    for i in 0..slot_chs.len {
+        let _ = std.sync.Channel.try_send(slot_chs[i], SlotMsg.Stop)
+        std.sync.Channel.close(slot_chs[i])
+    }
+}
+
+priv fn close_all_worker_channels(worker_chs: [std.sync.Channel<SessionReply>]) {
+    for i in 0..worker_chs.len {
+        std.sync.Channel.close(worker_chs[i])
+    }
+}
+
+priv fn run_daemon_scoped(
+    locks: view bexec.ipc.DaemonLocks,
+    app_paths: bexec.config.AppPaths,
+    initial_sha: str,
+    core: std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    shutdown_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    reload_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    wake_reload_ch: std.sync.Channel<u8>,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+) needs {
+    std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll,
+    std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process,
+    std.sys.ProcSys, std.sys.Signals
+} {
+    let config_dir: str = app_paths.config_dir.clone()
+    let config_file: str = app_paths.config_file.clone()
+    let config_basename: str = srv_path_basename(config_file.clone())
+    let listener: view std.os.Fd = bexec.ipc.DaemonLocks.listener(locks)
+
+    scope {
+        let slot_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for si in 0..slot_chs.len {
+            let s_idx: u64 = si
+            let t = fork {
+                slot_actor_loop(s_idx, core, slot_chs[s_idx], worker_chs, shutdown_flag)
+            }
+            slot_tasks.push(move t)
+        }
+
+        let worker_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for wi in 0..worker_chs.len {
+            let w_idx: u64 = wi
+            let t = fork {
+                client_worker_loop(w_idx, conn_ch, core, slot_chs, worker_chs, shutdown_flag)
+            }
+            worker_tasks.push(move t)
+        }
+
+        let accept_task = fork {
+            accept_loop(listener, conn_ch, shutdown_flag)
+        }
+
+        let watcher_task = fork {
+            run_config_watcher(
+                config_dir,
+                config_basename,
+                config_file.clone(),
+                initial_sha,
+                reload_flag,
+                shutdown_flag,
+                wake_reload_ch,
+            )
+        }
+
+        let reload_task = fork {
+            reload_coordinator_loop(core, config_file, reload_flag, shutdown_flag, wake_reload_ch, slot_chs, worker_chs)
+        }
+
+        // Wait on main thread until SIGINT/SIGTERM or Control RPC "stop" trips shutdown_flag
+        signal_loop(shutdown_flag, reload_flag, wake_reload_ch)
+        srv_atomic_store_bool(shutdown_flag, true)
+
+        std.tasks.Task.join_ok(move accept_task)
+        std.tasks.Task.join_ok(move watcher_task)
+
+        std.sync.Channel.close(conn_ch)
+        std.sync.Channel.close(wake_reload_ch)
+        close_all_worker_channels(worker_chs)
+        close_all_slot_channels(slot_chs)
+
+        std.tasks.Task.join_ok(move reload_task)
+        Vec.drain_with(move worker_tasks, |move t: std.tasks.Task<(), std.tasks.NoError>| {
+            std.tasks.Task.join_ok(move t)
+        })
+        Vec.drain_with(move slot_tasks, |move t: std.tasks.Task<(), std.tasks.NoError>| {
+            std.tasks.Task.join_ok(move t)
+        })
+    }
+}
+
+pub fn run_daemon(
+    runtime_dir_override: Option<str>,
+    config_override: Option<str>,
+    foreground: bool,
+) -> u8 needs {
+    std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Poll,
+    std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env,
+    std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio
+} {
+    let _ = foreground
+    let ep_paths: bexec.ipc.EndpointPaths = srv_resolve_endpoint_paths(runtime_dir_override)
+    let app_paths: bexec.config.AppPaths = bexec.config.resolve_paths(config_override)
+
+    let locks_res: Result<bexec.ipc.DaemonLocks, std.sys.IoError> = bexec.ipc.acquire_daemon_locks(ep_paths.clone())
+    let locks: bexec.ipc.DaemonLocks = match locks_res {
+        .Ok { value: l } => l,
+        .Err { error: e } => {
+            std.sys.Stdio.eprintln("bexecutor daemon: failed to acquire locks at ${ep_paths.runtime_dir}: ${e}")
+            return 1u8
+        },
+    }
+
+    let started_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let pid: u32 = std.sys.Process.pid()
+    let hmac_key: Vec<u8> = srv_generate_hmac_key()
+    let core_val: DaemonCore = daemon_core_new(
+        app_paths.clone(),
+        ep_paths.socket_path.clone(),
+        pid,
+        started_ms,
+        hmac_key,
+    )
+    let core: std.sync.Shared<std.sync.Mutex<DaemonCore>> = std.sync.Shared.new_mutex(move core_val)
+    let shutdown_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
+    let reload_flag: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic(false)
+
+    let conn_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new<std.os.Fd>(256u64)
+    let wake_reload_ch: std.sync.Channel<u8> = std.sync.Channel.new<u8>(16u64)
+
+    let slot_chs: Vec<std.sync.Channel<SlotMsg>> = Vec.new_linear<std.sync.Channel<SlotMsg>>()
+    for _si in 0..MAX_SERVER_SLOTS {
+        slot_chs.push(std.sync.Channel.new<SlotMsg>(128u64))
+    }
+    let worker_chs: Vec<std.sync.Channel<SessionReply>> = Vec.new_linear<std.sync.Channel<SessionReply>>()
+    for _wi in 0..MAX_CLIENT_WORKERS {
+        worker_chs.push(std.sync.Channel.new<SessionReply>(64u64))
+    }
+
+    // Initial config load (missing mcp.json starts cleanly with 0 servers)
+    let initial_sha: str = ""
+    let cfg_exists: bool = try {
+        std.sys.Fs.exists(app_paths.config_file.clone())?
+    } catch { std.sys.IoError { .. } => false }
+    if cfg_exists {
+        match load_and_dedup_config(app_paths.config_file.clone()) {
+            .Ok { value: pair } => {
+                let (parsed, dedup) = pair
+                initial_sha = parsed.raw_sha256_hex.clone()
+                let _ = core_apply_config(core, parsed, dedup, slot_chs.view_of(), worker_chs.view_of())
+            },
+            .Err { error: issues } => {
+                let msg: str = if issues.len() > 0u64 {
+                    issues[0u64].message.clone()
+                } else {
+                    "invalid initial mcp.json"
+                }
+                core_push_log(core, started_ms, "error", "daemon", "initial config invalid (starting with 0 servers): ${msg}")
+            },
+        }
+    }
+
+    provide { std.sys.Env = std.sys.Env.Snapshot } {
+        run_daemon_scoped(
+            locks,
+            app_paths,
+            initial_sha,
+            core,
+            shutdown_flag,
+            reload_flag,
+            conn_ch,
+            wake_reload_ch,
+            slot_chs.view_of(),
+            worker_chs.view_of(),
+        )
+    }
+
+    std.sync.Channel.close_drain(move conn_ch, |move fd: std.os.Fd| {
+        std.sys.Net.close_quiet(move fd)
+    })
+    std.sync.Channel.release(move wake_reload_ch)
+    Vec.drain_with(move slot_chs, |move ch: std.sync.Channel<SlotMsg>| {
+        std.sync.Channel.release(move ch)
+    })
+    Vec.drain_with(move worker_chs, |move ch: std.sync.Channel<SessionReply>| {
+        std.sync.Channel.release(move ch)
+    })
+    std.sync.Shared.release_atomic(move reload_flag)
+    std.sync.Shared.release_atomic(move shutdown_flag)
+    std.sync.Shared.release_mutex(move core)
+    bexec.ipc.DaemonLocks.retire(move locks, ep_paths)
+    0u8
+}
+
+// --- Zero-Overhead STDIO <-> AF_UNIX Shim ---
+
+priv fn shim_stdin_to_sock(fd: std.os.Fd) needs { std.sys.Stdio, std.sys.Net } {
+    let framer: bexec.proto.LineFramer = match bexec.proto.LineFramer.new() {
+        .Ok { value: f } => f,
+        .Err { .. } => {
+            let _sd: bool = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
+            return
+        },
+    }
+    let in_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192u64)
+    let line_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        in_buf.clear()
+        let n_res: Result<u64, std.sys.IoError> = try {
+            Result.Ok { value: std.sys.Stdio.read_in(mut in_buf)? }
+        } catch { e => Result.Err { error: e } }
+        let n: u64 = match n_res {
+            .Ok { value: v } => v,
+            .Err { .. } => break,
+        }
+        if n == 0u64 {
+            break
+        }
+        let chunk: [u8] = in_buf.view_of()
+        let pos: u64 = 0u64
+        let broken: bool = false
+        while pos < chunk.len {
+            let step = framer.feed(chunk[pos..chunk.len], mut line_buf)
+            match step {
+                .Line { consumed } => {
+                    let lb: [u8] = line_buf.view_of()
+                    if lb.len > 0u64 {
+                        let wr_ok: bool = try {
+                            bexec.ipc.write_frame(fd, bexec.ipc.KIND_MCP_MSG, lb)?
+                            true
+                        } catch { std.sys.IoError { .. } => false }
+                        if !wr_ok {
+                            broken = true
+                            break
+                        }
+                    }
+                    line_buf.clear()
+                    if consumed == 0u64 { break }
+                    pos += consumed
+                },
+                .TooLong { consumed } => {
+                    line_buf.clear()
+                    if consumed == 0u64 { break }
+                    pos += consumed
+                },
+                .NeedMore => break,
+            }
+        }
+        if broken {
+            break
+        }
+    }
+
+    line_buf.clear()
+    let end_step = framer.finish_into(mut line_buf)
+    match end_step {
+        .Line => {
+            let lb: [u8] = line_buf.view_of()
+            if lb.len > 0u64 {
+                let _wr: bool = try { bexec.ipc.write_frame(fd, bexec.ipc.KIND_MCP_MSG, lb)?; true } catch { std.sys.IoError { .. } => false }
+            }
+        },
+        _ => (),
+    }
+
+    let empty: Vec<u8> = Vec.new<u8>()
+    let _cl: bool = try {
+        bexec.ipc.write_frame(fd, bexec.ipc.KIND_CLOSE_SESSION, empty.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _sd: bool = try {
+        std.sys.Net.shutdown_write(fd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn shim_sock_to_stdout(fd: std.os.Fd) needs { std.sys.Stdio, std.sys.Net } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let frame_res: Result<Option<bexec.ipc.Frame>, std.sys.IoError> = try {
+            Result.Ok { value: bexec.ipc.read_frame(fd, bexec.ipc.MAX_FRAME_BYTES)? }
+        } catch { e => Result.Err { error: e } }
+        let frame: bexec.ipc.Frame = match frame_res {
+            .Ok { value: opt } => match opt {
+                .Some { value: f } => f,
+                .None => break,
+            },
+            .Err { .. } => break,
+        }
+        if frame.kind == bexec.ipc.KIND_MCP_MSG {
+            out.clear()
+            out.push_bytes(frame.payload.view_of())
+            out.push_byte('\n')
+            let wr_ok: bool = try {
+                std.sys.Stdio.write_out_no_sigpipe(out.view_of())?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !wr_ok {
+                break
+            }
+        }
+    }
+}
+
+priv fn run_serve_shim_scoped(fd: std.os.Fd) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Net } {
+    scope {
+        let t_in = fork {
+            shim_stdin_to_sock(fd)
+        }
+        let t_out = fork {
+            shim_sock_to_stdout(fd)
+        }
+        std.tasks.Task.join_ok(move t_in)
+        std.tasks.Task.join_ok(move t_out)
+    }
+}
+
+pub fn run_serve_shim(
+    runtime_dir_override: Option<str>,
+    config_override: Option<str>,
+) -> u8 needs {
+    std.tasks.Tasks, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock,
+    std.sys.Env, std.os.Libc, std.sys.Stdio
+} {
+    let ep_paths: bexec.ipc.EndpointPaths = srv_resolve_endpoint_paths(runtime_dir_override)
+    let conn_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok { value: bexec.ipc.ensure_daemon_and_connect(ep_paths.clone(), config_override, BUILD_ID)? }
+    } catch { e => Result.Err { error: e } }
+    let fd: std.os.Fd = match conn_res {
+        .Ok { value: f } => f,
+        .Err { error: e } => {
+            std.sys.Stdio.eprintln("bexecutor serve: failed to connect to daemon at ${ep_paths.socket_path}: ${e}")
+            return 1u8
+        },
+    }
+
+    run_serve_shim_scoped(fd)
+
+    std.sys.Net.close_quiet(move fd)
+    0u8
+}

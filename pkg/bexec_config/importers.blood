@@ -1,0 +1,996 @@
+// Detection and safe wiring of global AI agent MCP configurations.
+namespace bexec.config
+
+pub struct DetectedAgent {
+    pub id: str,
+    pub display_name: str,
+    pub config_path: str,
+    pub exists: bool,
+    pub already_wired: bool,
+    pub servers_found: Vec<ServerConfig>,
+    pub skipped_notes: Vec<str>,
+}
+
+priv fn imp_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r: Result<bool, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Fs.exists(path)? }
+    } catch {
+        _e => Result.Err { error: std.sys.io(std.sys.IoKind.Other { code: 0 }, path) },
+    }
+    match r {
+        .Ok { value: b } => b,
+        .Err { .. } => false,
+    }
+}
+
+priv fn imp_read_text(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let st_res: Result<std.sys.Stat, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Fs.stat(path)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let st: std.sys.Stat = match st_res {
+        .Ok { value: s } => s,
+        .Err { error } => return Result.Err { error: "cannot stat ${path}: ${error}" },
+    }
+    if st.kind is .Dir {
+        return Result.Err { error: "config path is a directory: ${path}" }
+    }
+    if st.len > MAX_CONFIG_BYTES {
+        return Result.Err { error: "config exceeds 2 MiB: ${path}" }
+    }
+    let rd: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Fs.read(path)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    let bytes: Vec<u8> = match rd {
+        .Ok { value: b } => b,
+        .Err { error } => return Result.Err { error: "cannot read ${path}: ${error}" },
+    }
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Result.Err { error: "config exceeds 2 MiB: ${path}" }
+    }
+    let txt: Result<str, std.Malformed> = try {
+        Result.Ok { value: std.text.from_utf8(bytes)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match txt {
+        .Ok { value: t } => Result.Ok { value: t },
+        .Err { error } => Result.Err { error: "invalid UTF-8 in ${path}: ${error}" },
+    }
+}
+
+priv fn imp_json_parse(raw: str) -> Result<std.json.Value, str> {
+    let vb: [u8] = raw
+    let res: Result<std.json.Value, std.json.Bad> = try {
+        Result.Ok { value: std.json.decode_value_bytes(vb, 64u64)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match res {
+        .Ok { value: v } => Result.Ok { value: v },
+        .Err { error } => Result.Err { error: "invalid JSON: ${error}" },
+    }
+}
+
+priv fn imp_jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        .Object { .. } => {
+            let r: Result<std.json.Value, std.NotFound> = try {
+                Result.Ok { value: v.get(key)? }
+            } catch {
+                _e => Result.Err { error: std.NotFound {} },
+            }
+            match r {
+                .Ok { value: x } => .Some { value: x },
+                .Err { .. } => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn imp_jstr(v: std.json.Value) -> Option<str> {
+    match v {
+        .Str { value } => .Some { value: value.clone() },
+        _ => .None,
+    }
+}
+
+priv fn imp_jbool(v: std.json.Value) -> Option<bool> {
+    match v {
+        .Bool { value } => .Some { value: value },
+        _ => .None,
+    }
+}
+
+priv fn imp_ju64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value: n } => {
+            let r: Result<u64, std.Malformed> = try {
+                let parsed: u64 = std.text.parse_u64(n.text.clone())?
+                Result.Ok { value: parsed }
+            } catch {
+                _e => Result.Err { error: std.Malformed { at: 0u64 } },
+            }
+            match r {
+                .Ok { value: x } => .Some { value: x },
+                .Err { .. } => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn imp_j_contains(v: std.json.Value, needle: str) -> bool {
+    match v {
+        .Str { value } => value.contains(needle),
+        .List { items } => {
+            for i in 0..items.len() {
+                if imp_j_contains(items.get(i).clone(), needle) { return true }
+            }
+            false
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                if imp_j_contains(values.get(i).clone(), needle) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn imp_j_has_placeholder(v: std.json.Value) -> bool {
+    imp_j_contains(v.clone(), "$${input:") || imp_j_contains(v, "$${workspaceFolder")
+}
+
+priv fn imp_j_str_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                match imp_jstr(items.get(i).clone()) {
+                    .Some { value: s } => out.push(s),
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn imp_j_str_pairs(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                match imp_jstr(values.get(i).clone()) {
+                    .Some { value: sv } => out.push((keys.get(i).clone(), sv)),
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn imp_default_server(slug: str) -> ServerConfig {
+    ServerConfig {
+        slug: slug.clone(),
+        transport: .Stdio,
+        command: "",
+        args: Vec.new<str>(),
+        cwd: "",
+        env: Vec.new<(str, str)>(),
+        url: "",
+        headers: Vec.new<(str, str)>(),
+        oauth: .None,
+        disabled: false,
+        timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
+        startup_timeout_ms: DEFAULT_STARTUP_TIMEOUT_MS,
+        protocol: .Auto,
+        allow_http: false,
+        allow_private_ips: false,
+        pin_schemas: false,
+        enabled_tools: Vec.new<str>(),
+        disabled_tools: Vec.new<str>(),
+    }
+}
+
+priv fn imp_server_from_json(slug: str, v: std.json.Value, style_opencode: bool, style_zed: bool) -> ServerConfig {
+    let mut_cfg: ServerConfig = imp_default_server(slug)
+    let mut_cmd: str = ""
+    let mut_args: Vec<str> = Vec.new<str>()
+    let mut_env: Vec<(str, str)> = Vec.new<(str, str)>()
+    if style_zed {
+        match imp_jget(v.clone(), "command") {
+            .Some { value: cv } => match imp_jstr(cv.clone()) {
+                .Some { value: cs } => mut_cmd = cs,
+                .None => {
+                    if imp_jstr(cv.clone()) is .None {
+                        match imp_jget(cv.clone(), "path") {
+                            .Some { value: pv } => match imp_jstr(pv.clone()) { .Some { value: ps } => mut_cmd = ps, .None => () },
+                            .None => (),
+                        }
+                        match imp_jget(cv.clone(), "args") {
+                            .Some { value: av } => mut_args = imp_j_str_list(av),
+                            .None => (),
+                        }
+                        match imp_jget(cv.clone(), "env") {
+                            .Some { value: ev } => mut_env = imp_j_str_pairs(ev),
+                            .None => (),
+                        }
+                    }
+                },
+            },
+            .None => (),
+        }
+        if mut_args.len() == 0u64 {
+            match imp_jget(v.clone(), "args") {
+                .Some { value: av } => mut_args = imp_j_str_list(av),
+                .None => (),
+            }
+        }
+        if mut_env.len() == 0u64 {
+            match imp_jget(v.clone(), "env") {
+                .Some { value: ev } => mut_env = imp_j_str_pairs(ev),
+                .None => (),
+            }
+        }
+    } else if style_opencode {
+        match imp_jget(v.clone(), "command") {
+            .Some { value: cv } => {
+                match imp_jstr(cv.clone()) {
+                    .Some { value: cs } => mut_cmd = cs,
+                    .None => {
+                        let items: Vec<str> = imp_j_str_list(cv.clone())
+                        if items.len() > 0u64 {
+                            mut_cmd = items[0].clone()
+                            for i in 1..items.len() {
+                                mut_args.push(items[i].clone())
+                            }
+                        }
+                    },
+                }
+            },
+            .None => (),
+        }
+        if mut_args.len() == 0u64 {
+            match imp_jget(v.clone(), "args") {
+                .Some { value: av } => mut_args = imp_j_str_list(av),
+                .None => (),
+            }
+        }
+        match imp_jget(v.clone(), "env") {
+            .Some { value: ev } => mut_env = imp_j_str_pairs(ev),
+            .None => match imp_jget(v.clone(), "environment") {
+                .Some { value: ev } => mut_env = imp_j_str_pairs(ev),
+                .None => (),
+            },
+        }
+    } else {
+        match imp_jget(v.clone(), "command") {
+            .Some { value: cv } => match imp_jstr(cv) { .Some { value: cs } => mut_cmd = cs, .None => () },
+            .None => (),
+        }
+        match imp_jget(v.clone(), "args") {
+            .Some { value: av } => mut_args = imp_j_str_list(av),
+            .None => (),
+        }
+        match imp_jget(v.clone(), "env") {
+            .Some { value: ev } => mut_env = imp_j_str_pairs(ev),
+            .None => (),
+        }
+    }
+    mut_cfg.command = mut_cmd
+    mut_cfg.args = mut_args
+    mut_cfg.env = mut_env
+    match imp_jget(v.clone(), "cwd") {
+        .Some { value: cv } => match imp_jstr(cv) { .Some { value: cs } => mut_cfg.cwd = cs, .None => () },
+        .None => (),
+    }
+    let mut_url: str = ""
+    match imp_jget(v.clone(), "url") {
+        .Some { value: uv } => match imp_jstr(uv) { .Some { value: us } => mut_url = us, .None => () },
+        .None => match imp_jget(v.clone(), "serverUrl") {
+            .Some { value: uv } => match imp_jstr(uv) { .Some { value: us } => mut_url = us, .None => () },
+            .None => (),
+        },
+    }
+    mut_cfg.url = mut_url
+    match imp_jget(v.clone(), "headers") {
+        .Some { value: hv } => mut_cfg.headers = imp_j_str_pairs(hv),
+        .None => (),
+    }
+    let mut_type: str = ""
+    match imp_jget(v.clone(), "type") {
+        .Some { value: tv } => match imp_jstr(tv) { .Some { value: ts } => mut_type = std.text.lower(ts), .None => () },
+        .None => match imp_jget(v.clone(), "transport") {
+            .Some { value: tv } => match imp_jstr(tv) { .Some { value: ts } => mut_type = std.text.lower(ts), .None => () },
+            .None => (),
+        },
+    }
+    if mut_type == "http" || mut_type == "streamable-http" || mut_type == "remote" {
+        mut_cfg.transport = .Http
+    } else if mut_type == "sse" {
+        mut_cfg.transport = .Sse
+    } else if mut_type == "stdio" || mut_type == "local" || mut_type.len == 0u64 {
+        if mut_cfg.url.len > 0u64 && mut_cfg.command.len() == 0u64 {
+            mut_cfg.transport = .Http
+        } else {
+            mut_cfg.transport = .Stdio
+        }
+    }
+    match imp_jget(v.clone(), "disabled") {
+        .Some { value: dv } => match imp_jbool(dv) { .Some { value: db } => mut_cfg.disabled = db, .None => () },
+        .None => (),
+    }
+    match imp_jget(v.clone(), "enabled") {
+        .Some { value: ev } => match imp_jbool(ev) { .Some { value: eb } => if !eb { mut_cfg.disabled = true }, .None => () },
+        .None => (),
+    }
+    match imp_jget(v.clone(), "timeout_ms") {
+        .Some { value: tv } => match imp_ju64(tv) { .Some { value: t } => mut_cfg.timeout_ms = t, .None => () },
+        .None => (),
+    }
+    mut_cfg
+}
+
+priv fn imp_pick_path(candidates: Vec<str>) -> str needs { std.sys.Fs } {
+    for i in 0..candidates.len() {
+        if imp_fs_exists(candidates[i].clone()) {
+            return candidates[i].clone()
+        }
+    }
+    if candidates.len() > 0u64 {
+        return candidates[0].clone()
+    }
+    ""
+}
+
+priv fn imp_detect_json_agent(id: str, display: str, path: str, container_key: str, style_opencode: bool, style_zed: bool) -> DetectedAgent needs { std.sys.Fs } {
+    let exists: bool = imp_fs_exists(path.clone())
+    let servers: Vec<ServerConfig> = Vec.new<ServerConfig>()
+    let notes: Vec<str> = Vec.new<str>()
+    let already: bool = false
+    if exists {
+        let txt_res: Result<str, str> = imp_read_text(path.clone())
+        match txt_res {
+            .Ok { value: txt } => {
+                if txt.trim().len > 0u64 {
+                    match imp_json_parse(txt) {
+                        .Ok { value: root } => {
+                            let mut_container: Option<std.json.Value> = imp_jget(root.clone(), container_key.clone())
+                            match mut_container {
+                                .None => {
+                                    // Agent configs may use alternate container names.
+                                    if imp_jget(root.clone(), "servers") is .Some { value: _ } {
+                                        mut_container = imp_jget(root.clone(), "servers")
+                                    } else if imp_jget(root.clone(), "mcpServers") is .Some { value: _ } {
+                                        mut_container = imp_jget(root.clone(), "mcpServers")
+                                    } else if imp_jget(root.clone(), "mcp") is .Some { value: _ } {
+                                        mut_container = imp_jget(root.clone(), "mcp")
+                                    }
+                                },
+                                .Some { .. } => (),
+                            }
+                            match mut_container {
+                                .Some { value: cont } => match cont {
+                                    .Object { keys, values } => {
+                                        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+                                        for i in 0..n {
+                                            let slug: str = keys.get(i).clone()
+                                            let entry: std.json.Value = values.get(i).clone()
+                                            if imp_j_contains(entry.clone(), "bexecutor") {
+                                                already = true
+                                                let note: str = "server ${slug}: already invokes bexecutor"
+                                                notes.push(note)
+                                                continue
+                                            }
+                                            if imp_j_has_placeholder(entry.clone()) {
+                                                let note: str = "server ${slug}: skipped unresolved placeholder"
+                                                notes.push(note)
+                                                continue
+                                            }
+                                            if !bexec.proto.is_valid_slug(slug.clone()) {
+                                                let note: str = "server ${slug}: skipped invalid slug"
+                                                notes.push(note)
+                                                continue
+                                            }
+                                            servers.push(imp_server_from_json(slug, entry, style_opencode, style_zed))
+                                        }
+                                    },
+                                    _ => (),
+                                },
+                                .None => (),
+                            }
+                        },
+                        .Err { error } => {
+                            let note: str = "parse error: ${error}"
+                            notes.push(note)
+                        },
+                    }
+                }
+            },
+            .Err { error } => {
+                let note: str = "read error: ${error}"
+                notes.push(note)
+            },
+        }
+    }
+    DetectedAgent {
+        id: id.clone(),
+        display_name: display.clone(),
+        config_path: path.clone(),
+        exists: exists,
+        already_wired: already,
+        servers_found: servers,
+        skipped_notes: notes,
+    }
+}
+
+priv fn imp_tvl_contains(v: toml.Value, needle: str) -> bool {
+    match v {
+        .Str { v: s } => s.contains(needle),
+        .Array { items } => {
+            for i in 0..items.len() {
+                if imp_tvl_contains(items[i].clone(), needle) { return true }
+            }
+            false
+        },
+        .Table { entries } => {
+            for i in 0..entries.len() {
+                if imp_tvl_contains(entries[i].value.clone(), needle) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn imp_toml_str_list(v: toml.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match v {
+        .Array { items } => {
+            for i in 0..items.len() {
+                match items[i] {
+                    .Str { v: s } => out.push(s.clone()),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn imp_toml_str_pairs(v: toml.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    match v {
+        .Table { entries } => {
+            for i in 0..entries.len() {
+                match entries[i].value {
+                    .Str { v: s } => out.push((entries[i].key.clone(), s.clone())),
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn imp_toml_server(slug: str, v: toml.Value) -> ServerConfig {
+    let cfg: ServerConfig = imp_default_server(slug)
+    match toml.Value.get_str(v.clone(), "command") {
+        .Some { value: s } => cfg.command = s,
+        .None => (),
+    }
+    match toml.Value.get(v.clone(), "args") {
+        .Some { value: av } => cfg.args = imp_toml_str_list(av),
+        .None => (),
+    }
+    match toml.Value.get(v.clone(), "env") {
+        .Some { value: ev } => cfg.env = imp_toml_str_pairs(ev),
+        .None => (),
+    }
+    match toml.Value.get_str(v.clone(), "url") {
+        .Some { value: u } => {
+            cfg.url = u
+            if cfg.command.len == 0u64 { cfg.transport = .Http }
+        },
+        .None => (),
+    }
+    match toml.Value.get_str(v.clone(), "cwd") {
+        .Some { value: c } => cfg.cwd = c,
+        .None => (),
+    }
+    match toml.Value.get_str(v.clone(), "type") {
+        .Some { value: t } => {
+            let lt: str = std.text.lower(t)
+            if lt == "http" || lt == "streamable-http" { cfg.transport = .Http }
+            else if lt == "sse" { cfg.transport = .Sse }
+        },
+        .None => (),
+    }
+    cfg
+}
+
+priv fn imp_detect_codex(home: str) -> DetectedAgent needs { std.sys.Fs } {
+    let path: str = std.path.join(home, ".codex/config.toml")
+    let exists: bool = imp_fs_exists(path.clone())
+    let servers: Vec<ServerConfig> = Vec.new<ServerConfig>()
+    let notes: Vec<str> = Vec.new<str>()
+    let already: bool = false
+    if exists {
+        match imp_read_text(path.clone()) {
+            .Ok { value: txt } => {
+                if txt.trim().len > 0u64 {
+                    let pr: Result<toml.Value, toml.Error> = try {
+                        Result.Ok { value: toml.parse(txt)? }
+                    } catch {
+                        e => Result.Err { error: e },
+                    }
+                    match pr {
+                        .Ok { value: root } => match toml.Value.get(root.clone(), "mcp_servers") {
+                            .Some { value: table } => match table {
+                                .Table { entries } => {
+                                    for i in 0..entries.len() {
+                                        let slug: str = entries[i].key.clone()
+                                        let val: toml.Value = entries[i].value.clone()
+                                        if imp_tvl_contains(val.clone(), "bexecutor") {
+                                            already = true
+                                            let note: str = "server ${slug}: already invokes bexecutor"
+                                            notes.push(note)
+                                            continue
+                                        }
+                                        if imp_tvl_contains(val.clone(), "$${input:") || imp_tvl_contains(val.clone(), "$${workspaceFolder") {
+                                            let note: str = "server ${slug}: skipped unresolved placeholder"
+                                            notes.push(note)
+                                            continue
+                                        }
+                                        if !bexec.proto.is_valid_slug(slug.clone()) {
+                                            let note: str = "server ${slug}: skipped invalid slug"
+                                            notes.push(note)
+                                            continue
+                                        }
+                                        servers.push(imp_toml_server(slug, val))
+                                    }
+                                },
+                                _ => (),
+                            },
+                            .None => (),
+                        },
+                        .Err { error } => {
+                            let note: str = "parse error: ${error}"
+                            notes.push(note)
+                        },
+                    }
+                }
+            },
+            .Err { error } => {
+                let note: str = "read error: ${error}"
+                notes.push(note)
+            },
+        }
+    }
+    DetectedAgent {
+        id: "codex",
+        display_name: "Codex",
+        config_path: path.clone(),
+        exists: exists,
+        already_wired: already,
+        servers_found: servers,
+        skipped_notes: notes,
+    }
+}
+
+/// Detects supported global agent configurations inside an explicit home directory.
+pub fn detect_global_agents_in_home(home: str) -> Vec<DetectedAgent> needs { std.sys.Fs } {
+    let out: Vec<DetectedAgent> = Vec.new<DetectedAgent>()
+    let h: str = if home.len == 0u64 { "/" } else { home.clone() }
+
+    let claude_code_path: str = std.path.join(h, ".claude.json")
+    out.push(imp_detect_json_agent("claude-code", "Claude Code", claude_code_path, "mcpServers", false, false))
+
+    let cd_linux: str = std.path.join(h, ".config/Claude/claude_desktop_config.json")
+    let cd_mac: str = std.path.join(h, "Library/Application Support/Claude/claude_desktop_config.json")
+    let cd_cands: Vec<str> = Vec.with_capacity<str>(2u64)
+    cd_cands.push(cd_linux)
+    cd_cands.push(cd_mac)
+    let claude_desktop_path: str = imp_pick_path(cd_cands)
+    out.push(imp_detect_json_agent("claude-desktop", "Claude Desktop", claude_desktop_path, "mcpServers", false, false))
+
+    out.push(imp_detect_codex(h))
+
+    let cursor_path: str = std.path.join(h, ".cursor/mcp.json")
+    out.push(imp_detect_json_agent("cursor", "Cursor", cursor_path, "mcpServers", false, false))
+
+    let copilot_path: str = std.path.join(h, ".copilot/mcp-config.json")
+    let vscode_path: str = std.path.join(h, ".config/Code/User/mcp.json")
+    let vscode_cands: Vec<str> = Vec.with_capacity<str>(2u64)
+    vscode_cands.push(copilot_path)
+    vscode_cands.push(vscode_path)
+    let vscode_path_pick: str = imp_pick_path(vscode_cands)
+    out.push(imp_detect_json_agent("vscode", "VS Code", vscode_path_pick, "mcpServers", false, false))
+
+    let windsurf_a: str = std.path.join(h, ".config/devin/mcp_config.json")
+    let windsurf_b: str = std.path.join(h, ".codeium/windsurf/mcp_config.json")
+    let windsurf_cands: Vec<str> = Vec.with_capacity<str>(2u64)
+    windsurf_cands.push(windsurf_a)
+    windsurf_cands.push(windsurf_b)
+    let windsurf_path: str = imp_pick_path(windsurf_cands)
+    out.push(imp_detect_json_agent("windsurf", "Windsurf", windsurf_path, "mcpServers", false, false))
+
+    let zed_path: str = std.path.join(h, ".config/zed/settings.json")
+    out.push(imp_detect_json_agent("zed", "Zed", zed_path, "context_servers", false, true))
+
+    let opencode_path: str = std.path.join(h, ".config/opencode/opencode.json")
+    out.push(imp_detect_json_agent("opencode", "OpenCode", opencode_path, "mcp", true, false))
+
+    let cline_path: str = std.path.join(h, ".cline/data/settings/cline_mcp_settings.json")
+    out.push(imp_detect_json_agent("cline", "Cline", cline_path, "mcpServers", false, false))
+    out
+}
+
+/// Detects global agent configurations under the current user's home directory.
+pub fn detect_global_agents() -> Vec<DetectedAgent> needs { std.sys.Fs, std.sys.Env } {
+    let home: str = std.sys.Env.var("HOME") ?? "/"
+    let h: str = if home.starts_with("/") { home } else { "/" }
+    detect_global_agents_in_home(h)
+}
+
+// ── Config writing helpers ─────────────────────────────────────────────────────────────────
+
+priv fn imp_json_escape_into(mut out: std.bytes.Bytes, text: str) {
+    std.json.push_str(mut out, text)
+}
+
+priv fn imp_render_json(mut out: std.bytes.Bytes, v: std.json.Value, indent: u64) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value: b } => if b { out.push_str("true") } else { out.push_str("false") },
+        .Number { value: n } => out.push_str(n.text.clone()),
+        .Str { value: s } => imp_json_escape_into(mut out, s.clone()),
+        .List { items } => {
+            if items.len() == 0u64 {
+                out.push_str("[]")
+                return
+            }
+            out.push_str("[\n")
+            for i in 0..items.len() {
+                for _j in 0..indent + 2u64 { out.push_byte(' ') }
+                imp_render_json(mut out, items.get(i).clone(), indent + 2u64)
+                if i + 1u64 < items.len() { out.push_byte(',') }
+                out.push_byte('\n')
+            }
+            for _j in 0..indent { out.push_byte(' ') }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            if n == 0u64 {
+                out.push_str("{}")
+                return
+            }
+            out.push_str("{\n")
+            for i in 0..n {
+                for _j in 0..indent + 2u64 { out.push_byte(' ') }
+                imp_json_escape_into(mut out, keys.get(i).clone())
+                out.push_str(": ")
+                imp_render_json(mut out, values.get(i).clone(), indent + 2u64)
+                if i + 1u64 < n { out.push_byte(',') }
+                out.push_byte('\n')
+            }
+            for _j in 0..indent { out.push_byte(' ') }
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn imp_render_json_text(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    imp_render_json(mut out, v, 0u64)
+    out.push_byte('\n')
+    out.into_str_lossy()
+}
+
+priv fn imp_json_make_entry(agent_id: str, bexecutor_abs_path: str) -> std.json.Value {
+    let keys: buf<str> = std.buf.new<str>()
+    let vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    if agent_id == "zed" {
+        let ckeys: buf<str> = std.buf.new<str>()
+        let cvals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        ckeys.push("path")
+        cvals.push(.Str { value: bexecutor_abs_path.clone() })
+        let akeys: buf<str> = std.buf.new<str>()
+        akeys.push("args")
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        items.push(.Str { value: "serve" })
+        cvals.push(.List { items: items })
+        let ekeys: buf<str> = std.buf.new<str>()
+        ckeys.push("env")
+        cvals.push(.Object { keys: ekeys, values: std.buf.new<std.json.Value>() })
+        keys.push("command")
+        vals.push(.Object { keys: ckeys, values: cvals })
+        return .Object { keys: keys, values: vals }
+    }
+    if agent_id == "opencode" {
+        keys.push("type")
+        vals.push(.Str { value: "local" })
+        keys.push("command")
+        let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        items.push(.Str { value: bexecutor_abs_path.clone() })
+        items.push(.Str { value: "serve" })
+        vals.push(.List { items: items })
+        keys.push("enabled")
+        vals.push(.Bool { value: true })
+        return .Object { keys: keys, values: vals }
+    }
+    keys.push("command")
+    vals.push(.Str { value: bexecutor_abs_path.clone() })
+    keys.push("args")
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    items.push(.Str { value: "serve" })
+    vals.push(.List { items: items })
+    .Object { keys: keys, values: vals }
+}
+
+priv fn imp_json_set_container(root: std.json.Value, container_key: str, entry_name: str, entry: std.json.Value) -> Result<std.json.Value, str> {
+    match root {
+        .Object { keys, values } => {
+            let new_keys: buf<str> = std.buf.new<str>()
+            let new_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let found: bool = false
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                let v: std.json.Value = values.get(i).clone()
+                if k == container_key {
+                    found = true
+                    match v {
+                        .Object { keys: ck, values: cv } => {
+                            let ckeys: buf<str> = std.buf.new<str>()
+                            let cvals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                            let cn: u64 = std.num.min<u64>(ck.len(), cv.len())
+                            let replaced: bool = false
+                            for j in 0..cn {
+                                if ck.get(j) == entry_name {
+                                    ckeys.push(entry_name.clone())
+                                    cvals.push(entry.clone())
+                                    replaced = true
+                                } else {
+                                    ckeys.push(ck.get(j).clone())
+                                    cvals.push(cv.get(j).clone())
+                                }
+                            }
+                            if !replaced {
+                                ckeys.push(entry_name.clone())
+                                cvals.push(entry.clone())
+                            }
+                            new_keys.push(k.clone())
+                            new_vals.push(.Object { keys: ckeys, values: cvals })
+                        },
+                        _ => return Result.Err { error: "container ${container_key} is not a JSON object" },
+                    }
+                } else {
+                    new_keys.push(k.clone())
+                    new_vals.push(v)
+                }
+            }
+            if !found {
+                let ckeys: buf<str> = std.buf.new<str>()
+                let cvals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                ckeys.push(entry_name.clone())
+                cvals.push(entry.clone())
+                new_keys.push(container_key.clone())
+                new_vals.push(.Object { keys: ckeys, values: cvals })
+            }
+            Result.Ok { value: .Object { keys: new_keys, values: new_vals } }
+        },
+        _ => Result.Err { error: "agent configuration root is not a JSON object" },
+    }
+}
+
+priv fn imp_parent_path(path: str) -> str {
+    let b: [u8] = path
+    let n: u64 = b.len
+    if n == 0u64 { return "" }
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' {
+            if i == 0u64 { return "/" }
+            return std.text.from_utf8_slice(b[0..i]) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn imp_ensure_private_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b: [u8] = dir
+    if b.len == 0u64 { return }
+    let i: u64 = 1u64
+    while i <= b.len {
+        if i == b.len || b[i] == '/' {
+            let prefix: str = std.text.from_utf8_slice(b[0..i]) ?? ""
+            if prefix.len > 0u64 && prefix != "/" {
+                if !imp_fs_exists(prefix.clone()) {
+                    let cr: Result<(), std.sys.IoError> = try {
+                        std.sys.Fs.create_dir_mode(prefix.clone(), 448u32)?
+                        Result.Ok { value: () }
+                    } catch {
+                        e => Result.Err { error: e },
+                    }
+                    match cr {
+                        .Ok { .. } => (),
+                        .Err { error } => {
+                            if error.kind is .Exists {
+                                let st: std.sys.Stat = std.sys.Fs.stat(prefix.clone())?
+                                if !(st.kind is .Dir) { fail std.sys.io(std.sys.IoKind.NotDir, prefix.clone()) }
+                            } else {
+                                fail error
+                            }
+                        },
+                    }
+                } else {
+                    let st: std.sys.Stat = std.sys.Fs.stat(prefix.clone())?
+                    if !(st.kind is .Dir) { fail std.sys.io(std.sys.IoKind.NotDir, prefix.clone()) }
+                }
+            }
+            if i == b.len { break }
+        }
+        i += 1u64
+    }
+}
+
+priv fn imp_atomic_write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent: str = imp_parent_path(path.clone())
+    if parent.len > 0u64 { imp_ensure_private_dir(parent)? }
+    let af: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 384u32)?
+    let wr: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(af, text)?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match wr {
+        .Ok { .. } => (),
+        .Err { error } => {
+            std.sys.AtomicFile.abort(move af)
+            fail error
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?
+    // Readback verification.
+    let got: Vec<u8> = std.sys.Fs.read(path.clone())?
+    let want: [u8] = text
+    let gv: [u8] = got.view_of()
+    if !(std.bytes.cmp(gv, want) is .Equal) {
+        fail std.sys.io(std.sys.IoKind.Invalid, path.clone())
+    }
+}
+
+priv fn imp_is_codex_id(agent_id: str) -> bool {
+    agent_id == "codex"
+}
+
+priv fn imp_container_for(agent_id: str, root: std.json.Value) -> str {
+    if agent_id == "zed" { return "context_servers" }
+    if agent_id == "opencode" { return "mcp" }
+    if imp_jget(root.clone(), "servers") is .Some { value: _ } && imp_jget(root.clone(), "mcpServers") is .None {
+        return "servers"
+    }
+    "mcpServers"
+}
+
+priv fn imp_known_json_agent(agent_id: str) -> bool {
+    agent_id == "claude-code" || agent_id == "claude-desktop" || agent_id == "cursor"
+        || agent_id == "vscode" || agent_id == "copilot" || agent_id == "windsurf"
+        || agent_id == "devin" || agent_id == "zed" || agent_id == "opencode"
+        || agent_id == "cline"
+}
+
+/// Wires `bexecutor_abs_path` as an MCP server into a detected agent configuration.
+/// Creates a 0600 backup before atomic replacement, preserves foreign keys/comments,
+/// and supports dry-run previews without touching disk.
+pub fn wire_agent_config(agent_id: str, config_path: str, bexecutor_abs_path: str, backups_dir: str, dry_run: bool) -> Result<str, str> needs { std.sys.Fs } {
+    let known: bool = imp_is_codex_id(agent_id) || imp_known_json_agent(agent_id)
+    if !known {
+        let msg: str = "unsupported agent id: ${agent_id}"
+        return Result.Err { error: msg }
+    }
+    let exists: bool = imp_fs_exists(config_path.clone())
+    let original: str = ""
+    if exists {
+        match imp_read_text(config_path.clone()) {
+            .Ok { value: t } => original = t,
+            .Err { error } => return Result.Err { error: error },
+        }
+    }
+
+    let new_text: str = ""
+    if imp_is_codex_id(agent_id) {
+        let base: str = original.clone()
+        let cmd_raw: str = toml.format_toml_string(bexecutor_abs_path.clone())
+        let arr_raw: str = "["
+        arr_raw.push(toml.format_toml_string("serve"))
+        arr_raw.push("]")
+        let r1: Result<str, toml.EditError> = try {
+            Result.Ok { value: toml.set_value(base, "mcp_servers.bexecutor.command", cmd_raw)? }
+        } catch {
+            e => Result.Err { error: e },
+        }
+        let t1: str = match r1 {
+            .Ok { value: t } => t,
+            .Err { error } => return Result.Err { error: "TOML edit failed: ${error}" },
+        }
+        let r2: Result<str, toml.EditError> = try {
+            Result.Ok { value: toml.set_value(t1, "mcp_servers.bexecutor.args", arr_raw)? }
+        } catch {
+            e => Result.Err { error: e },
+        }
+        match r2 {
+            .Ok { value: t } => new_text = t,
+            .Err { error } => return Result.Err { error: "TOML edit failed: ${error}" },
+        }
+    } else {
+        let root: std.json.Value = if exists && original.trim().len > 0u64 {
+            match imp_json_parse(original.clone()) {
+                .Ok { value: v } => v,
+                .Err { error } => return Result.Err { error: error },
+            }
+        } else {
+            .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        }
+        let container_key: str = imp_container_for(agent_id.clone(), root.clone())
+        let entry: std.json.Value = imp_json_make_entry(agent_id.clone(), bexecutor_abs_path.clone())
+        let updated: Result<std.json.Value, str> = imp_json_set_container(root, container_key, "bexecutor", entry)
+        let new_root: std.json.Value = match updated {
+            .Ok { value: v } => v,
+            .Err { error } => return Result.Err { error: error },
+        }
+        new_text = imp_render_json_text(new_root)
+    }
+
+    if dry_run {
+        return Result.Ok { value: new_text }
+    }
+
+    if exists {
+        let bdir: str = backups_dir.clone()
+        if bdir.len == 0u64 {
+            let cp: str = std.path.join(imp_parent_path(config_path.clone()), "backups")
+            let _ = cp
+        }
+        let br: Result<(), std.sys.IoError> = try {
+            imp_ensure_private_dir(bdir.clone())?
+            let backup_path: str = std.path.join(bdir.clone(), "${agent_id}.bak")
+            imp_atomic_write(backup_path, original.clone())?
+            Result.Ok { value: () }
+        } catch {
+            e => Result.Err { error: e },
+        }
+        match br {
+            .Ok { .. } => (),
+            .Err { error } => return Result.Err { error: "backup failed: ${error}" },
+        }
+    }
+    let wr: Result<(), std.sys.IoError> = try {
+        imp_atomic_write(config_path.clone(), new_text.clone())?
+        Result.Ok { value: () }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match wr {
+        .Ok { .. } => Result.Ok { value: "wired ${agent_id} -> ${config_path}" },
+        .Err { error } => Result.Err { error: "write failed: ${error}" },
+    }
+}

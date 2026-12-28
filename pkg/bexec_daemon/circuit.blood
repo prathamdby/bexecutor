@@ -1,0 +1,509 @@
+// Per-upstream circuit breaker, crash-loop quarantine, and persisted state/schema pins.
+namespace bexec.daemon
+
+pub const CRASH_WINDOW_MS: u64 = 60_000u64
+pub const CRASH_QUARANTINE_THRESHOLD: u64 = 5u64
+pub const INIT_FAILURE_QUARANTINE_THRESHOLD: u64 = 3u64
+pub const READY_RESET_MS: u64 = 60_000u64
+pub const BACKOFF_LADDER_MS: [u64; 8] = [
+    1_000u64,
+    2_000u64,
+    4_000u64,
+    8_000u64,
+    16_000u64,
+    32_000u64,
+    60_000u64,
+    300_000u64,
+]
+
+@derive(Copy, Eq, Show)
+pub enum ServerState {
+    Disabled,
+    NeedsAuth,
+    NeedsScope,
+    Starting,
+    Ready,
+    Degraded,
+    Cooldown,
+    HalfOpen,
+    Quarantined,
+}
+
+pub fn ServerState.to_str(s: ServerState) -> str {
+    match s {
+        ServerState.Disabled => "disabled",
+        ServerState.NeedsAuth => "needs_auth",
+        ServerState.NeedsScope => "needs_scope",
+        ServerState.Starting => "starting",
+        ServerState.Ready => "ready",
+        ServerState.Degraded => "degraded",
+        ServerState.Cooldown => "cooldown",
+        ServerState.HalfOpen => "half_open",
+        ServerState.Quarantined => "quarantined",
+    }
+}
+
+pub fn ServerState.from_str(text: str) -> Option<ServerState> {
+    match text {
+        "disabled" => Option.Some { value: ServerState.Disabled },
+        "needs_auth" => Option.Some { value: ServerState.NeedsAuth },
+        "needs_scope" => Option.Some { value: ServerState.NeedsScope },
+        "starting" => Option.Some { value: ServerState.Starting },
+        "ready" => Option.Some { value: ServerState.Ready },
+        "degraded" => Option.Some { value: ServerState.Degraded },
+        "cooldown" => Option.Some { value: ServerState.Cooldown },
+        "half_open" => Option.Some { value: ServerState.HalfOpen },
+        "quarantined" => Option.Some { value: ServerState.Quarantined },
+        _ => Option.None {},
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FailureClass {
+    Transport,
+    Exit,
+    Timeout,
+    Http5xx,
+    RateLimited429,
+    Auth401,
+    InsufficientScope403,
+    InvalidParams,
+    ToolError,
+    ProtocolError,
+    Ignored,
+}
+
+pub fn classify_http_status(status: u16, www_authenticate: str) -> FailureClass {
+    if status == 401u16 { return FailureClass.Auth401 }
+    if status == 403u16 {
+        if www_authenticate.contains("insufficient_scope") || www_authenticate.contains("scope") {
+            FailureClass.InsufficientScope403
+        } else {
+            FailureClass.InsufficientScope403
+        }
+    } else if status == 429u16 {
+        FailureClass.RateLimited429
+    } else if status >= 500u16 && status <= 599u16 {
+        FailureClass.Http5xx
+    } else if status >= 200u16 && status <= 299u16 {
+        FailureClass.Ignored
+    } else {
+        FailureClass.ProtocolError
+    }
+}
+
+pub fn classify_jsonrpc_error(code: i64, is_error: bool) -> FailureClass {
+    if code == -32602i64 || is_error {
+        return FailureClass.ToolError
+    }
+    if code == -32020i64 {
+        FailureClass.ProtocolError
+    } else if code == -32001i64 {
+        FailureClass.Timeout
+    } else if code == -32601i64 {
+        FailureClass.Ignored
+    } else {
+        FailureClass.ProtocolError
+    }
+}
+
+pub fn FailureClass.trips(c: FailureClass) -> bool {
+    match c {
+        FailureClass.Transport => true,
+        FailureClass.Exit => true,
+        FailureClass.Timeout => true,
+        FailureClass.Http5xx => true,
+        FailureClass.RateLimited429 => true,
+        FailureClass.ProtocolError => true,
+        FailureClass.Auth401 => false,
+        FailureClass.InsufficientScope403 => false,
+        FailureClass.InvalidParams => false,
+        FailureClass.ToolError => false,
+        FailureClass.Ignored => false,
+    }
+}
+
+pub fn FailureClass.target_state(c: FailureClass) -> ServerState {
+    match c {
+        FailureClass.Auth401 => ServerState.NeedsAuth,
+        FailureClass.InsufficientScope403 => ServerState.NeedsScope,
+        _ => ServerState.Cooldown,
+    }
+}
+
+pub fn backoff_delay_ms(level: u64, seed: u64) -> u64 {
+    let idx: u64 = if level >= 8u64 { 7u64 } else { level }
+    let base: u64 = BACKOFF_LADDER_MS[idx]
+    let jitter: u64 = (seed.wrapping_mul(2_654_435_761u64) + 17u64) % 251u64
+    base + jitter
+}
+
+pub fn deterministic_jitter(seed: u64) -> u64 {
+    (seed.wrapping_mul(2_654_435_761u64) + 17u64) % 251u64
+}
+
+pub struct QuarantineInfo {
+    pub reason: str,
+    pub last_exit: i64,
+    pub stderr_tail: str,
+    pub quarantined_at_ms: u64,
+    pub fingerprint: str,
+}
+
+@derive(Eq, Show)
+pub struct SchemaPin {
+    pub server: str,
+    pub tool_name: str,
+    pub hash: str,
+}
+
+pub struct PersistedCircuitState {
+    pub state: ServerState,
+    pub quarantine: Option<QuarantineInfo>,
+    pub schema_pins: Vec<SchemaPin>,
+}
+
+pub struct CircuitBreaker {
+    pub state: ServerState,
+    pub crashes: Vec<u64>,
+    pub consecutive_init_failures: u64,
+    pub backoff_level: u64,
+    pub next_retry_ms: u64,
+    pub ready_since_ms: Option<u64>,
+    pub quarantine: Option<QuarantineInfo>,
+    pub jitter_seed: u64,
+}
+
+pub fn CircuitBreaker.new() -> CircuitBreaker {
+    CircuitBreaker {
+        state: ServerState.Starting,
+        crashes: Vec.new<u64>(),
+        consecutive_init_failures: 0u64,
+        backoff_level: 0u64,
+        next_retry_ms: 0u64,
+        ready_since_ms: Option.None {},
+        quarantine: Option.None {},
+        jitter_seed: 1u64,
+    }
+}
+
+pub fn CircuitBreaker.with_seed(seed: u64) -> CircuitBreaker {
+    let b: CircuitBreaker = CircuitBreaker.new()
+    b.jitter_seed = seed
+    b
+}
+
+priv fn cb_prune(crashes: Vec<u64>, now_ms: u64) -> Vec<u64> {
+    let kept: Vec<u64> = Vec.with_capacity<u64>(crashes.len())
+    let cutoff: u64 = if now_ms > CRASH_WINDOW_MS { now_ms - CRASH_WINDOW_MS } else { 0u64 }
+    for i in 0..crashes.len() {
+        if crashes[i] > cutoff { kept.push(crashes[i]) }
+    }
+    kept
+}
+
+pub fn CircuitBreaker.tick(mut b: CircuitBreaker, now_ms: u64) {
+    b.crashes = cb_prune(b.crashes, now_ms)
+    if b.state is ServerState.Ready {
+        match b.ready_since_ms {
+            .Some { value: since } => {
+                if now_ms >= since && now_ms - since >= READY_RESET_MS {
+                    b.backoff_level = 0u64
+                    b.next_retry_ms = 0u64
+                    b.consecutive_init_failures = 0u64
+                    b.crashes.clear()
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+pub fn CircuitBreaker.mark_disabled(mut b: CircuitBreaker) {
+    b.state = ServerState.Disabled
+    b.ready_since_ms = Option.None {}
+}
+
+pub fn CircuitBreaker.mark_starting(mut b: CircuitBreaker, now_ms: u64) {
+    if b.state is ServerState.Quarantined || b.state is ServerState.Disabled {
+        return
+    }
+    b.state = ServerState.Starting
+    b.ready_since_ms = Option.None {}
+    b.next_retry_ms = now_ms
+}
+
+pub fn CircuitBreaker.mark_ready(mut b: CircuitBreaker, now_ms: u64) {
+    if b.state is ServerState.Quarantined || b.state is ServerState.Disabled {
+        return
+    }
+    let already_ready: bool = b.state is ServerState.Ready
+    b.state = ServerState.Ready
+    if !already_ready {
+        b.ready_since_ms = Option.Some { value: now_ms }
+    }
+    b.consecutive_init_failures = 0u64
+}
+
+pub fn CircuitBreaker.mark_degraded(mut b: CircuitBreaker, now_ms: u64) {
+    if b.state is ServerState.Quarantined || b.state is ServerState.Disabled {
+        return
+    }
+    b.state = ServerState.Degraded
+    b.ready_since_ms = Option.None {}
+    let _ = now_ms
+}
+
+pub fn CircuitBreaker.mark_needs_auth(mut b: CircuitBreaker, reason: str) {
+    b.state = ServerState.NeedsAuth
+    b.ready_since_ms = Option.None {}
+    let _ = reason
+}
+
+pub fn CircuitBreaker.mark_needs_scope(mut b: CircuitBreaker, reason: str) {
+    b.state = ServerState.NeedsScope
+    b.ready_since_ms = Option.None {}
+    let _ = reason
+}
+
+pub fn CircuitBreaker.is_blocked(b: CircuitBreaker) -> bool {
+    b.state is ServerState.Disabled
+        || b.state is ServerState.NeedsAuth
+        || b.state is ServerState.NeedsScope
+        || b.state is ServerState.Quarantined
+}
+
+pub fn CircuitBreaker.can_attempt(mut b: CircuitBreaker, now_ms: u64) -> bool {
+    b.tick(now_ms)
+    if b.is_blocked() {
+        return false
+    }
+    if b.state is ServerState.Cooldown {
+        if now_ms < b.next_retry_ms {
+            return false
+        }
+        b.state = ServerState.HalfOpen
+        b.ready_since_ms = Option.None {}
+        return true
+    }
+    if b.state is ServerState.HalfOpen {
+        return true
+    }
+    true
+}
+
+priv fn cb_enter_cooldown(mut b: CircuitBreaker, now_ms: u64) {
+    let lvl: u64 = if b.backoff_level < 8u64 { b.backoff_level } else { 7u64 }
+    b.backoff_level = if b.backoff_level < 8u64 { b.backoff_level + 1u64 } else { 8u64 }
+    let delay: u64 = backoff_delay_ms(lvl, b.jitter_seed + b.crashes.len())
+    b.next_retry_ms = now_ms + delay
+    b.state = ServerState.Cooldown
+    b.ready_since_ms = Option.None {}
+}
+
+pub fn CircuitBreaker.on_init_failure(mut b: CircuitBreaker, now_ms: u64, reason: str, last_exit: i64, stderr_tail: str, fingerprint: str) {
+    b.tick(now_ms)
+    if b.state is ServerState.Quarantined || b.state is ServerState.Disabled {
+        return
+    }
+    b.crashes.push(now_ms)
+    b.consecutive_init_failures += 1u64
+    if b.consecutive_init_failures >= INIT_FAILURE_QUARANTINE_THRESHOLD {
+        b.state = ServerState.Quarantined
+        b.ready_since_ms = Option.None {}
+        b.quarantine = Option.Some {
+            value: QuarantineInfo {
+                reason: reason.clone(),
+                last_exit: last_exit,
+                stderr_tail: stderr_tail.clone(),
+                quarantined_at_ms: now_ms,
+                fingerprint: fingerprint.clone(),
+            },
+        }
+        return
+    }
+    cb_enter_cooldown(mut b, now_ms)
+}
+
+pub fn CircuitBreaker.on_crash(mut b: CircuitBreaker, now_ms: u64, last_exit: i64, stderr_tail: str, fingerprint: str) {
+    b.tick(now_ms)
+    if b.state is ServerState.Quarantined || b.state is ServerState.Disabled {
+        return
+    }
+    b.crashes.push(now_ms)
+    if b.crashes.len() >= CRASH_QUARANTINE_THRESHOLD {
+        b.state = ServerState.Quarantined
+        b.ready_since_ms = Option.None {}
+        b.quarantine = Option.Some {
+            value: QuarantineInfo {
+                reason: "crash_loop",
+                last_exit: last_exit,
+                stderr_tail: stderr_tail.clone(),
+                quarantined_at_ms: now_ms,
+                fingerprint: fingerprint.clone(),
+            },
+        }
+        return
+    }
+    cb_enter_cooldown(mut b, now_ms)
+}
+
+pub fn CircuitBreaker.on_classified_failure(mut b: CircuitBreaker, now_ms: u64, class: FailureClass, last_exit: i64, stderr_tail: str, fingerprint: str) {
+    match class {
+        FailureClass.Auth401 => b.mark_needs_auth("unauthorized"),
+        FailureClass.InsufficientScope403 => b.mark_needs_scope("insufficient_scope"),
+        FailureClass.InvalidParams => (),
+        FailureClass.ToolError => (),
+        FailureClass.Ignored => (),
+        _ => {
+            if class.trips() {
+                b.on_crash(now_ms, last_exit, stderr_tail, fingerprint)
+            }
+        },
+    }
+}
+
+pub fn CircuitBreaker.next_backoff_ms(b: CircuitBreaker) -> u64 {
+    let lvl: u64 = if b.backoff_level < 8u64 { b.backoff_level } else { 7u64 }
+    backoff_delay_ms(lvl, b.jitter_seed + b.crashes.len())
+}
+
+pub fn persisted_state_new(state: ServerState) -> PersistedCircuitState {
+    PersistedCircuitState {
+        state: state,
+        quarantine: Option.None {},
+        schema_pins: Vec.new<SchemaPin>(),
+    }
+}
+
+pub fn save_circuit_state(path: str, persisted: PersistedCircuitState) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"state\":")
+    std.json.push_str(mut out, persisted.state.to_str())
+    match persisted.quarantine {
+        .Some { value: q } => {
+            out.push_str(",\"quarantine\":{\"reason\":")
+            std.json.push_str(mut out, q.reason)
+            out.push_str(",\"last_exit\":")
+            out.push_u64(if q.last_exit < 0i64 { 0u64 } else { q.last_exit.to_u64() })
+            out.push_str(",\"stderr_tail\":")
+            std.json.push_str(mut out, q.stderr_tail)
+            out.push_str(",\"quarantined_at_ms\":")
+            out.push_u64(q.quarantined_at_ms)
+            out.push_str(",\"fingerprint\":")
+            std.json.push_str(mut out, q.fingerprint)
+            out.push_str("}")
+        },
+        .None => out.push_str(",\"quarantine\":null"),
+    }
+    out.push_str(",\"schema_pins\":[")
+    for i in 0..persisted.schema_pins.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let pin: SchemaPin = persisted.schema_pins[i]
+        out.push_str("{\"server\":")
+        std.json.push_str(mut out, pin.server.clone())
+        out.push_str(",\"tool_name\":")
+        std.json.push_str(mut out, pin.tool_name.clone())
+        out.push_str(",\"hash\":")
+        std.json.push_str(mut out, pin.hash.clone())
+        out.push_str("}")
+    }
+    out.push_str("]}")
+    let af: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 384u32)?
+    let wr: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(af, out.into_str_lossy())?
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+    match wr {
+        .Ok { .. } => (),
+        .Err { error } => {
+            std.sys.AtomicFile.abort(move af)
+            fail error
+        },
+    }
+    std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?
+}
+
+priv fn cd_node_opt_str(node: std.json.DocNode, key: str) -> Option<str> {
+    match node.get(key) {
+        .Some { value: v } => v.as_str(),
+        .None => Option.None {},
+    }
+}
+
+pub fn load_circuit_state(path: str) -> Option<PersistedCircuitState> needs { std.sys.Fs } {
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Fs.read(path)? }
+    } catch { _ => Result.Err { error: std.sys.io(.NotFound, path) } }
+    let raw_bytes: Vec<u8> = match read_res {
+        .Ok { value: b } => b,
+        .Err { .. } => return Option.None {},
+    }
+    let text: str = std.text.from_utf8_slice(raw_bytes.view_of()) ?? ""
+    if text.len == 0u64 { return Option.None {} }
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        Result.Ok { value: std.json.Doc.parse(text)? }
+    } catch { _ => Result.Err { error: std.json.Bad { at: 0u64, expected: "json", found: std.json.Token.End } } }
+    let doc: std.json.Doc = match doc_res {
+        .Ok { value: d } => d,
+        .Err { .. } => return Option.None {},
+    }
+    let root: std.json.DocNode = doc.root()
+    let state_str: str = cd_node_opt_str(root, "state") ?? ""
+    let state: ServerState = match ServerState.from_str(state_str) {
+        .Some { value: s } => s,
+        .None => ServerState.Starting,
+    }
+    let quarantine: Option<QuarantineInfo> = match root.get("quarantine") {
+        .Some { value: qn } => {
+            if qn.is_object() {
+                Option.Some {
+                    value: QuarantineInfo {
+                        reason: cd_node_opt_str(qn, "reason") ?? "",
+                        last_exit: match qn.get("last_exit") {
+                            .Some { value: n } => n.as_i64() ?? 0i64,
+                            .None => 0i64,
+                        },
+                        stderr_tail: cd_node_opt_str(qn, "stderr_tail") ?? "",
+                        quarantined_at_ms: match qn.get("quarantined_at_ms") {
+                            .Some { value: n } => n.as_u64() ?? 0u64,
+                            .None => 0u64,
+                        },
+                        fingerprint: cd_node_opt_str(qn, "fingerprint") ?? "",
+                    },
+                }
+            } else {
+                Option.None {}
+            }
+        },
+        .None => Option.None {},
+    }
+    let pins: Vec<SchemaPin> = Vec.new<SchemaPin>()
+    match root.get("schema_pins") {
+        .Some { value: arr } => {
+            if arr.is_array() {
+                for i in 0..arr.len() {
+                    match arr.at(i) {
+                        .Some { value: elem } => pins.push(SchemaPin {
+                            server: cd_node_opt_str(elem, "server") ?? "",
+                            tool_name: cd_node_opt_str(elem, "tool_name") ?? "",
+                            hash: cd_node_opt_str(elem, "hash") ?? "",
+                        }),
+                        .None => (),
+                    }
+                }
+            }
+        },
+        .None => (),
+    }
+    Option.Some { value: PersistedCircuitState { state: state, quarantine: quarantine, schema_pins: pins } }
+}
+
+pub fn schema_pin_hash(pins: [SchemaPin], server: str, tool_name: str) -> Option<str> {
+    for i in 0..pins.len() {
+        if pins[i].server == server && pins[i].tool_name == tool_name {
+            return Option.Some { value: pins[i].hash.clone() }
+        }
+    }
+    Option.None {}
+}

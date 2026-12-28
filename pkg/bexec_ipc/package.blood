@@ -1,0 +1,6 @@
+Package {
+    name: "bexec_ipc"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Process, .Env, .Clock, .Stdio]
+    ffi: Ffi {}
+}

@@ -1,0 +1,12 @@
+Package {
+    name: "bexecutor"
+    version: "0.1.0"
+    entry: "bexecutor.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bexec_cli", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty], allow_ffi: true }
+        Dep { name: "bexec_daemon", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "bexec_ipc", caps: [.Fs, .Net, .Process, .Env, .Clock, .Stdio], allow_ffi: true }
+    ]
+}

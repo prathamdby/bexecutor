@@ -1,0 +1,420 @@
+namespace bexec.vault
+
+priv const KEY_FILE_NAME: str = "vault.key"
+priv const KEY_BYTES: u64 = 32u64
+priv const KEYRING_SERVICE: str = "bexecutor"
+priv const KEYRING_ACCOUNT: str = "vault-master-key"
+priv const KEYRING_LABEL: str = "bexecutor vault master key"
+
+priv fn vault_io_error(e: std.sys.IoError) -> VaultError {
+    VaultError.Io(e.kind.message())
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { VaultError } {
+    try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        e => fail vault_io_error(e),
+    }
+}
+
+priv fn ensure_private_dir(dir: str) -> () needs { std.sys.Fs } fails { VaultError } {
+    if dir.len() == 0u64 {
+        fail VaultError.Io("empty state directory")
+    }
+    let exists: bool = fs_exists(dir)?
+    if exists {
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(dir)?
+        } catch {
+            e => fail vault_io_error(e),
+        }
+        if !(st.kind is std.sys.FileKind.Dir) {
+            fail VaultError.Io("state path is not a directory")
+        }
+        return ()
+    }
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+    } catch {
+        e => {
+            let now_ok: bool = try {
+                std.sys.Fs.exists(dir)?
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if !now_ok {
+                fail vault_io_error(e)
+            }
+        },
+    }
+}
+
+priv fn ensure_parent_private(path: str) -> () needs { std.sys.Fs } fails { VaultError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let parent: str = try {
+        std.path.parent_in(flavor, path)?
+    } catch {
+        std.NotFound { .. } => return (),
+    }
+    if parent.len() > 0u64 {
+        ensure_private_dir(parent)?
+    }
+}
+
+priv fn random_key_bytes() -> Vec<u8> needs { std.sys.Random } fails { VaultError } {
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(KEY_BYTES)?
+    } catch {
+        _ => fail VaultError.Crypto("random source failed"),
+    }
+    if raw.len() != KEY_BYTES {
+        fail VaultError.Crypto("random key length mismatch")
+    }
+    raw
+}
+
+priv fn write_private_file_bytes(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { VaultError } {
+    let lock: std.sys.Fs.Lock = try {
+        std.sys.Fs.lock_path(path)?
+    } catch {
+        e => fail vault_io_error(e),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let af: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, 384u32)?
+    } catch {
+        e => fail vault_io_error(e),
+    }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(af, bytes)?
+    }
+    match wrote {
+        Result.Ok { .. } => (),
+        Result.Err { error } => {
+            std.sys.AtomicFile.abort(move af)
+            fail vault_io_error(error)
+        },
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?
+    } catch {
+        e => fail vault_io_error(e),
+    }
+}
+
+priv fn write_private_file(path: str, text: str) -> () needs { std.sys.Fs } fails { VaultError } {
+    write_private_file_bytes(path, text)?
+}
+
+priv fn local_key_path(state_dir: str) -> str {
+    std.path.join_in(std.path.host_flavor(), state_dir, KEY_FILE_NAME)
+}
+
+priv fn decode_key_file(move raw: Vec<u8>) -> std.crypto.Secret<Vec<u8>> fails { VaultError } {
+    if raw.len() == KEY_BYTES {
+        return std.crypto.Secret.from_mut<Vec<u8>>(mut raw)
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(raw.view_of())?
+    } catch {
+        _ => {
+            std.mem.volatile_zero(mut raw)
+            fail VaultError.Keyring("key file is not valid UTF-8 or 32 raw bytes")
+        },
+    }
+    let trimmed: str = std.text.trim(text)
+    let decoded: Vec<u8> = try {
+        std.enc.hex_decode_vec(trimmed)?
+    } catch {
+        _ => {
+            std.mem.volatile_zero(mut raw)
+            fail VaultError.Keyring("key file contains invalid hex")
+        },
+    }
+    if decoded.len() != KEY_BYTES {
+        std.mem.volatile_zero(mut decoded)
+        std.mem.volatile_zero(mut raw)
+        fail VaultError.Keyring("key file contains wrong key length")
+    }
+    std.mem.volatile_zero(mut raw)
+    std.crypto.Secret.from_mut<Vec<u8>>(mut decoded)
+}
+
+priv fn load_or_create_key_file(path: str, create_parent: bool) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    if create_parent {
+        ensure_parent_private(path)?
+    }
+    let lock: std.sys.Fs.Lock = try {
+        std.sys.Fs.lock_path(path)?
+    } catch {
+        e => fail vault_io_error(e),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if fs_exists(path)? {
+        let raw: Vec<u8> = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            e => fail vault_io_error(e),
+        }
+        return decode_key_file(move raw)?
+    }
+    let raw: Vec<u8> = random_key_bytes()?
+    let hex: str = std.enc.hex_str(raw.view_of())
+    let text: str = "${hex}\n"
+    let af: std.sys.AtomicFile = try {
+        std.sys.AtomicFile.create(path, 384u32)?
+    } catch {
+        e => {
+            std.mem.volatile_zero(mut raw)
+            fail vault_io_error(e)
+        },
+    }
+    let wrote: Result<(), std.sys.IoError> = try {
+        std.sys.AtomicFile.write_all(af, text)?
+    }
+    match wrote {
+        Result.Ok { .. } => (),
+        Result.Err { error } => {
+            std.sys.AtomicFile.abort(move af)
+            std.mem.volatile_zero(mut raw)
+            fail vault_io_error(error)
+        },
+    }
+    try {
+        std.sys.AtomicFile.commit_durable(move af, std.os.SyncMode.Stable)?
+    } catch {
+        e => {
+            std.mem.volatile_zero(mut raw)
+            fail vault_io_error(e)
+        },
+    }
+    std.crypto.Secret.from_mut<Vec<u8>>(mut raw)
+}
+
+priv fn load_local_master_key(state_dir: str) -> std.crypto.Secret<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
+    ensure_private_dir(state_dir)?
+    load_or_create_key_file(local_key_path(state_dir), false)?
+}
+
+priv fn linux_desktop_session_available() -> bool needs { std.sys.Env } {
+    let has_display: bool = (std.sys.Env.var_non_empty("DISPLAY") is Option.Some { .. })
+        || (std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is Option.Some { .. })
+    let over_ssh: bool = std.sys.Env.var_non_empty("SSH_CONNECTION") is Option.Some { .. }
+    has_display && !over_ssh
+}
+
+priv fn decode_hex_key_text(text: str) -> Option<std.crypto.Secret<Vec<u8>>> {
+    let trimmed: str = std.text.trim(text)
+    if trimmed.len() != 64u64 {
+        return Option.None
+    }
+    let decoded: Vec<u8> = try {
+        std.enc.hex_decode_vec(trimmed)?
+    } catch {
+        std.Malformed { .. } => return Option.None {},
+    }
+    if decoded.len() != KEY_BYTES {
+        return Option.None
+    }
+    Option.Some { value: std.crypto.Secret.from_mut<Vec<u8>>(mut decoded) }
+}
+
+priv fn secret_tool_store_stdin(tool: str, hex_line: str) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command(tool)
+    std.sys.arg(mut cmd, "store")
+    std.sys.arg(mut cmd, "--label=${KEYRING_LABEL}")
+    std.sys.arg(mut cmd, "service")
+    std.sys.arg(mut cmd, KEYRING_SERVICE)
+    std.sys.arg(mut cmd, "account")
+    std.sys.arg(mut cmd, KEYRING_ACCOUNT)
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let child: std.sys.PipeChild = std.sys.spawn_stdin(cmd)?
+    let wrote: Result<(), std.sys.IoError> = try {
+        Result.Ok { value: std.sys.PipeChild.write_all(mut child, hex_line)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match wrote {
+        Result.Ok { .. } => (),
+        Result.Err { error } => {
+            std.sys.PipeChild.abort(move child)
+            fail error
+        },
+    }
+    let out: std.sys.Output = std.sys.PipeChild.close(move child)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail std.sys.io(std.sys.IoKind.Other { code: 1 }, tool)
+    }
+}
+
+priv fn keyring_linux_try() -> Option<std.crypto.Secret<Vec<u8>>>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random } {
+    let tool_opt: Option<str> = std.sys.which("secret-tool", .BinaryOnly)
+    let tool: str = match tool_opt {
+        Option.Some { value } => value,
+        Option.None {} => return Option.None,
+    }
+    let lookup_cmd: std.sys.Command = std.sys.command(tool)
+    std.sys.arg(mut lookup_cmd, "lookup")
+    std.sys.arg(mut lookup_cmd, "service")
+    std.sys.arg(mut lookup_cmd, KEYRING_SERVICE)
+    std.sys.arg(mut lookup_cmd, "account")
+    std.sys.arg(mut lookup_cmd, KEYRING_ACCOUNT)
+    let lookup_out: Option<std.sys.Output> = try {
+        Option.Some { value: std.sys.Process.run_status(lookup_cmd)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match lookup_out {
+        Option.Some { value: out } => {
+            if out.status is std.sys.Exit.Code { code: 0u8 } {
+                match decode_hex_key_text(out.stdout) {
+                    Option.Some { value: key } => return Option.Some { value: key },
+                    Option.None {} => (),
+                }
+            }
+        },
+        Option.None {} => (),
+    }
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(KEY_BYTES)?
+    } catch {
+        std.os.Errno { .. } => return Option.None {},
+    }
+    if raw.len() != KEY_BYTES {
+        return Option.None {}
+    }
+    let hex: str = std.enc.hex_str(raw.view_of())
+    let hex_line: str = "${hex}\n"
+    let stored: bool = try {
+        secret_tool_store_stdin(tool, hex_line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !stored {
+        std.mem.volatile_zero(mut raw)
+        return Option.None
+    }
+    Option.Some { value: std.crypto.Secret.from_mut<Vec<u8>>(mut raw) }
+}
+
+priv fn mac_keychain_available() -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists("/usr/bin/security")?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn security_store_stdin(hex_line: str) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/security")
+    std.sys.arg(mut cmd, "add-generic-password")
+    std.sys.arg(mut cmd, "-U")
+    std.sys.arg(mut cmd, "-s")
+    std.sys.arg(mut cmd, KEYRING_SERVICE)
+    std.sys.arg(mut cmd, "-a")
+    std.sys.arg(mut cmd, KEYRING_ACCOUNT)
+    std.sys.arg(mut cmd, "-w")
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let child: std.sys.PipeChild = std.sys.spawn_stdin(cmd)?
+    let wrote: Result<(), std.sys.IoError> = try {
+        Result.Ok { value: std.sys.PipeChild.write_all(mut child, hex_line)? }
+    } catch {
+        e => Result.Err { error: e },
+    }
+    match wrote {
+        Result.Ok { .. } => (),
+        Result.Err { error } => {
+            std.sys.PipeChild.abort(move child)
+            fail error
+        },
+    }
+    let out: std.sys.Output = std.sys.PipeChild.close(move child)?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        fail std.sys.io(std.sys.IoKind.Other { code: 1 }, "/usr/bin/security")
+    }
+}
+
+priv fn keyring_mac_try() -> Option<std.crypto.Secret<Vec<u8>>>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random } {
+    if !mac_keychain_available() {
+        return Option.None
+    }
+    let lookup_cmd: std.sys.Command = std.sys.command("/usr/bin/security")
+    std.sys.arg(mut lookup_cmd, "find-generic-password")
+    std.sys.arg(mut lookup_cmd, "-s")
+    std.sys.arg(mut lookup_cmd, KEYRING_SERVICE)
+    std.sys.arg(mut lookup_cmd, "-a")
+    std.sys.arg(mut lookup_cmd, KEYRING_ACCOUNT)
+    std.sys.arg(mut lookup_cmd, "-w")
+    let lookup_out: Option<std.sys.Output> = try {
+        Option.Some { value: std.sys.Process.run_status(lookup_cmd)? }
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+    match lookup_out {
+        Option.Some { value: out } => {
+            if out.status is std.sys.Exit.Code { code: 0u8 } {
+                match decode_hex_key_text(out.stdout) {
+                    Option.Some { value: key } => return Option.Some { value: key },
+                    Option.None {} => (),
+                }
+            }
+        },
+        Option.None {} => (),
+    }
+    let raw: Vec<u8> = try {
+        std.sys.Random.bytes(KEY_BYTES)?
+    } catch {
+        std.os.Errno { .. } => return Option.None {},
+    }
+    if raw.len() != KEY_BYTES {
+        return Option.None {}
+    }
+    let hex: str = std.enc.hex_str(raw.view_of())
+    let hex_line: str = "${hex}\n"
+    let stored: bool = try {
+        security_store_stdin(hex_line)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !stored {
+        std.mem.volatile_zero(mut raw)
+        return Option.None
+    }
+    Option.Some { value: std.crypto.Secret.from_mut<Vec<u8>>(mut raw) }
+}
+
+priv fn acquire_master_key(state_dir: str) -> (std.crypto.Secret<Vec<u8>>, MasterKeySource)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process } fails { VaultError } {
+    ensure_private_dir(state_dir)?
+    match std.sys.Env.var_non_empty("BEXECUTOR_VAULT_KEY_FILE") {
+        Option.Some { value: override_path } => {
+            let key: std.crypto.Secret<Vec<u8>> = load_or_create_key_file(override_path, true)?
+            return (key, MasterKeySource.LocalKeyFile)
+        },
+        Option.None {} => (),
+    }
+    if std.os.target() is .Linux {
+        if linux_desktop_session_available() {
+            match keyring_linux_try() {
+                Option.Some { value: key } => return (key, MasterKeySource.OsKeyring),
+                Option.None {} => (),
+            }
+        }
+    } else if std.os.target() is .MacOs {
+        match keyring_mac_try() {
+            Option.Some { value: key } => return (key, MasterKeySource.OsKeyring),
+            Option.None {} => (),
+        }
+    }
+    let key: std.crypto.Secret<Vec<u8>> = load_local_master_key(state_dir)?
+    (key, MasterKeySource.LocalKeyFile)
+}

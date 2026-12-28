@@ -1,0 +1,452 @@
+namespace bexec.http
+
+priv fn t_find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return Option.None {} }
+    let last: u64 = buf.len - 4u64
+    for i in 0..=last {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return Option.Some { value: i + 4u64 }
+        }
+    }
+    Option.None {}
+}
+
+priv fn t_header(head: str, name: str) -> str {
+    let at: u64 = 0u64
+    let prefix: str = "$name:"
+    loop {
+        let line: str = std.text.next_field(head, "\r\n", mut at) ?? ""
+        if line.len == 0u64 { break }
+        if line.starts_with(prefix) {
+            return line[prefix.len..line.len].trim()
+        }
+    }
+    ""
+}
+
+priv fn t_first_line(head: str) -> str {
+    let at: u64 = 0u64
+    std.text.next_field(head, "\r\n", mut at) ?? ""
+}
+
+priv fn t_send(fd: std.os.Fd, text: str) needs { std.sys.Net } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    std.sys.Net.send(fd, bytes.view_of()) ?? ()
+}
+
+priv fn t_reply_json(peer: std.os.Fd, status: u16, reason: str, body: str, extra_headers: str) needs { std.sys.Net } {
+    let resp: str = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: application/json\r\n${extra_headers}Content-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+    t_send(peer, resp)
+}
+
+priv fn t_reply_empty(peer: std.os.Fd, status: u16, reason: str, extra_headers: str) needs { std.sys.Net } {
+    let resp: str = "HTTP/1.1 ${status} ${reason}\r\n${extra_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    t_send(peer, resp)
+}
+
+priv fn t_reply_error_400(peer: std.os.Fd, body: str) needs { std.sys.Net } {
+    t_reply_json(peer, 400u16, "Bad Request", body, "")
+}
+
+priv fn mock_handle(move peer: std.os.Fd, port: u16) needs { std.sys.Net, std.sys.Clock } {
+    let _nb: bool = try { std.sys.Net.set_nonblocking(peer, false)?; true } catch { std.sys.IoError { .. } => false }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head_end: u64 = 0u64
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+    while head_end == 0u64 && std.sys.Clock.now() < deadline {
+        let n: u64 = try { std.sys.Net.recv_upto(peer, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        match t_find_crlfcrlf(buf.view_of()) {
+            Option.Some { value: at } => head_end = at,
+            Option.None {} => (),
+        }
+    }
+    if head_end == 0u64 {
+        std.sys.Net.close_quiet(move peer)
+        return ()
+    }
+    let head_str: str = std.text.from_utf8_lossy(buf.view_of()[0..head_end])
+    let cl: u64 = std.text.parse_u64(t_header(head_str, "Content-Length")) ?? 0u64
+    let total: u64 = head_end + cl
+    while buf.len() < total && std.sys.Clock.now() < deadline {
+        let n: u64 = try { std.sys.Net.recv_upto(peer, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+    let full: str = std.text.from_utf8_lossy(buf.view_of())
+    let body: str = full[head_end..full.len].clone()
+    let first: str = t_first_line(head_str)
+    let method: str = first[0..(first.find(" ") ?? 0u64)].clone()
+    let rest: str = first[(first.find(" ") ?? 0u64) + 1u64..first.len].clone()
+    let target: str = rest[0..(rest.find(" ") ?? rest.len)].clone()
+    let origin: str = "http://127.0.0.1:${port}"
+    if method == "POST" && target == "/modern" {
+        let proto: str = t_header(head_str, "MCP-Protocol-Version")
+        let mcp_method: str = t_header(head_str, "Mcp-Method")
+        let mcp_name: str = t_header(head_str, "Mcp-Name")
+        if proto == "2026-07-28" && mcp_method == "server/discover" && body.contains("server/discover") {
+            t_reply_json(peer, 200u16, "OK", "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2026-07-28\",\"supportedVersions\":[\"2026-07-28\"],\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0\"}}}", "")
+        } else if proto == "2026-07-28" && mcp_method == "tools/call" && mcp_name == "vault_read" && body.contains("tools/call") {
+            t_reply_json(peer, 200u16, "OK", "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}", "")
+        } else {
+            t_reply_error_400(peer, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32020,\"message\":\"HeaderMismatch\"}}")
+        }
+    } else if method == "POST" && target == "/legacy" {
+        if body.contains("\"method\":\"initialize\"") {
+            t_reply_json(peer, 200u16, "OK", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0\"}}}", "Mcp-Session-Id: sid-1\r\n")
+        } else if body.contains("notifications/initialized") {
+            if t_header(head_str, "Mcp-Session-Id") == "sid-1" {
+                t_reply_empty(peer, 202u16, "Accepted", "Mcp-Session-Id: sid-1\r\n")
+            } else {
+                t_reply_empty(peer, 400u16, "Bad Request", "")
+            }
+        } else if body.contains("tools/list") {
+            if t_header(head_str, "Mcp-Session-Id") == "sid-1" && t_header(head_str, "MCP-Protocol-Version") == "2025-11-25" {
+                t_reply_json(peer, 200u16, "OK", "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[]}}", "")
+            } else {
+                t_reply_empty(peer, 400u16, "Bad Request", "")
+            }
+        } else {
+            t_reply_empty(peer, 404u16, "Not Found", "")
+        }
+    } else if method == "POST" && target == "/legacy-sse-mcp" {
+        t_reply_json(peer, 404u16, "Not Found", "not found", "")
+    } else if method == "GET" && target == "/legacy-sse-mcp" {
+        let hdr: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        t_send(peer, hdr)
+        t_send(peer, "ev")
+        std.sys.Clock.sleep(std.time.millis(2i64))
+        t_send(peer, "ent: endpoint\r\ndata: sse-post\r\n\r\n")
+    } else if method == "POST" && target == "/sse-post" {
+        if body.contains("\"method\":\"initialize\"") {
+            t_reply_json(peer, 200u16, "OK", "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0\"}}}", "Mcp-Session-Id: sse-sid\r\n")
+        } else if body.contains("notifications/initialized") {
+            t_reply_empty(peer, 202u16, "Accepted", "")
+        } else {
+            t_reply_empty(peer, 404u16, "Not Found", "")
+        }
+    } else if method == "POST" && target == "/sse-json" {
+        let hdr: str = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        t_send(peer, hdr)
+        t_send(peer, "da")
+        std.sys.Clock.sleep(std.time.millis(2i64))
+        t_send(peer, "ta:\r\n\r\n")
+        std.sys.Clock.sleep(std.time.millis(2i64))
+        t_send(peer, "event: message\r")
+        t_send(peer, "\ndata: {\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{\"tools\":[]}}\r")
+        t_send(peer, "\n\r\n")
+    } else if method == "POST" && target == "/err-400" {
+        t_reply_error_400(peer, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32020,\"message\":\"mismatch days\"}}")
+    } else if method == "POST" && target == "/err-401" {
+        let body401: str = "{\"error\":\"invalid_token\"}"
+        t_reply_json(peer, 401u16, "Unauthorized", body401, "WWW-Authenticate: Bearer resource_metadata=\"${origin}/prm-meta\", scope=\"tools:read\", error=\"invalid_token\"\r\n")
+    } else if method == "POST" && target == "/err-403" {
+        t_reply_json(peer, 403u16, "Forbidden", "{\"error\":\"insufficient_scope\"}", "WWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"tools:write\"\r\n")
+    } else if method == "POST" && target == "/err-429" {
+        t_reply_json(peer, 429u16, "Too Many Requests", "{\"error\":\"rate_limited\"}", "Retry-After: 7\r\n")
+    } else if method == "POST" && target == "/err-500" {
+        t_reply_json(peer, 500u16, "Internal Server Error", "boom", "")
+    } else if method == "GET" && target == "/.well-known/oauth-protected-resource/prm" {
+        let body_prm: str = "{\"resource\":\"${origin}/prm\",\"authorization_servers\":[\"${origin}/as\"],\"scopes_supported\":[\"tools:read\",\"tools:write\"]}"
+        t_reply_json(peer, 200u16, "OK", body_prm, "")
+    } else if method == "GET" && target == "/.well-known/oauth-authorization-server/as" {
+        let body_as: str = "{\"issuer\":\"${origin}/as\",\"authorization_endpoint\":\"${origin}/authorize\",\"token_endpoint\":\"${origin}/token\",\"registration_endpoint\":\"${origin}/register\",\"code_challenge_methods_supported\":[\"S256\"],\"scopes_supported\":[\"tools:read\"],\"authorization_response_iss_parameter_supported\":true,\"client_id_metadata_document_supported\":true}"
+        t_reply_json(peer, 200u16, "OK", body_as, "")
+    } else if method == "POST" && target == "/register" {
+        t_reply_json(peer, 201u16, "Created", "{\"client_id\":\"dyn-client-1\",\"client_secret\":\"\"}", "")
+    } else if method == "POST" && target == "/token" {
+        if body.contains("grant_type=refresh_token") && body.contains("resource=") {
+            t_reply_json(peer, 200u16, "OK", "{\"access_token\":\"at-2\",\"refresh_token\":\"rt-2\",\"expires_in\":3600,\"scope\":\"tools:read\",\"token_type\":\"Bearer\"}", "")
+        } else if body.contains("grant_type=authorization_code") && body.contains("code_verifier=") {
+            t_reply_json(peer, 200u16, "OK", "{\"access_token\":\"at-1\",\"refresh_token\":\"rt-1\",\"expires_in\":3600,\"scope\":\"tools:read\",\"token_type\":\"Bearer\"}", "")
+        } else {
+            t_reply_json(peer, 400u16, "Bad Request", "{\"error\":\"invalid_grant\"}", "")
+        }
+    } else {
+        t_reply_empty(peer, 404u16, "Not Found", "")
+    }
+    std.sys.Net.close_quiet(move peer)
+}
+
+priv fn mock_server(listener: std.os.Fd, stop: std.sync.Atomic<u32>, port: u16) needs { std.sys.Net, std.sys.Clock } {
+    let _nb: bool = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    let deadline: u64 = std.sys.Clock.now() + 25_000_000_000u64
+    while stop.load(std.sync.Ordering.Acquire) == 0u32 && std.sys.Clock.now() < deadline {
+        let accepted: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch { std.sys.IoError { .. } => Option.None }
+        match accepted {
+            Option.Some { value: peer } => mock_handle(move peer, port),
+            Option.None {} => std.sys.Clock.sleep(std.time.millis(2i64)),
+        }
+    }
+}
+
+priv fn run_live_suite() -> bool needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.tasks.Tasks,
+    std.sys.Random, std.sys.TlsRoots, std.sys.Dns,
+} fails { std.sys.IoError } {
+    let listener: std.os.Fd = std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { backlog: 16i32 },
+    )?
+    defer std.sys.Net.close_quiet(move listener)
+    let port: u16 = std.sys.Net.local_port(listener)?
+    let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+    let base: str = "http://127.0.0.1:${port}"
+    let all_ok: bool = scope {
+        let srv = fork { mock_server(listener, stop, port) }
+        defer {
+            stop.store(1u32, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+        }
+        let ok: bool = true
+        // Modern 2026-07-28 discovery and header attachment.
+        let modern_pair: Result<(HttpUpstreamState, str), HttpUpstreamError> = try {
+            Result.Ok { value: probe_and_connect("${base}/modern", Vec.with_capacity<(str, str)>(0u64), Option.None {}, ProtocolPref.Auto, true, true, 5_000u64)? }
+        } catch { e => Result.Err { error: e } }
+        match modern_pair {
+            Result.Ok { value: pair } => {
+                let (state, _desc) = pair
+                ok = ok && (state.era is bexec.proto.Era.Modern)
+                ok = ok && state.version == bexec.proto.ProtoVersion.V2026_07_28
+                let reply_res: Result<HttpCallReply, HttpUpstreamError> = try {
+                    Result.Ok { value: send_rpc(mut state, "tools/call", Option.Some { value: "vault_read" }, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{}}", Vec.with_capacity<(str, str)>(0u64), Option.None {}, 5_000u64)? }
+                } catch { e => Result.Err { error: e } }
+                match reply_res {
+                    Result.Ok { value: reply } => {
+                        ok = ok && reply.status == 200u16 && reply.json_messages.len() == 1u64
+                        ok = ok && reply.json_messages[0u64].contains("\"text\":\"ok\"")
+                    },
+                    Result.Err { .. } => ok = false,
+                }
+            },
+            Result.Err { .. } => ok = false,
+        }
+        // Legacy 2025-11-25 initialize + 202 notification + session header + 404 expiry.
+        let legacy_pair: Result<(HttpUpstreamState, str), HttpUpstreamError> = try {
+            Result.Ok { value: probe_and_connect("${base}/legacy", Vec.with_capacity<(str, str)>(0u64), Option.None {}, ProtocolPref.Auto, true, true, 5_000u64)? }
+        } catch { e => Result.Err { error: e } }
+        match legacy_pair {
+            Result.Ok { value: pair } => {
+                let (state, _desc) = pair
+                ok = ok && (state.era is bexec.proto.Era.Legacy)
+                ok = ok && state.version == bexec.proto.ProtoVersion.V2025_11_25
+                ok = ok && state.session_id == "sid-1" && !state.legacy_sse_mode
+                let list_state: HttpUpstreamState = state.clone()
+                let list_res: Result<HttpCallReply, HttpUpstreamError> = try {
+                    Result.Ok { value: send_rpc(mut list_state, "tools/list", Option.None {}, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}", Vec.with_capacity<(str, str)>(0u64), Option.None {}, 5_000u64)? }
+                } catch { e => Result.Err { error: e } }
+                match list_res {
+                    Result.Ok { value: reply } => ok = ok && reply.status == 200u16 && reply.json_messages[0u64].contains("\"tools\":[]"),
+                    Result.Err { .. } => ok = false,
+                }
+                let mut_state: HttpUpstreamState = state
+                mut_state.url = "${base}/legacy-missing".clone()
+                let exp_res: Result<HttpCallReply, HttpUpstreamError> = try {
+                    Result.Ok { value: send_rpc(mut mut_state, "tools/list", Option.None {}, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}", Vec.with_capacity<(str, str)>(0u64), Option.None {}, 5_000u64)? }
+                } catch { e => Result.Err { error: e } }
+                match exp_res {
+                    Result.Ok { .. } => ok = false,
+                    Result.Err { error } => match error {
+                        HttpUpstreamError.SessionExpired => (),
+                        _ => ok = false,
+                    },
+                }
+            },
+            Result.Err { .. } => ok = false,
+        }
+        // Legacy 2024-11-05 SSE endpoint fallback with relative URL resolution.
+        let sse_pair_res: Result<(HttpUpstreamState, str), HttpUpstreamError> = try {
+            Result.Ok { value: probe_and_connect("${base}/legacy-sse-mcp", Vec.with_capacity<(str, str)>(0u64), Option.None {}, ProtocolPref.Auto, true, true, 5_000u64)? }
+        } catch { e => Result.Err { error: e } }
+        match sse_pair_res {
+            Result.Ok { value: pair } => {
+                let (state, _desc) = pair
+                ok = ok && state.legacy_sse_mode
+                ok = ok && state.version == bexec.proto.ProtoVersion.V2024_11_05
+                ok = ok && state.sse_post_endpoint == "${base}/sse-post"
+            },
+            Result.Err { .. } => ok = false,
+        }
+        // Chunk-split CRLF SSE response with SEP-1699 empty priming event skipped.
+        let sse_direct_orig: HttpUpstreamState = HttpUpstreamState {
+            url: "${base}/sse-json".clone(),
+            era: bexec.proto.Era.Modern,
+            version: bexec.proto.ProtoVersion.V2026_07_28,
+            session_id: "",
+            sse_post_endpoint: "",
+            legacy_sse_mode: false,
+            allow_http: true,
+            allow_private_ips: true,
+        }
+        let sse_direct: HttpUpstreamState = sse_direct_orig
+        let sse_reply_res: Result<HttpCallReply, HttpUpstreamError> = try {
+            Result.Ok { value: send_rpc(mut sse_direct, "tools/list", Option.None {}, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/list\"}", Vec.with_capacity<(str, str)>(0u64), Option.None {}, 5_000u64)? }
+        } catch { e => Result.Err { error: e } }
+        match sse_reply_res {
+            Result.Ok { value: reply } => ok = ok && reply.json_messages.len() == 1u64 && reply.json_messages[0u64].contains("\"tools\":[]"),
+            Result.Err { .. } => ok = false,
+        }
+        // Error status mappings.
+        let err_state: HttpUpstreamState = HttpUpstreamState {
+            url: "${base}/err-400".clone(),
+            era: bexec.proto.Era.Modern,
+            version: bexec.proto.ProtoVersion.V2026_07_28,
+            session_id: "",
+            sse_post_endpoint: "",
+            legacy_sse_mode: false,
+            allow_http: true,
+            allow_private_ips: true,
+        }
+        // 400 -32020 HeaderMismatch
+        let e400_state: HttpUpstreamState = err_state.clone()
+        let e400: Result<HttpCallReply, HttpUpstreamError> = try {
+            Result.Ok { value: send_rpc(mut e400_state, "tools/call", Option.Some { value: "x" }, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}", Vec.with_capacity<(str, str)>(0u64), Option.None {}, 5_000u64)? }
+        } catch { e => Result.Err { error: e } }
+        match e400 { Result.Ok { .. } => ok = false, Result.Err { error } => match error { HttpUpstreamError.HeaderMismatch(m) => ok = ok && m == "mismatch days", _ => ok = false } }
+        // 401 Unauthorized + WWW-Authenticate
+        let mut_st401: HttpUpstreamState = err_state.clone()
+        mut_st401.url = "${base}/err-401".clone()
+        let st401: HttpUpstreamState = mut_st401
+        let e401: Result<HttpCallReply, HttpUpstreamError> = try {
+            Result.Ok { value: send_rpc(mut st401, "tools/call", Option.Some { value: "x" }, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}", Vec.with_capacity<(str, str)>(0u64), Option.None {}, 5_000u64)? }
+        } catch { e => Result.Err { error: e } }
+        match e401 { Result.Ok { .. } => ok = false, Result.Err { error } => match error {
+            HttpUpstreamError.Unauthorized(h) => ok = ok && h.contains("resource_metadata="),
+            _ => ok = false,
+        } }
+        let mut_st403: HttpUpstreamState = err_state.clone()
+        mut_st403.url = "${base}/err-403".clone()
+        let st403: HttpUpstreamState = mut_st403
+        let e403: Result<HttpCallReply, HttpUpstreamError> = try {
+            Result.Ok { value: send_rpc(mut st403, "tools/call", Option.Some { value: "x" }, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}", Vec.with_capacity<(str, str)>(0u64), Option.None {}, 5_000u64)? }
+        } catch { e => Result.Err { error: e } }
+        match e403 { Result.Ok { .. } => ok = false, Result.Err { error } => match error {
+            HttpUpstreamError.InsufficientScope(h) => ok = ok && h.contains("insufficient_scope"),
+            _ => ok = false,
+        } }
+        let mut_st429: HttpUpstreamState = err_state.clone()
+        mut_st429.url = "${base}/err-429".clone()
+        let st429: HttpUpstreamState = mut_st429
+        let e429: Result<HttpCallReply, HttpUpstreamError> = try {
+            Result.Ok { value: send_rpc(mut st429, "tools/call", Option.Some { value: "x" }, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\"}", Vec.with_capacity<(str, str)>(0u64), Option.None {}, 5_000u64)? }
+        } catch { e => Result.Err { error: e } }
+        match e429 { Result.Ok { .. } => ok = false, Result.Err { error } => match error {
+            HttpUpstreamError.RateLimited(secs) => ok = ok && secs == 7u64,
+            _ => ok = false,
+        } }
+        // OAuth discovery + DCR + refresh.
+        let diag_res: Result<OAuthMetadata, std.sys.IoError> = try {
+            Result.Ok { value: discover_oauth("${base}/prm", "", true, true)? }
+        } catch { e => Result.Err { error: e } }
+        match diag_res {
+            Result.Ok { value: md } => {
+                ok = ok && md.resource == "${base}/prm"
+                ok = ok && md.issuer == "${base}/as"
+                ok = ok && md.token_endpoint == "${base}/token"
+                ok = ok && md.registration_endpoint == "${base}/register"
+                ok = ok && md.s256_supported && md.iss_advertised && md.cimd_supported
+                ok = ok && md.scopes_supported.len() == 1u64 && md.scopes_supported[0u64] == "tools:read"
+                let reg_res: Result<bexec.vault.ClientReg, std.sys.IoError> = try {
+                    Result.Ok { value: register_dynamic_client("srv", md.issuer.clone(), md.registration_endpoint.clone(), "http://127.0.0.1:9999/cb/srv", "bexecutor", true, true)? }
+                } catch { e => Result.Err { error: e } }
+                match reg_res {
+                    Result.Ok { value: reg } => ok = ok && reg.client_id == "dyn-client-1" && reg.server == "srv",
+                    Result.Err { .. } => ok = false,
+                }
+                let grant: bexec.vault.OAuthGrant = bexec.vault.OAuthGrant {
+                    server: "srv",
+                    issuer: md.issuer.clone(),
+                    resource: md.resource.clone(),
+                    client_id: "dyn-client-1",
+                    access_token: "at-1",
+                    refresh_token: "rt-1",
+                    expires_at_s: 1_000u64,
+                    scopes: "tools:read",
+                    generation: 4u64,
+                }
+                let not_needed_res: Result<Option<bexec.vault.OAuthGrant>, std.sys.IoError> = try {
+                    Result.Ok { value: refresh_token_if_needed("srv", grant, md.token_endpoint.clone(), "", 500u64, true, true)? }
+                } catch { e => Result.Err { error: e } }
+                match not_needed_res {
+                    Result.Ok { value: opt } => ok = ok && opt is Option.None,
+                    Result.Err { .. } => ok = false,
+                }
+                let forced_res: Result<Option<bexec.vault.OAuthGrant>, std.sys.IoError> = try {
+                    Result.Ok { value: refresh_token_if_needed("srv", grant, md.token_endpoint.clone(), "", 950u64, true, true)? }
+                } catch { e => Result.Err { error: e } }
+                match forced_res {
+                    Result.Ok { value: opt } => match opt {
+                        Option.Some { value: rotated } => {
+                            ok = ok && rotated.access_token == "at-2"
+                            ok = ok && rotated.refresh_token == "rt-2"
+                            ok = ok && rotated.generation == 5u64
+                            ok = ok && rotated.expires_at_s == 4_550u64
+                            ok = ok && rotated.resource == md.resource
+                        },
+                        Option.None {} => ok = false,
+                    },
+                    Result.Err { .. } => ok = false,
+                }
+            },
+            Result.Err { .. } => ok = false,
+        }
+        ok
+    }
+    all_ok
+}
+
+test "RFC 3986 endpoint resolution and same-origin enforcement" {
+    assert resolve_rfc3986_endpoint("http://127.0.0.1:8080/mcp", "/abs/path?x=1") is Result.Ok { value: "http://127.0.0.1:8080/abs/path?x=1" }
+    assert resolve_rfc3986_endpoint("http://example.test/a/b/mcp", "rel/path") is Result.Ok { value: "http://example.test/a/b/rel/path" }
+    assert resolve_rfc3986_endpoint("http://example.test/a/b/mcp", "../up") is Result.Ok { value: "http://example.test/a/up" }
+    assert resolve_rfc3986_endpoint("http://example.test/a/mcp?q=1", "?q=2") is Result.Ok { value: "http://example.test/a/mcp?q=2" }
+    assert resolve_rfc3986_endpoint("https://example.test/mcp", "https://example.test:443/x") is Result.Ok { value: "https://example.test/x" }
+    assert resolve_rfc3986_endpoint("http://example.test/mcp", "http://evil.test/mcp") is Result.Err { .. }
+    assert resolve_rfc3986_endpoint("http://example.test/mcp", "https://example.test/mcp") is Result.Err { .. }
+    assert resolve_rfc3986_endpoint("http://example.test:8080/mcp", "//example.test:8081/mcp") is Result.Err { .. }
+}
+
+test "RFC 7636 PKCE S256 known test vector and base64url" {
+    let verifier: str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+    assert pkce_s256_challenge(verifier) == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert base64url_encode("a+b/c=") == "YStiL2M9"
+    let v: str = provide { std.sys.Random.Live } { pkce_generate_verifier()? }
+    assert v.len >= 43u64
+    assert !v.contains("+") && !v.contains("/") && !v.contains("=")
+}
+
+test "RFC 9207 iss validation matrix and WWW-Authenticate parsing" {
+    assert validate_rfc9207_iss("https://as.test", true, Option.Some { value: "https://as.test" }) == true
+    assert validate_rfc9207_iss("https://as.test", true, Option.None {}) == false
+    assert validate_rfc9207_iss("https://as.test", true, Option.Some { value: "https://other.test" }) == false
+    assert validate_rfc9207_iss("https://as.test", false, Option.None {}) == true
+    assert validate_rfc9207_iss("https://as.test", false, Option.Some { value: "https://other.test" }) == false
+    let (rm, sc, er) = parse_www_authenticate("Bearer resource_metadata=\"https://mcp.test/.well-known/prm\", scope=\"tools:read tools:write\", error=\"insufficient_scope\"")
+    assert rm == "https://mcp.test/.well-known/prm"
+    assert sc == "tools:read tools:write"
+    assert er == "insufficient_scope"
+    let (rm2, sc2, er2) = parse_www_authenticate("Bearer resource_metadata=https://mcp.test/prm,scope=a,error=invalid_token")
+    assert rm2 == "https://mcp.test/prm" && sc2 == "a" && er2 == "invalid_token"
+    let (rm3, sc3, er3) = parse_www_authenticate("Basic abc")
+    assert rm3 == "" && sc3 == "" && er3 == ""
+    let (rm4, _, _) = parse_www_authenticate("Bearer resource_metadata=\"https://mcp.test/a\\\"b\"")
+    assert rm4 == "https://mcp.test/a\"b"
+}
+
+test "canonical resource URL normalization" {
+    assert canonical_resource_url("http://EXAMPLE.test:80/a?x=1") is Result.Ok { value: "http://example.test/a?x=1" }
+    assert canonical_resource_url("https://example.test:443/") is Result.Ok { value: "https://example.test/" }
+    assert canonical_resource_url("https://example.test:8433/x") is Result.Ok { value: "https://example.test:8433/x" }
+    assert canonical_resource_url("not a url") is Result.Err { .. }
+}
+
+test "live loopback HTTP MCP transport and OAuth flows" {
+    provide {
+        std.os.Libc,
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        assert run_live_suite()?
+    }
+}

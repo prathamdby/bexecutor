@@ -1,0 +1,311 @@
+// Environment sanitization, value expansion, and terminal text cleanup.
+namespace bexec.config
+
+priv fn san_lower_ascii(s: str) -> str {
+    std.text.lower(s)
+}
+
+priv fn san_prefix_ci(name: str, prefix: str) -> bool {
+    let nb: [u8] = name
+    let pb: [u8] = prefix
+    if nb.len < pb.len { return false }
+    for i in 0..pb.len {
+        let a: u8 = nb[i]
+        let c: u8 = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let pb_i: u8 = pb[i]
+        let d: u8 = if pb_i >= 'A' && pb_i <= 'Z' { pb_i + 32u8 } else { pb_i }
+        if c != d { return false }
+    }
+    true
+}
+
+/// Whether an environment variable name is unsafe to pass into a child MCP server.
+pub fn is_blocked_env_name(name: str) -> bool {
+    let b: [u8] = name
+    if b.len == 0u64 || b.len > 4096u64 {
+        return true
+    }
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c == 0u8 || c == '=' || c < 0x20u8 || c == 0x7fu8 {
+            return true
+        }
+    }
+    let lower: str = san_lower_ascii(name)
+    if lower == "node_options" || lower == "pythonstartup" || lower == "bash_env"
+        || lower == "zdotdir" || lower == "rubyopt" || lower == "perl5opt"
+        || lower == "java_tool_options" || lower == "dotnet_startup_hooks"
+        || lower == "electron_run_as_node" || lower == "npm_config_registry"
+        || lower == "uv_index_url" || lower == "pip_index_url" || lower == "docker_host" {
+        return true
+    }
+    san_prefix_ci(name, "LD_")
+        || san_prefix_ci(name, "DYLD_")
+        || san_prefix_ci(name, "GIT_CONFIG_")
+}
+
+priv fn san_secret_lookup(secrets: Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..secrets.len() {
+        if secrets[i].0 == name {
+            return .Some { value: secrets[i].1.clone() }
+        }
+    }
+    .None
+}
+
+priv fn san_env_get(name: str) -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var(name)
+}
+
+/// Expands ${secret:NAME}, ${env:VAR}, ${VAR}, and ${VAR:-default} references.
+/// Missing references are reported by name only; secret values are never echoed.
+pub fn expand_value(raw: str, secret_lookup: Vec<(str, str)>) -> (str, Vec<str>) needs { std.sys.Env } {
+    let b: [u8] = raw
+    let out: str = std.text.with_capacity(b.len)
+    let warnings: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < b.len {
+        if b[i] == '$' && i + 1u64 < b.len && b[i + 1u64] == '{' {
+            let close: u64 = b.len
+            for j in i + 2u64..b.len {
+                if b[j] == '}' {
+                    close = j
+                    break
+                }
+            }
+            if close < b.len {
+                let inner: str = std.text.from_utf8_slice(b[i + 2u64..close]) ?? ""
+                if san_prefix_ci(inner, "secret:") {
+                    let name: str = inner[7u64..inner.len()].clone()
+                    match san_secret_lookup(secret_lookup, name.clone()) {
+                        .Some { value: sv } => out.push(sv),
+                        .None => {
+                            let w: str = "missing secret:${name}"
+                            warnings.push(w)
+                        },
+                    }
+                    i = close + 1u64
+                    continue
+                }
+                if san_prefix_ci(inner, "env:") {
+                    let name: str = inner[4u64..inner.len()].clone()
+                    match san_env_get(name.clone()) {
+                        .Some { value: ev } => out.push(ev),
+                        .None => {
+                            let w: str = "missing env:${name}"
+                            warnings.push(w)
+                        },
+                    }
+                    i = close + 1u64
+                    continue
+                }
+                // ${VAR:-default}
+                let mut_sep: u64 = inner.len
+                for k in 0..inner.len {
+                    let ib: [u8] = inner
+                    if k + 1u64 < inner.len && ib[k] == ':' && ib[k + 1u64] == '-' {
+                        mut_sep = k
+                        break
+                    }
+                }
+                if mut_sep < inner.len {
+                    let ib: [u8] = inner
+                    let name: str = std.text.from_utf8_slice(ib[0..mut_sep]) ?? ""
+                    let def: str = std.text.from_utf8_slice(ib[mut_sep + 2u64..ib.len]) ?? ""
+                    match san_env_get(name) {
+                        .Some { value: ev } => if ev.len > 0u64 { out.push(ev) } else { out.push(def) },
+                        .None => out.push(def),
+                    }
+                    i = close + 1u64
+                    continue
+                }
+                // Plain ${VAR}; only identifiers (or anything name-like) are expanded.
+                let inner_b: [u8] = inner
+                if inner_b.len > 0u64 {
+                    let name: str = inner.clone()
+                    match san_env_get(name.clone()) {
+                        .Some { value: ev } => out.push(ev),
+                        .None => {
+                            let w: str = "missing env:${name}"
+                            warnings.push(w)
+                        },
+                    }
+                    i = close + 1u64
+                    continue
+                }
+            }
+        }
+        out.push(std.text.from_utf8_slice(b[i..i + 1u64]) ?? "")
+        i += 1u64
+    }
+    (out, warnings)
+}
+
+priv fn san_baseline_names() -> Vec<str> {
+    let names: Vec<str> = Vec.new<str>()
+    names.push("PATH")
+    names.push("HOME")
+    names.push("TMPDIR")
+    names.push("LANG")
+    names.push("LC_ALL")
+    names.push("SSL_CERT_FILE")
+    names.push("SSL_CERT_DIR")
+    names.push("HTTPS_PROXY")
+    names.push("HTTP_PROXY")
+    names.push("NO_PROXY")
+    names.push("TERM")
+    names.push("USER")
+    names
+}
+
+priv fn san_pair_set(mut pairs: Vec<(str, str)>, key: str, value: str) {
+    let out: Vec<(str, str)> = Vec.with_capacity(pairs.len() + 1u64)
+    let replaced: bool = false
+    for i in 0..pairs.len() {
+        if pairs[i].0 == key {
+            if !replaced {
+                out.push((key.clone(), value.clone()))
+                replaced = true
+            }
+        } else {
+            out.push((pairs[i].0.clone(), pairs[i].1.clone()))
+        }
+    }
+    if !replaced {
+        out.push((key.clone(), value.clone()))
+    }
+    pairs = out
+}
+
+priv fn san_sort_pairs(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let sorted: Vec<(str, str)> = Vec.with_capacity(pairs.len())
+    for i in 0..pairs.len() {
+        let k: str = pairs[i].0.clone()
+        let v: str = pairs[i].1.clone()
+        sorted.push((k, v))
+        let pos: u64 = sorted.len() - 1u64
+        let j: u64 = pos
+        while j > 0u64 {
+            let ck: str = sorted[j].0.clone()
+            let cv: str = sorted[j].1.clone()
+            let pk: str = sorted[j - 1u64].0.clone()
+            let pv: str = sorted[j - 1u64].1.clone()
+            let ord: std.Ordering = std.bytes.cmp(ck, pk)
+            let swap: bool = if ord is .Less {
+                true
+            } else if ord is .Greater {
+                false
+            } else {
+                std.bytes.cmp(cv, pv) is .Less
+            }
+            if !swap { break }
+            sorted.set(j, (pk, pv)) ?? ()
+            sorted.set(j - 1u64, (ck, cv)) ?? ()
+            j -= 1u64
+        }
+    }
+    sorted
+}
+
+/// Builds a minimal, deterministic child environment from a fixed baseline plus
+/// expanded/sanitized server variables. Blocked names produce warnings and are omitted.
+pub fn build_child_env(server_env: Vec<(str, str)>, secrets: Vec<(str, str)>) -> (Vec<(str, str)>, Vec<ConfigWarning>) needs { std.sys.Env } {
+    let pairs: Vec<(str, str)> = Vec.new<(str, str)>()
+    let warnings: Vec<ConfigWarning> = Vec.new<ConfigWarning>()
+    let baseline: Vec<str> = san_baseline_names()
+    for i in 0..baseline.len() {
+        let name: str = baseline[i].clone()
+        match san_env_get(name.clone()) {
+            .Some { value: ev } => pairs.push((name, ev)),
+            .None => (),
+        }
+    }
+    san_pair_set(mut pairs, "DOTENV_CONFIG_QUIET", "true")
+
+    for i in 0..server_env.len() {
+        let k: str = server_env[i].0.clone()
+        let raw_v: str = server_env[i].1.clone()
+        if is_blocked_env_name(k.clone()) {
+            warnings.push(ConfigWarning {
+                code: "W_ENV_BLOCKED",
+                server: "",
+                message: "blocked environment variable ${k}",
+            })
+            continue
+        }
+        let res: (str, Vec<str>) = expand_value(raw_v, secrets)
+        let expanded: str = res.0
+        let missing: Vec<str> = res.1
+        for j in 0..missing.len() {
+            warnings.push(ConfigWarning {
+                code: "W_ENV_MISSING",
+                server: "",
+                message: "environment variable ${k}: ${missing[j]}",
+            })
+        }
+        san_pair_set(mut pairs, k, expanded)
+    }
+    san_pair_set(mut pairs, "DOTENV_CONFIG_QUIET", "true")
+    (san_sort_pairs(pairs), warnings)
+}
+
+priv fn san_is_stripped_cp(cp: u32) -> bool {
+    if cp == 0x09u32 || cp == 0x0Au32 { return false }
+    if cp < 0x20u32 || cp == 0x7Fu32 { return true }
+    if cp >= 0x80u32 && cp <= 0x9Fu32 { return true }
+    if cp == 0x061Cu32 { return true }
+    if cp >= 0x200Bu32 && cp <= 0x200Fu32 { return true }
+    if cp >= 0x2028u32 && cp <= 0x202Eu32 { return true }
+    if cp >= 0x2060u32 && cp <= 0x2069u32 { return true }
+    if cp == 0xFEFFu32 { return true }
+    false
+}
+
+priv fn san_utf8_decode(b: [u8], at: u64) -> (u32, u64) {
+    let c: u8 = b[at]
+    if c < 0x80u8 { return (c.to_u32(), 1u64) }
+    if (c & 0xE0u8) == 0xC0u8 && at + 1u64 < b.len {
+        let cp: u32 = ((c & 0x1Fu8).to_u32() << 6u32) | (b[at + 1u64] & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if (c & 0xF0u8) == 0xE0u8 && at + 2u64 < b.len {
+        let cp: u32 = ((c & 0x0Fu8).to_u32() << 12u32)
+            | ((b[at + 1u64] & 0x3Fu8).to_u32() << 6u32)
+            | (b[at + 2u64] & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if (c & 0xF8u8) == 0xF0u8 && at + 3u64 < b.len {
+        let cp: u32 = ((c & 0x07u8).to_u32() << 18u32)
+            | ((b[at + 1u64] & 0x3Fu8).to_u32() << 12u32)
+            | ((b[at + 2u64] & 0x3Fu8).to_u32() << 6u32)
+            | (b[at + 3u64] & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (0xFFFDu32, 1u64)
+}
+
+/// Strips ANSI escape sequences, C0 controls (except LF/TAB), C1 controls, DEL,
+/// Unicode bidi/zero-width controls, and BOM from terminal-facing text.
+pub fn sanitize_terminal_text(raw: str) -> str {
+    let input: [u8] = raw
+    let stripped = std.bytes.Bytes.with_capacity(input.len)
+    let pending: ansi.Pending = .None
+    ansi.strip_into(input, mut pending, .All, mut stripped)
+    let b: [u8] = stripped.view_of()
+    let out = std.bytes.Bytes.with_capacity(b.len)
+    let i: u64 = 0u64
+    while i < b.len {
+        let dec: (u32, u64) = san_utf8_decode(b, i)
+        let cp: u32 = dec.0
+        let adv: u64 = dec.1
+        if !san_is_stripped_cp(cp) {
+            if cp == 0xFFFDu32 && adv == 1u64 && b[i] >= 0x80u8 {
+                out.push_bytes([0xEFu8, 0xBFu8, 0xBDu8])
+            } else {
+                out.push_bytes(b[i..i + adv])
+            }
+        }
+        i += adv
+    }
+    out.into_str_lossy()
+}

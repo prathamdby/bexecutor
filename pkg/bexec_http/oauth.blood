@@ -1,0 +1,1291 @@
+// OAuth 2.1 / RFC 9728 / RFC 8414 / RFC 7591 / RFC 7636 / RFC 9207 client primitives.
+namespace bexec.http
+
+/// Local OAuth options struct keeping the package DAG independent of `bexec_config`.
+@derive(Eq, Show)
+pub struct OAuthClientOptions {
+    pub client_id: str
+    pub client_secret: str
+    pub scopes: Vec<str>
+    pub redirect_host: str
+    pub callback_port: u16
+    pub auth_server_metadata_url: str
+}
+
+@derive(Eq, Show)
+pub struct OAuthMetadata {
+    pub resource: str
+    pub issuer: str
+    pub authorization_endpoint: str
+    pub token_endpoint: str
+    pub registration_endpoint: str
+    pub scopes_supported: Vec<str>
+    pub s256_supported: bool
+    pub cimd_supported: bool
+    pub iss_advertised: bool = false
+}
+
+@derive(Eq, Show)
+pub enum OAuthError {
+    Discovery(str),
+    Validation(str),
+    Http(str),
+    Token(str),
+    Callback(str),
+    Vault(str),
+}
+
+priv const OAUTH_HTTP_TIMEOUT_MS: u64 = 15_000u64
+priv const CALLBACK_READ_TIMEOUT_NS: u64 = 10 * 60 * 1_000_000_000u64
+priv const PKCE_VERIFIER_BYTES: u64 = 32u64
+
+priv fn oauth_fail(e: OAuthError) -> std.sys.IoError {
+    let msg: str = match e {
+        OAuthError.Discovery(m) => "OAuth discovery failed: $m",
+        OAuthError.Validation(m) => "OAuth validation failed: $m",
+        OAuthError.Http(m) => "OAuth HTTP error: $m",
+        OAuthError.Token(m) => "OAuth token error: $m",
+        OAuthError.Callback(m) => "OAuth callback error: $m",
+        OAuthError.Vault(m) => "OAuth vault error: $m",
+    }
+    std.sys.io(.Invalid, msg)
+}
+
+priv fn http_err_text(e: HttpUpstreamError) -> str {
+    "$e"
+}
+
+priv fn json_bool_field(v: std.json.Value, key: str) -> bool {
+    match field_opt(v, key) {
+        Option.Some { value: fv } => match fv.as_bool() {
+            Option.Some { value: b } => b,
+            Option.None {} => false,
+        },
+        Option.None {} => false,
+    }
+}
+
+priv fn json_u64_field(v: std.json.Value, key: str, fallback: u64) -> u64 {
+    match field_opt(v, key) {
+        Option.Some { value: fv } => match fv.as_i64() {
+            Option.Some { value: n } => if n > 0i64 { n.to_u64() } else { 0u64 },
+            Option.None {} => fallback,
+        },
+        Option.None {} => fallback,
+    }
+}
+
+priv fn lower_ascii_str(s: str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+    for i in 0..bytes.len {
+        out.push_byte(ascii_lower_byte(bytes[i]))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Extracts `resource_metadata`, `scope`, and `error` from a `WWW-Authenticate: Bearer ...` header.
+pub fn parse_www_authenticate(header: str) -> (str, str, str) {
+    let rm: str = ""
+    let scope: str = ""
+    let err: str = ""
+    let trimmed: str = header.trim()
+    if trimmed.len < 6u64 { return (rm, scope, err) }
+    if !starts_with_ci(trimmed, "bearer") { return (rm, scope, err) }
+    let bytes: [u8] = trimmed
+    let n: u64 = bytes.len
+    let i: u64 = 6u64
+    if i < n && bytes[i] != ' ' && bytes[i] != '\t' {
+        return (rm, scope, err)
+    }
+    while i < n {
+        while i < n && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == ',') { i += 1u64 }
+        if i >= n { break }
+        let key_start: u64 = i
+        while i < n && bytes[i] != '=' && bytes[i] != ',' && bytes[i] != ' ' && bytes[i] != '\t' { i += 1u64 }
+        let key_raw: str = std.text.from_utf8_lossy(bytes[key_start..i])
+        let key: str = lower_ascii_str(key_raw)
+        while i < n && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1u64 }
+        if i >= n { break }
+        if bytes[i] != '=' {
+            if bytes[i] == ',' { i += 1u64 }
+            continue
+        }
+        i += 1u64
+        while i < n && (bytes[i] == ' ' || bytes[i] == '\t') { i += 1u64 }
+        let val_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+        if i < n && bytes[i] == '"' {
+            i += 1u64
+            while i < n {
+                if bytes[i] == '\\' && i + 1u64 < n {
+                    val_b.push_byte(bytes[i + 1u64])
+                    i += 2u64
+                } else if bytes[i] == '"' {
+                    i += 1u64
+                    break
+                } else {
+                    val_b.push_byte(bytes[i])
+                    i += 1u64
+                }
+            }
+        } else {
+            while i < n && bytes[i] != ',' && bytes[i] != ' ' && bytes[i] != '\t' {
+                val_b.push_byte(bytes[i])
+                i += 1u64
+            }
+        }
+        let val: str = std.text.from_utf8_lossy(val_b.view_of())
+        if key == "resource_metadata" {
+            rm = val
+        } else if key == "scope" {
+            scope = val
+        } else if key == "error" {
+            err = val
+        }
+    }
+    (rm, scope, err)
+}
+
+priv struct JsonFetch {
+    status: u16,
+    text: str,
+    json: Option<std.json.Value>,
+    www_auth: str,
+}
+
+priv fn parse_maybe_json(text: str) -> Option<std.json.Value> {
+    let trimmed: str = text.trim()
+    if trimmed.len == 0u64 { return Option.None {} }
+    parse_json_value(trimmed)
+}
+
+priv fn fetch_json_get(
+    url: str,
+    allow_http: bool,
+    allow_private_ips: bool,
+    timeout_ms: u64,
+) -> Result<JsonFetch, OAuthError>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let empty_headers: Vec<(str, str)> = Vec.with_capacity<(str, str)>(0u64)
+    let req_res: Result<http.ClientRequest, HttpUpstreamError> = try {
+        Result.Ok { value: get_request(url, "application/json", empty_headers, Option.None {}, timeout_ms)? }
+    } catch { e => Result.Err { error: e } }
+    let req: http.ClientRequest = match req_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: OAuthError.Http(http_err_text(error)) },
+    }
+    let resp_res: Result<http.ClientResponse, HttpUpstreamError> = try {
+        Result.Ok { value: execute_http_request(req, allow_http, allow_private_ips)? }
+    } catch { e => Result.Err { error: e } }
+    let resp: http.ClientResponse = match resp_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: OAuthError.Http(http_err_text(error)) },
+    }
+    let status: u16 = resp.status
+    let www_auth: str = resp.header("WWW-Authenticate") ?? ""
+    let text: str = response_text(resp)
+    let json: Option<std.json.Value> = if status == 200u16 { parse_maybe_json(text) } else { parse_maybe_json(text) }
+    Result.Ok { value: JsonFetch { status: status, text: text, json: json, www_auth: www_auth } }
+}
+
+priv fn fetch_form_post(
+    url: str,
+    form_body: str,
+    allow_http: bool,
+    allow_private_ips: bool,
+    timeout_ms: u64,
+) -> Result<JsonFetch, OAuthError>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let extra_headers: Vec<(str, str)> = Vec.with_capacity<(str, str)>(0u64)
+    let req_res: Result<http.ClientRequest, HttpUpstreamError> = try {
+        Result.Ok { value: post_form_request(url, form_body, extra_headers, Option.None {}, timeout_ms)? }
+    } catch { e => Result.Err { error: e } }
+    let req: http.ClientRequest = match req_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: OAuthError.Http(http_err_text(error)) },
+    }
+    let resp_res: Result<http.ClientResponse, HttpUpstreamError> = try {
+        Result.Ok { value: execute_http_request(req, allow_http, allow_private_ips)? }
+    } catch { e => Result.Err { error: e } }
+    let resp: http.ClientResponse = match resp_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: OAuthError.Http(http_err_text(error)) },
+    }
+    let status: u16 = resp.status
+    let www_auth: str = resp.header("WWW-Authenticate") ?? ""
+    let text: str = response_text(resp)
+    let json: Option<std.json.Value> = parse_maybe_json(text)
+    Result.Ok { value: JsonFetch { status: status, text: text, json: json, www_auth: www_auth } }
+}
+
+priv fn fetch_json_post(
+    url: str,
+    body_json: str,
+    allow_http: bool,
+    allow_private_ips: bool,
+    timeout_ms: u64,
+) -> Result<JsonFetch, OAuthError>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+{
+    let empty_headers: Vec<(str, str)> = Vec.with_capacity<(str, str)>(0u64)
+    let req_res: Result<http.ClientRequest, HttpUpstreamError> = try {
+        Result.Ok { value: post_request(url, body_json, empty_headers, empty_headers, Option.None {}, timeout_ms)? }
+    } catch { e => Result.Err { error: e } }
+    let req: http.ClientRequest = match req_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: OAuthError.Http(http_err_text(error)) },
+    }
+    let resp_res: Result<http.ClientResponse, HttpUpstreamError> = try {
+        Result.Ok { value: execute_http_request(req, allow_http, allow_private_ips)? }
+    } catch { e => Result.Err { error: e } }
+    let resp: http.ClientResponse = match resp_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: OAuthError.Http(http_err_text(error)) },
+    }
+    let status: u16 = resp.status
+    let www_auth: str = resp.header("WWW-Authenticate") ?? ""
+    let text: str = response_text(resp)
+    let json: Option<std.json.Value> = parse_maybe_json(text)
+    Result.Ok { value: JsonFetch { status: status, text: text, json: json, www_auth: www_auth } }
+}
+
+priv fn url_path_only(u: http.Url) -> str {
+    let target: str = u.target.clone()
+    match find_byte_from(target, '?', 0u64) {
+        Option.Some { value: at } => target[0..at].clone(),
+        Option.None {} => target,
+    }
+}
+
+priv fn push_unique(mut list: Vec<str>, value: str) -> () {
+    for i in 0..list.len() {
+        if list[i] == value { return () }
+    }
+    list.push(value.clone())
+}
+
+priv fn well_known_prm_candidates(mcp_url: str, header_url: str) -> Result<Vec<str>, OAuthError> {
+    let out: Vec<str> = Vec.with_capacity<str>(4u64)
+    let trimmed_header: str = header_url.trim()
+    if trimmed_header.len > 0u64 {
+        out.push(trimmed_header.clone())
+    }
+    let u: http.Url = match parse_http_url(mcp_url) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: OAuthError.Validation(error) },
+    }
+    let origin: str = origin_prefix(u)
+    let path: str = url_path_only(u)
+    if path.len > 1u64 && path.starts_with("/") {
+        let suffix: str = path[1u64..path.len].clone()
+        out.push("${origin}/.well-known/oauth-protected-resource/${suffix}")
+    }
+    out.push("${origin}/.well-known/oauth-protected-resource")
+    // Deduplicate while preserving order.
+    let dedup: Vec<str> = Vec.with_capacity<str>(4u64)
+    for i in 0..out.len() {
+        push_unique(mut dedup, out[i].clone())
+    }
+    Result.Ok { value: dedup }
+}
+
+priv struct AsMetadata {
+    metadata: OAuthMetadata,
+}
+
+priv fn parse_prm_document(
+    doc: std.json.Value,
+    canonical_mcp: str,
+) -> Result<(Vec<str>, Vec<str>), OAuthError> {
+    if !doc.is_object() {
+        return Result.Err { error: OAuthError.Validation("PRM document is not a JSON object") }
+    }
+    let resource: str = json_str_field(doc, "resource")
+    if resource != canonical_mcp {
+        return Result.Err { error: OAuthError.Validation("PRM resource does not exactly match MCP server URL") }
+    }
+    let auth_servers: Vec<str> = match field_opt(doc, "authorization_servers") {
+        Option.Some { value: v } => string_list_from_value(v),
+        Option.None {} => Vec.with_capacity<str>(0u64),
+    }
+    if auth_servers.len() == 0u64 {
+        return Result.Err { error: OAuthError.Validation("PRM document has no authorization_servers") }
+    }
+    let scopes: Vec<str> = match field_opt(doc, "scopes_supported") {
+        Option.Some { value: v } => string_list_from_value(v),
+        Option.None {} => Vec.with_capacity<str>(0u64),
+    }
+    Result.Ok { value: (auth_servers, scopes) }
+}
+
+priv fn parse_as_document(
+    doc: std.json.Value,
+    expected_issuer: str,
+    resource: str,
+    fallback_scopes: Vec<str>,
+) -> Result<OAuthMetadata, OAuthError> {
+    if !doc.is_object() {
+        return Result.Err { error: OAuthError.Validation("AS metadata is not a JSON object") }
+    }
+    let issuer: str = json_str_field(doc, "issuer")
+    if issuer != expected_issuer {
+        return Result.Err { error: OAuthError.Validation("AS metadata issuer does not exactly match authorization server URL") }
+    }
+    let methods: Vec<str> = match field_opt(doc, "code_challenge_methods_supported") {
+        Option.Some { value: v } => string_list_from_value(v),
+        Option.None {} => Vec.with_capacity<str>(0u64),
+    }
+    let mut_has_s256: bool = false
+    for i in 0..methods.len() {
+        if methods[i] == "S256" { mut_has_s256 = true }
+    }
+    if !mut_has_s256 {
+        return Result.Err { error: OAuthError.Validation("AS metadata does not advertise PKCE S256") }
+    }
+    let auth_ep: str = json_str_field(doc, "authorization_endpoint")
+    let token_ep: str = json_str_field(doc, "token_endpoint")
+    if auth_ep.len == 0u64 || token_ep.len == 0u64 {
+        return Result.Err { error: OAuthError.Validation("AS metadata missing authorization_endpoint or token_endpoint") }
+    }
+    let reg_ep: str = json_str_field(doc, "registration_endpoint")
+    let scopes_from_as: Vec<str> = match field_opt(doc, "scopes_supported") {
+        Option.Some { value: v } => string_list_from_value(v),
+        Option.None {} => Vec.with_capacity<str>(0u64),
+    }
+    let scopes: Vec<str> = if scopes_from_as.len() > 0u64 { scopes_from_as } else { fallback_scopes }
+    let s256: bool = true
+    let cimd: bool = json_bool_field(doc, "client_id_metadata_document_supported")
+    let iss_adv: bool = json_bool_field(doc, "authorization_response_iss_parameter_supported")
+    Result.Ok { value: OAuthMetadata {
+        resource: resource.clone(),
+        issuer: issuer.clone(),
+        authorization_endpoint: auth_ep,
+        token_endpoint: token_ep,
+        registration_endpoint: reg_ep,
+        scopes_supported: scopes,
+        s256_supported: s256,
+        cimd_supported: cimd,
+        iss_advertised: iss_adv,
+    } }
+}
+
+priv fn as_probe_candidates(auth_server: str) -> Result<Vec<str>, OAuthError> {
+    let u: http.Url = match parse_http_url(auth_server) {
+        Result.Ok { value } => value,
+        Result.Err { error } => return Result.Err { error: OAuthError.Validation(error) },
+    }
+    let origin: str = origin_prefix(u)
+    let path: str = url_path_only(u)
+    let out: Vec<str> = Vec.with_capacity<str>(4u64)
+    let has_path: bool = path.len > 1u64 && path.starts_with("/")
+    if has_path {
+        out.push("${origin}/.well-known/oauth-authorization-server${path}")
+        out.push("${origin}/.well-known/oauth-authorization-server")
+        out.push("${origin}${path}/.well-known/openid-configuration")
+        out.push("${origin}/.well-known/openid-configuration")
+    } else {
+        out.push("${origin}/.well-known/oauth-authorization-server")
+        out.push("${origin}/.well-known/openid-configuration")
+    }
+    let dedup: Vec<str> = Vec.with_capacity<str>(4u64)
+    for i in 0..out.len() {
+        push_unique(mut dedup, out[i].clone())
+    }
+    Result.Ok { value: dedup }
+}
+
+/// Discovers RFC 9728 protected-resource metadata and RFC 8414/OIDC authorization-server metadata.
+pub fn discover_oauth(
+    mcp_url: str,
+    www_auth: str,
+    allow_http: bool,
+    allow_private_ips: bool,
+) -> OAuthMetadata
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { std.sys.IoError }
+{
+    let canonical_mcp: str = match canonical_resource_url(mcp_url) {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(OAuthError.Validation(error)),
+    }
+    let (header_rm, _scope, _err) = parse_www_authenticate(www_auth)
+    let prm_candidates: Vec<str> = match well_known_prm_candidates(mcp_url, header_rm) {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(error),
+    }
+    let got_auth_servers: Vec<str> = Vec.with_capacity<str>(0u64)
+    let got_scopes: Vec<str> = Vec.with_capacity<str>(0u64)
+    let found_prm: bool = false
+    for i in 0..prm_candidates.len() {
+        let fetch_res: Result<JsonFetch, OAuthError> = fetch_json_get(
+            prm_candidates[i].clone(),
+            allow_http,
+            allow_private_ips,
+            OAUTH_HTTP_TIMEOUT_MS,
+        )
+        let fetch: JsonFetch = match fetch_res {
+            Result.Ok { value } => value,
+            Result.Err { .. } => continue
+        }
+        if fetch.status != 200u16 { continue }
+        let doc: std.json.Value = match fetch.json {
+            Option.Some { value: v } => v,
+            Option.None {} => fail oauth_fail(OAuthError.Validation("PRM response is not valid JSON")),
+        }
+        let parsed: Result<(Vec<str>, Vec<str>), OAuthError> = parse_prm_document(doc, canonical_mcp)
+        match parsed {
+            Result.Ok { value } => {
+                let (servers, scopes) = value
+                got_auth_servers = servers
+                got_scopes = scopes
+                found_prm = true
+                break
+            },
+            Result.Err { error } => fail oauth_fail(error),
+        }
+    }
+    if !found_prm {
+        fail oauth_fail(OAuthError.Discovery("no protected resource metadata document found"))
+    }
+    let auth_server: str = got_auth_servers[0u64].clone()
+    let as_candidates: Vec<str> = match as_probe_candidates(auth_server) {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(error),
+    }
+    for i in 0..as_candidates.len() {
+        let fetch_res: Result<JsonFetch, OAuthError> = fetch_json_get(
+            as_candidates[i].clone(),
+            allow_http,
+            allow_private_ips,
+            OAUTH_HTTP_TIMEOUT_MS,
+        )
+        let fetch: JsonFetch = match fetch_res {
+            Result.Ok { value } => value,
+            Result.Err { .. } => continue
+        }
+        if fetch.status != 200u16 { continue }
+        let doc: std.json.Value = match fetch.json {
+            Option.Some { value: v } => v,
+            Option.None {} => fail oauth_fail(OAuthError.Validation("AS metadata response is not valid JSON")),
+        }
+        match parse_as_document(doc, auth_server, canonical_mcp, got_scopes.clone()) {
+            Result.Ok { value } => return value,
+            Result.Err { error } => fail oauth_fail(error),
+        }
+    }
+    fail oauth_fail(OAuthError.Discovery("no authorization server metadata found"))
+}
+
+/// Fetches an explicitly configured AS metadata URL and validates mandatory PKCE S256.
+priv fn discover_oauth_override(
+    mcp_url: str,
+    metadata_url: str,
+    allow_http: bool,
+    allow_private_ips: bool,
+) -> OAuthMetadata
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { std.sys.IoError }
+{
+    let canonical_mcp: str = match canonical_resource_url(mcp_url) {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(OAuthError.Validation(error)),
+    }
+    let fetch_res: Result<JsonFetch, OAuthError> = fetch_json_get(
+        metadata_url,
+        allow_http,
+        allow_private_ips,
+        OAUTH_HTTP_TIMEOUT_MS,
+    )
+    let fetch: JsonFetch = match fetch_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(error),
+    }
+    if fetch.status != 200u16 {
+        fail oauth_fail(OAuthError.Discovery("AS metadata override returned HTTP ${fetch.status}"))
+    }
+    let doc: std.json.Value = match fetch.json {
+        Option.Some { value: v } => v,
+        Option.None {} => fail oauth_fail(OAuthError.Validation("AS metadata override is not valid JSON")),
+    }
+    if !doc.is_object() {
+        fail oauth_fail(OAuthError.Validation("AS metadata override is not a JSON object"))
+    }
+    let issuer: str = json_str_field(doc, "issuer")
+    if issuer.len == 0u64 {
+        fail oauth_fail(OAuthError.Validation("AS metadata override missing issuer"))
+    }
+    match parse_as_document(doc, issuer, canonical_mcp, Vec.with_capacity<str>(0u64)) {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(error),
+    }
+}
+
+priv fn base64url_raw(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+/// Base64url-encodes bytes without padding.
+pub fn base64url_encode(bytes: [u8]) -> str {
+    base64url_raw(bytes)
+}
+
+/// Generates a 43-character URL-safe PKCE code verifier from 256 bits of entropy.
+pub fn pkce_generate_verifier() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let rnd: Vec<u8> = std.sys.Random.bytes(32u64)?
+    base64url_raw(rnd.view_of())
+}
+
+/// Computes `base64url(sha256(verifier))` without padding (RFC 7636 S256).
+pub fn pkce_s256_challenge(verifier: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(verifier)
+    base64url_raw(digest)
+}
+
+/// Validates RFC 9207 authorization-response `iss` against the recorded issuer.
+pub fn validate_rfc9207_iss(recorded_issuer: str, iss_advertised: bool, callback_iss: Option<str>) -> bool {
+    match callback_iss {
+        Option.Some { value: iss } => iss == recorded_issuer,
+        Option.None {} => !iss_advertised,
+    }
+}
+
+priv fn json_escape(s: str) -> str {
+    let bytes: [u8] = s
+    let out: str = ""
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b < 32u8 {
+            let hexchars: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+            let hi: u64 = (b.to_u32() >> 4u32).to_u64()
+            let lo: u64 = (b.to_u32() & 15u32).to_u64()
+            out.push("\\u00${hexchars[hi]}${hexchars[lo]}")
+        } else {
+            let one: str = std.text.from_utf8_lossy(bytes[i..i + 1u64])
+            out.push(one)
+        }
+    }
+    out
+}
+
+/// Performs RFC 7591 Dynamic Client Registration for a native public client.
+pub fn register_dynamic_client(
+    server_slug: str,
+    issuer: str,
+    registration_endpoint: str,
+    redirect_uri: str,
+    client_name: str,
+    allow_http: bool,
+    allow_private_ips: bool,
+) -> bexec.vault.ClientReg
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { std.sys.IoError }
+{
+    let safe_name: str = json_escape(client_name)
+    let safe_redirect: str = json_escape(redirect_uri)
+    let body: str = "{\"client_name\":\"$safe_name\",\"redirect_uris\":[\"$safe_redirect\"],\"application_type\":\"native\",\"token_endpoint_auth_method\":\"none\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"]}"
+    let fetch_res: Result<JsonFetch, OAuthError> = fetch_json_post(
+        registration_endpoint,
+        body,
+        allow_http,
+        allow_private_ips,
+        OAUTH_HTTP_TIMEOUT_MS,
+    )
+    let fetch: JsonFetch = match fetch_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(error),
+    }
+    if fetch.status != 201u16 && fetch.status != 200u16 {
+        fail oauth_fail(OAuthError.Discovery("dynamic client registration returned HTTP ${fetch.status}: ${fetch.text.trim()}"))
+    }
+    let doc: std.json.Value = match fetch.json {
+        Option.Some { value: v } => v,
+        Option.None {} => fail oauth_fail(OAuthError.Validation("DCR response is not valid JSON")),
+    }
+    if !doc.is_object() {
+        fail oauth_fail(OAuthError.Validation("DCR response is not a JSON object"))
+    }
+    let client_id: str = json_str_field(doc, "client_id")
+    if client_id.len == 0u64 {
+        fail oauth_fail(OAuthError.Validation("DCR response missing client_id"))
+    }
+    let client_secret: str = json_str_field(doc, "client_secret")
+    bexec.vault.ClientReg {
+        server: server_slug.clone(),
+        issuer: issuer.clone(),
+        client_id: client_id,
+        client_secret: client_secret,
+        redirect_uri: redirect_uri.clone(),
+    }
+}
+
+priv struct TokenReply {
+    access_token: str,
+    refresh_token: str,
+    expires_in_s: u64,
+    scope: str,
+    token_type: str,
+}
+
+priv fn parse_token_reply(text: str, prior_refresh: str, prior_scope: str) -> Result<TokenReply, OAuthError> {
+    let doc: std.json.Value = match parse_maybe_json(text) {
+        Option.Some { value: v } => v,
+        Option.None {} => return Result.Err { error: OAuthError.Token("token endpoint returned invalid JSON") },
+    }
+    if !doc.is_object() {
+        return Result.Err { error: OAuthError.Token("token endpoint returned a non-object JSON value") }
+    }
+    let err_val: str = json_str_field(doc, "error")
+    if err_val.len > 0u64 {
+        let desc: str = json_str_field(doc, "error_description")
+        let detail: str = if desc.len > 0u64 { desc } else { err_val }
+        return Result.Err { error: OAuthError.Token(detail) }
+    }
+    let access_token: str = json_str_field(doc, "access_token")
+    if access_token.len == 0u64 {
+        return Result.Err { error: OAuthError.Token("token endpoint response missing access_token") }
+    }
+    let rt: str = json_str_field(doc, "refresh_token")
+    let refresh_token: str = if rt.len > 0u64 { rt } else { prior_refresh.clone() }
+    let exp: u64 = json_u64_field(doc, "expires_in", 3_600u64)
+    let sc: str = json_str_field(doc, "scope")
+    let scope: str = if sc.len > 0u64 { sc } else { prior_scope.clone() }
+    let typ: str = json_str_field(doc, "token_type")
+    let token_type: str = if typ.len > 0u64 { typ } else { "Bearer" }
+    Result.Ok { value: TokenReply {
+        access_token,
+        refresh_token,
+        expires_in_s: exp,
+        scope,
+        token_type,
+    } }
+}
+
+priv fn now_seconds() -> u64 needs { std.sys.Clock } {
+    let ns: u64 = std.sys.Clock.now()
+    ns / 1_000_000_000u64
+}
+
+priv fn form_append(prefix: str, key: str, value: str) -> str {
+    let out: str = prefix.clone()
+    if out.len > 0u64 { out.push("&") }
+    std.url.encode_form(mut out, key)
+    out.push("=")
+    std.url.encode_form(mut out, value)
+    out
+}
+
+priv fn form_add_opt(prefix: str, key: str, value: str) -> str {
+    if value.len == 0u64 { return prefix.clone() }
+    form_append(prefix, key, value)
+}
+
+priv fn parse_query_params(query: str) -> Vec<(str, str)> {
+    return parse_query_params_inner(query)
+}
+
+priv fn parse_query_params_inner(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.with_capacity<(str, str)>(6u64)
+    let bytes: [u8] = query
+    let n: u64 = bytes.len
+    let mut_i: u64 = 0u64
+    while mut_i < n {
+        let start: u64 = mut_i
+        while mut_i < n && bytes[mut_i] != '&' { mut_i += 1u64 }
+        let pair_raw: str = query[start..mut_i]
+        let pair: str = pair_raw.clone()
+        if mut_i < n && bytes[mut_i] == '&' { mut_i += 1u64 }
+        if pair.len == 0u64 { continue }
+        let eq_at: Option<u64> = find_byte_from(pair, '=', 0u64)
+        let raw_key: str = match eq_at {
+            Option.Some { value: at } => pair[0..at].clone(),
+            Option.None {} => pair.clone(),
+        }
+        let raw_val: str = match eq_at {
+            Option.Some { value: at } => pair[at + 1u64..pair.len].clone(),
+            Option.None {} => "",
+        }
+        let key: str = decode_form_component(raw_key)
+        let val: str = decode_form_component(raw_val)
+        out.push((key, val))
+    }
+    out
+}
+
+priv fn decode_form_component(raw: str) -> str {
+    let plus_replaced: str = replace_plus(raw)
+    let out: str = ""
+    let ok: bool = try {
+        std.url.decode_component(plus_replaced, mut out)?
+        true
+    } catch { std.Malformed { .. } => false }
+    if ok { out } else { raw.clone() }
+}
+
+priv fn replace_plus(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out: str = ""
+    for i in 0..bytes.len {
+        if bytes[i] == '+' {
+            out.push(" ")
+        } else {
+            let one: str = std.text.from_utf8_lossy(bytes[i..i + 1u64])
+            out.push(one)
+        }
+    }
+    out
+}
+
+priv fn query_value(params: Vec<(str, str)>, key: str) -> Option<str> {
+    for i in 0..params.len() {
+        if params[i].0 == key {
+            return Option.Some { value: params[i].1.clone() }
+        }
+    }
+    Option.None {}
+}
+
+priv fn request_first_line(req: str) -> str {
+    let at: u64 = 0u64
+    std.text.next_field(req, "\r\n", mut at) ?? ""
+}
+
+priv fn header_value_ci(head: str, name: str) -> str {
+    let at: u64 = 0u64
+    loop {
+        let line: str = std.text.next_field(head, "\r\n", mut at) ?? ""
+        if line.len == 0u64 { break }
+        match find_byte_from(line, ':', 0u64) {
+            Option.Some { value: colon } => {
+                let key: str = lower_ascii_str(line[0..colon].trim())
+                if key == lower_ascii_str(name) {
+                    return line[colon + 1u64..line.len].trim()
+                }
+            },
+            Option.None {} => (),
+        }
+    }
+    ""
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len < 4u64 { return Option.None {} }
+    let last: u64 = buf.len - 4u64
+    for i in 0..=last {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return Option.Some { value: i + 4u64 }
+        }
+    }
+    Option.None {}
+}
+
+priv fn send_http_reply(fd: std.os.Fd, status: u16, reason: str, body: str) needs { std.sys.Net } {
+    let resp: str = "HTTP/1.1 ${status} ${reason}\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nPragma: no-cache\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+    let bytes: Vec<u8> = std.bytes.of_str(resp)
+    std.sys.Net.send(fd, bytes.view_of()) ?? ()
+}
+
+priv fn html_escape(s: str) -> str {
+    let bytes: [u8] = s
+    let out: str = ""
+    for i in 0..bytes.len {
+        let b: u8 = bytes[i]
+        if b == '<' {
+            out.push("&lt;")
+        } else if b == '>' {
+            out.push("&gt;")
+        } else if b == '&' {
+            out.push("&amp;")
+        } else if b == '"' {
+            out.push("&quot;")
+        } else {
+            let one: str = std.text.from_utf8_lossy(bytes[i..i + 1u64])
+            out.push(one)
+        }
+    }
+    out
+}
+
+priv fn maybe_launch_browser(url: str, enabled: bool) needs { std.sys.Process, std.sys.Env } {
+    if !enabled { return () }
+    match std.sys.Env.var_non_empty("SSH_CONNECTION") {
+        Option.Some { .. } => return (),
+        Option.None {} => (),
+    }
+    let mac: bool = std.os.target() is .MacOs
+    let opt_bin: Option<str> = if mac {
+        Option.Some { value: "/usr/bin/open" }
+    } else {
+        match std.sys.Env.var_non_empty("DISPLAY") {
+            Option.Some { .. } => Option.Some { value: "xdg-open" },
+            Option.None {} => match std.sys.Env.var_non_empty("WAYLAND_DISPLAY") {
+                Option.Some { .. } => Option.Some { value: "xdg-open" },
+                Option.None {} => Option.None {},
+            },
+        }
+    }
+    let bin: str = match opt_bin {
+        Option.Some { value } => value,
+        Option.None {} => return (),
+    }
+    let cmd: std.sys.Command = std.sys.command(bin)
+    std.sys.arg(mut cmd, url)
+    let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: true,
+        })? }
+    } catch { std.sys.IoError { .. } => return () }
+    let child: std.sys.IoChild = match spawn_res {
+        Result.Ok { value } => value,
+        Result.Err { .. } => return (),
+    }
+    match std.sys.IoChild.detach(move child) {
+        Result.Ok { .. } => (),
+        Result.Err { error } => {
+            let std.sys.IoDetachError { child: orphan, .. } = error
+            std.sys.IoChild.abort(move orphan)
+        },
+    }
+}
+
+priv fn exchange_authorization_code(
+    token_endpoint: str,
+    code: str,
+    redirect_uri: str,
+    client_id: str,
+    client_secret: str,
+    code_verifier: str,
+    resource: str,
+    allow_http: bool,
+    allow_private_ips: bool,
+) -> TokenReply
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { std.sys.IoError }
+{
+    let body: str = ""
+    body = form_append(body, "grant_type", "authorization_code")
+    body = form_append(body, "code", code)
+    body = form_append(body, "redirect_uri", redirect_uri)
+    body = form_append(body, "client_id", client_id)
+    body = form_add_opt(body, "client_secret", client_secret)
+    body = form_append(body, "code_verifier", code_verifier)
+    body = form_append(body, "resource", resource)
+    let fetch_res: Result<JsonFetch, OAuthError> = fetch_form_post(
+        token_endpoint,
+        body,
+        allow_http,
+        allow_private_ips,
+        OAUTH_HTTP_TIMEOUT_MS,
+    )
+    let fetch: JsonFetch = match fetch_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(error),
+    }
+    if fetch.status != 200u16 {
+        fail oauth_fail(OAuthError.Token("token endpoint returned HTTP ${fetch.status}: ${fetch.text.trim()}"))
+    }
+    match parse_token_reply(fetch.text, "", "") {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(error),
+    }
+}
+
+/// Runs the full loopback interactive authorization-code + PKCE login and persists the grant.
+pub fn run_interactive_login(
+    server_slug: str,
+    mcp_url: str,
+    oauth_cfg: Option<OAuthClientOptions>,
+    mut vault: bexec.vault.Vault,
+    redirect_host: str,
+    port: u16,
+    open_browser: bool,
+    allow_http: bool,
+    allow_private_ips: bool,
+) -> bexec.vault.OAuthGrant
+    needs { std.os.Libc, std.sys.Net, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns }
+    fails { std.sys.IoError }
+{
+    let cfg_client_id: str = ""
+    let cfg_client_secret: str = ""
+    let cfg_scopes: Vec<str> = Vec.with_capacity<str>(0u64)
+    let cfg_redirect_host: str = ""
+    let cfg_port: u16 = 0u16
+    let cfg_metadata_url: str = ""
+    match oauth_cfg {
+        Option.Some { value: opts } => {
+            cfg_client_id = opts.client_id.clone()
+            cfg_client_secret = opts.client_secret.clone()
+            cfg_scopes = opts.scopes.clone()
+            cfg_redirect_host = opts.redirect_host.clone()
+            cfg_port = opts.callback_port
+            cfg_metadata_url = opts.auth_server_metadata_url.clone()
+        },
+        Option.None {} => (),
+    }
+    let resolved_host: str = if redirect_host.len > 0u64 {
+        redirect_host.clone()
+    } else if cfg_redirect_host.len > 0u64 {
+        cfg_redirect_host.clone()
+    } else {
+        "127.0.0.1"
+    }
+    let bind_port: u16 = if port > 0u16 { port } else { cfg_port }
+    let listen_res: Result<std.os.Fd, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(bind_port),
+            std.sys.ListenOptions { backlog: 8i32 },
+        )? }
+    } catch { e => Result.Err { error: e } }
+    let listener: std.os.Fd = match listen_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(OAuthError.Callback("failed to bind loopback callback listener: $error")),
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let local_port_res: Result<u16, std.sys.IoError> = try {
+        Result.Ok { value: std.sys.Net.local_port(listener)? }
+    } catch { e => Result.Err { error: e } }
+    let actual_port: u16 = match local_port_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(OAuthError.Callback("failed to read loopback callback port: $error")),
+    }
+    let redirect_uri: str = "http://${resolved_host}:${actual_port}/cb/${server_slug}"
+    let metadata: OAuthMetadata = if cfg_metadata_url.len > 0u64 {
+        discover_oauth_override(mcp_url, cfg_metadata_url, allow_http, allow_private_ips)?
+    } else {
+        discover_oauth(mcp_url, "", allow_http, allow_private_ips)?
+    }
+    let client_id: str = ""
+    let client_secret: str = ""
+    if cfg_client_id.len > 0u64 {
+        client_id = cfg_client_id.clone()
+        client_secret = cfg_client_secret.clone()
+    } else {
+        let existing: Option<bexec.vault.ClientReg> = bexec.vault.Vault.get_client_reg(
+            vault,
+            server_slug,
+            metadata.issuer,
+        )
+        let need_register: bool = false
+        match existing {
+            Option.Some { value: reg } => {
+                if reg.redirect_uri == redirect_uri {
+                    client_id = reg.client_id.clone()
+                    client_secret = reg.client_secret.clone()
+                } else {
+                    need_register = true
+                }
+            },
+            Option.None {} => need_register = true,
+        }
+        if need_register {
+            if metadata.registration_endpoint.len == 0u64 {
+                fail oauth_fail(OAuthError.Discovery("no OAuth client_id configured and AS exposes no registration_endpoint"))
+            }
+            let reg: bexec.vault.ClientReg = register_dynamic_client(
+                server_slug,
+                metadata.issuer,
+                metadata.registration_endpoint,
+                redirect_uri,
+                "bexecutor",
+                allow_http,
+                allow_private_ips,
+            )?
+            client_id = reg.client_id.clone()
+            client_secret = reg.client_secret.clone()
+            let put_reg: Result<(), bexec.vault.VaultError> = try {
+                bexec.vault.Vault.put_client_reg(mut vault, reg.clone())?
+                Result.Ok { value: () }
+            } catch { e => Result.Err { error: e } }
+            match put_reg {
+                Result.Ok { .. } => (),
+                Result.Err { error } => fail oauth_fail(OAuthError.Vault("$error")),
+            }
+        }
+    }
+    let mut_scopes: str = ""
+    if cfg_scopes.len() > 0u64 {
+        for i in 0..cfg_scopes.len() {
+            if i > 0u64 { mut_scopes.push(" ") }
+            mut_scopes.push(cfg_scopes[i].clone())
+        }
+    } else if metadata.scopes_supported.len() > 0u64 {
+        for i in 0..metadata.scopes_supported.len() {
+            if i > 0u64 { mut_scopes.push(" ") }
+            mut_scopes.push(metadata.scopes_supported[i].clone())
+        }
+    }
+    let verifier_res: Result<str, std.os.Errno> = try {
+        Result.Ok { value: pkce_generate_verifier()? }
+    } catch { e => Result.Err { error: e } }
+    let verifier: str = match verifier_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(OAuthError.Token("failed to generate PKCE verifier: $error")),
+    }
+    let challenge: str = pkce_s256_challenge(verifier)
+    let state_res: Result<Vec<u8>, std.os.Errno> = try {
+        Result.Ok { value: std.sys.Random.bytes(32u64)? }
+    } catch { e => Result.Err { error: e } }
+    let state_bytes: Vec<u8> = match state_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(OAuthError.Token("failed to generate OAuth state: $error")),
+    }
+    let state: str = base64url_encode(state_bytes.view_of())
+    let auth_url: str = metadata.authorization_endpoint.clone()
+    std.url.push_query(mut auth_url, "response_type", "code")
+    std.url.push_query(mut auth_url, "client_id", client_id.clone())
+    std.url.push_query(mut auth_url, "redirect_uri", redirect_uri.clone())
+    std.url.push_query(mut auth_url, "code_challenge", challenge.clone())
+    std.url.push_query(mut auth_url, "code_challenge_method", "S256")
+    std.url.push_query(mut auth_url, "state", state.clone())
+    std.url.push_query(mut auth_url, "resource", metadata.resource.clone())
+    if mut_scopes.len > 0u64 {
+        std.url.push_query(mut auth_url, "scope", mut_scopes.clone())
+    }
+    let banner: str = "Authorize bexecutor access for ${server_slug}:\n${auth_url}\n"
+    std.os.write_stderr(banner)
+    maybe_launch_browser(auth_url.clone(), open_browser)
+
+    let expected_path: str = "/cb/${server_slug}"
+    let expected_host: str = "${resolved_host}:${actual_port}"
+    let deadline: u64 = std.sys.Clock.now() + CALLBACK_READ_TIMEOUT_NS
+    let auth_code: str = ""
+    let callback_iss: Option<str> = Option.None {}
+    let callback_done: bool = false
+    while !callback_done && std.sys.Clock.now() < deadline {
+        let accept_res: Result<std.os.Fd, std.sys.IoError> = try {
+            Result.Ok { value: std.sys.Net.accept(listener)? }
+        } catch { e => Result.Err { error: e } }
+        let peer: std.os.Fd = match accept_res {
+            Result.Ok { value } => value,
+            Result.Err { error } => fail oauth_fail(OAuthError.Callback("failed to accept callback connection: $error")),
+        }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let head_end: u64 = 0u64
+        while head_end == 0u64 && std.sys.Clock.now() < deadline {
+            let n: u64 = try { std.sys.Net.recv_upto(peer, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if n == 0u64 { break }
+            match find_header_end(buf.view_of()) {
+                Option.Some { value: at } => head_end = at,
+                Option.None {} => (),
+            }
+        }
+        if head_end == 0u64 {
+            std.sys.Net.close_quiet(move peer)
+            continue
+        }
+        let req_text: str = std.text.from_utf8_lossy(buf.view_of()[0..head_end])
+        let first: str = request_first_line(req_text)
+        let sp1: u64 = first.find(" ") ?? 0u64
+        let method: str = first[0..sp1].clone()
+        let rest: str = first[sp1 + 1u64..first.len].clone()
+        let sp2: u64 = rest.find(" ") ?? rest.len
+        let target_path: str = rest[0..sp2].clone()
+        let host_hdr: str = header_value_ci(req_text, "Host")
+        let host_ok: bool = lower_ascii_str(host_hdr) == lower_ascii_str(expected_host)
+        let q_at: Option<u64> = find_byte_from(target_path, '?', 0u64)
+        let path_only: str = match q_at {
+            Option.Some { value: at } => target_path[0..at].clone(),
+            Option.None {} => target_path.clone(),
+        }
+        let query: str = match q_at {
+            Option.Some { value: at } => target_path[at + 1u64..target_path.len].clone(),
+            Option.None {} => "",
+        }
+        if path_only == "/favicon.ico" {
+            send_http_reply(peer, 404u16, "Not Found", "not found")
+            std.sys.Net.close_quiet(move peer)
+            continue
+        }
+        if method != "GET" {
+            send_http_reply(peer, 405u16, "Method Not Allowed", "method not allowed")
+            std.sys.Net.close_quiet(move peer)
+            fail oauth_fail(OAuthError.Callback("callback method must be GET"))
+        }
+        if !host_ok {
+            let bad_host: str = "Invalid Host header."
+            send_http_reply(peer, 400u16, "Bad Request", bad_host)
+            std.sys.Net.close_quiet(move peer)
+            fail oauth_fail(OAuthError.Callback("callback Host header mismatch: ${host_hdr}"))
+        }
+        if path_only != expected_path {
+            send_http_reply(peer, 404u16, "Not Found", "unknown callback path")
+            std.sys.Net.close_quiet(move peer)
+            continue
+        }
+        let params: Vec<(str, str)> = parse_query_params(query)
+        let cb_state: str = match query_value(params.clone(), "state") {
+            Option.Some { value } => value,
+            Option.None {} => "",
+        }
+        if cb_state != state {
+            let msg: str = "State mismatch; authorization rejected."
+            send_http_reply(peer, 400u16, "Bad Request", msg)
+            std.sys.Net.close_quiet(move peer)
+            fail oauth_fail(OAuthError.Callback("OAuth state did not match callback"))
+        }
+        let cb_iss: Option<str> = query_value(params.clone(), "iss")
+        let cb_err: str = match query_value(params.clone(), "error") {
+            Option.Some { value } => value,
+            Option.None {} => "",
+        }
+        let cb_err_desc: str = match query_value(params.clone(), "error_description") {
+            Option.Some { value } => value,
+            Option.None {} => "",
+        }
+        if cb_err.len > 0u64 {
+            let detail: str = if cb_err_desc.len > 0u64 { cb_err_desc.clone() } else { cb_err.clone() }
+            let body: str = "<!doctype html><html><body><h1>Authorization failed</h1><p>${html_escape(detail.clone())}</p></body></html>"
+            send_http_reply(peer, 200u16, "OK", body)
+            std.sys.Net.close_quiet(move peer)
+            fail oauth_fail(OAuthError.Callback("authorization denied: ${detail}"))
+        }
+        if !validate_rfc9207_iss(metadata.issuer, metadata.iss_advertised, cb_iss.clone()) {
+            let msg: str = "Issuer mismatch (RFC 9207); authorization rejected."
+            send_http_reply(peer, 400u16, "Bad Request", msg)
+            std.sys.Net.close_quiet(move peer)
+            fail oauth_fail(OAuthError.Callback("RFC 9207 iss validation failed"))
+        }
+        let cb_code: str = match query_value(params.clone(), "code") {
+            Option.Some { value } => value,
+            Option.None {} => "",
+        }
+        if cb_code.len == 0u64 {
+            let msg: str = "Missing authorization code."
+            send_http_reply(peer, 400u16, "Bad Request", msg)
+            std.sys.Net.close_quiet(move peer)
+            fail oauth_fail(OAuthError.Callback("callback missing authorization code"))
+        }
+        auth_code = cb_code
+        callback_iss = cb_iss
+        let ok_body: str = "<!doctype html><html><head><title>bexecutor authorization complete</title></head><body><h1>Authorization complete</h1><p>You can close this window and return to the terminal.</p></body></html>"
+        send_http_reply(peer, 200u16, "OK", ok_body)
+        std.sys.Net.close_quiet(move peer)
+        callback_done = true
+    }
+    if !callback_done {
+        fail oauth_fail(OAuthError.Callback("timed out waiting for OAuth callback"))
+    }
+    let callback_iss_final: Option<str> = callback_iss
+    let _ = callback_iss_final
+    let token: TokenReply = exchange_authorization_code(
+        metadata.token_endpoint,
+        auth_code,
+        redirect_uri,
+        client_id,
+        client_secret,
+        verifier,
+        metadata.resource,
+        allow_http,
+        allow_private_ips,
+    )?
+    let expires_at: u64 = now_seconds() + token.expires_in_s
+    let grant: bexec.vault.OAuthGrant = bexec.vault.OAuthGrant {
+        server: server_slug.clone(),
+        issuer: metadata.issuer.clone(),
+        resource: metadata.resource.clone(),
+        client_id: client_id.clone(),
+        access_token: token.access_token,
+        refresh_token: token.refresh_token,
+        expires_at_s: expires_at,
+        scopes: if token.scope.len > 0u64 { token.scope } else { mut_scopes.clone() },
+        generation: 0u64,
+    }
+    let put_res: Result<(), bexec.vault.VaultError> = try {
+        bexec.vault.Vault.put_oauth_grant(mut vault, grant) ?
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+    match put_res {
+        Result.Ok { .. } => (),
+        Result.Err { error } => fail oauth_fail(OAuthError.Vault("$error")),
+    }
+    let stored: Option<bexec.vault.OAuthGrant> = bexec.vault.Vault.get_oauth_grant(
+        vault,
+        server_slug,
+        metadata.issuer,
+        metadata.resource,
+    )
+    match stored {
+        Option.Some { value: g } => g,
+        Option.None {} => fail oauth_fail(OAuthError.Vault("persisted OAuth grant not found")),
+    }
+}
+
+/// Proactively refreshes an OAuth grant near expiry and returns the rotated grant (`generation + 1`).
+pub fn refresh_token_if_needed(
+    server_slug: str,
+    grant: bexec.vault.OAuthGrant,
+    token_endpoint: str,
+    client_secret: str,
+    now_s: u64,
+    allow_http: bool,
+    allow_private_ips: bool,
+) -> Option<bexec.vault.OAuthGrant>
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
+    fails { std.sys.IoError }
+{
+    if grant.expires_at_s == 0u64 {
+        return Option.None {}
+    }
+    let remaining: u64 = if grant.expires_at_s > now_s { grant.expires_at_s - now_s } else { 0u64 }
+    let pct: u64 = remaining / 10u64
+    let capped: u64 = if pct > 300u64 { 300u64 } else { pct }
+    let threshold: u64 = if capped < 60u64 { 60u64 } else { capped }
+    if remaining > threshold {
+        return Option.None {}
+    }
+    if grant.refresh_token.len == 0u64 {
+        fail oauth_fail(OAuthError.Token("grant is near expiry but has no refresh_token"))
+    }
+    let body: str = ""
+    body = form_append(body, "grant_type", "refresh_token")
+    body = form_append(body, "refresh_token", grant.refresh_token)
+    body = form_append(body, "client_id", grant.client_id)
+    body = form_add_opt(body, "client_secret", client_secret)
+    body = form_append(body, "resource", grant.resource)
+    let fetch_res: Result<JsonFetch, OAuthError> = fetch_form_post(
+        token_endpoint,
+        body,
+        allow_http,
+        allow_private_ips,
+        OAUTH_HTTP_TIMEOUT_MS,
+    )
+    let fetch: JsonFetch = match fetch_res {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(error),
+    }
+    if fetch.status != 200u16 {
+        fail oauth_fail(OAuthError.Token("token refresh returned HTTP ${fetch.status}: ${fetch.text.trim()}"))
+    }
+    let token: TokenReply = match parse_token_reply(fetch.text, grant.refresh_token, grant.scopes) {
+        Result.Ok { value } => value,
+        Result.Err { error } => fail oauth_fail(error),
+    }
+    let rotated: bexec.vault.OAuthGrant = bexec.vault.OAuthGrant {
+        server: server_slug.clone(),
+        issuer: grant.issuer.clone(),
+        resource: grant.resource.clone(),
+        client_id: grant.client_id.clone(),
+        access_token: token.access_token,
+        refresh_token: token.refresh_token,
+        expires_at_s: now_s + token.expires_in_s,
+        scopes: if token.scope.len > 0u64 { token.scope } else { token.scope.clone() },
+        generation: grant.generation + 1u64,
+    }
+    Option.Some { value: rotated }
+}

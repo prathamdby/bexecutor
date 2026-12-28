@@ -1,0 +1,185 @@
+// Platform configuration, state, cache, backup, and log paths for bexecutor.
+namespace bexec.config
+
+pub const CONFIG_VERSION: u64 = 1u64
+
+pub const APP_DIR_NAME: str = "bexecutor"
+pub const CONFIG_FILE_NAME: str = "mcp.json"
+
+pub struct AppPaths {
+    pub config_dir: str
+    pub config_file: str
+    pub state_dir: str
+    pub cache_dir: str
+    pub backups_dir: str
+    pub logs_dir: str
+}
+
+/// True for an absolute POSIX path free of NUL and control bytes.
+priv fn pth_is_abs_clean(path: str) -> bool {
+    let b: [u8] = path
+    if b.len == 0u64 || b[0u64] != '/' {
+        return false
+    }
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c == 0u8 || c < 0x20u8 || c == 0x7fu8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Removes trailing slashes while keeping `/` itself intact.
+priv fn pth_trim_dir(path: str) -> str {
+    let b: [u8] = path
+    if b.len <= 1u64 {
+        return path.clone()
+    }
+    let end: u64 = b.len
+    while end > 1u64 && b[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    if end == b.len {
+        return path.clone()
+    }
+    std.text.from_utf8_slice(b[0..end]) ?? path.clone()
+}
+
+/// Byte-level parent directory of `path`, or empty when there is no separator.
+priv fn pth_parent(path: str) -> str {
+    let b: [u8] = path
+    let end: u64 = b.len
+    if end == 0u64 {
+        return ""
+    }
+    let i: u64 = end
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == '/' {
+            if i == 0u64 {
+                return "/"
+            }
+            return std.text.from_utf8_slice(b[0..i]) ?? ""
+        }
+    }
+    ""
+}
+
+priv fn pth_linux_paths(home: str) -> AppPaths {
+    let config_dir: str = std.path.join(home, ".config/bexecutor")
+    let state_dir: str = std.path.join(home, ".local/state/bexecutor")
+    let cache_dir: str = std.path.join(home, ".cache/bexecutor")
+    AppPaths {
+        config_dir: config_dir.clone(),
+        config_file: std.path.join(config_dir, CONFIG_FILE_NAME),
+        state_dir: state_dir.clone(),
+        cache_dir: cache_dir,
+        backups_dir: std.path.join(state_dir, "backups"),
+        logs_dir: std.path.join(state_dir, "logs"),
+    }
+}
+
+priv fn pth_macos_paths(home: str) -> AppPaths {
+    let app_dir: str = std.path.join(home, "Library/Application Support/bexecutor")
+    let state_dir: str = std.path.join(app_dir, "state")
+    let cache_dir: str = std.path.join(home, "Library/Caches/bexecutor")
+    AppPaths {
+        config_dir: app_dir.clone(),
+        config_file: std.path.join(app_dir, CONFIG_FILE_NAME),
+        state_dir: state_dir.clone(),
+        cache_dir: cache_dir,
+        backups_dir: std.path.join(state_dir, "backups"),
+        logs_dir: std.path.join(state_dir, "logs"),
+    }
+}
+
+/// Builds the Linux XDG layout with `root` treated as the home directory.
+/// Intended for tests that need isolated paths without touching `$HOME`.
+pub fn paths_in_root(root: str) -> AppPaths {
+    let base: str = if root.len == 0u64 {
+        "/"
+    } else {
+        pth_trim_dir(root)
+    }
+    pth_linux_paths(base)
+}
+
+priv fn pth_home() -> str needs { std.sys.Env } {
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if !pth_is_abs_clean(home) {
+        return "/"
+    }
+    pth_trim_dir(home)
+}
+
+/// Resolves application paths honoring explicit overrides, BEXECUTOR_* path
+/// overrides, Linux XDG base directories, and platform defaults.
+/// Relative or malformed overrides are ignored safely.
+pub fn resolve_paths(config_override: Option<str>) -> AppPaths needs { std.sys.Env } {
+    let home: str = pth_home()
+    let linux: bool = std.os.target() is .Linux
+    let paths: AppPaths = if linux { pth_linux_paths(home) } else { pth_macos_paths(home) }
+
+    if linux {
+        let xdg_config: str = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+        if pth_is_abs_clean(xdg_config) {
+            let dir: str = std.path.join(pth_trim_dir(xdg_config), APP_DIR_NAME)
+            paths.config_dir = dir.clone()
+            paths.config_file = std.path.join(dir, CONFIG_FILE_NAME)
+        }
+        let xdg_state: str = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+        if pth_is_abs_clean(xdg_state) {
+            paths.state_dir = std.path.join(pth_trim_dir(xdg_state), APP_DIR_NAME)
+        }
+        let xdg_cache: str = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+        if pth_is_abs_clean(xdg_cache) {
+            paths.cache_dir = std.path.join(pth_trim_dir(xdg_cache), APP_DIR_NAME)
+        }
+    }
+
+    let cfg_home: str = std.sys.Env.var("BEXECUTOR_CONFIG_HOME") ?? ""
+    if pth_is_abs_clean(cfg_home) {
+        let dir: str = pth_trim_dir(cfg_home)
+        paths.config_dir = dir.clone()
+        paths.config_file = std.path.join(dir, CONFIG_FILE_NAME)
+    }
+
+    let cfg_file_env: str = std.sys.Env.var("BEXECUTOR_CONFIG") ?? ""
+    if pth_is_abs_clean(cfg_file_env) {
+        let file: str = pth_trim_dir(cfg_file_env)
+        paths.config_file = file.clone()
+        let parent: str = pth_parent(file)
+        if parent.len > 0u64 {
+            paths.config_dir = parent
+        }
+    }
+
+    match config_override {
+        Option.Some { value } => {
+            if pth_is_abs_clean(value) {
+                let file: str = pth_trim_dir(value)
+                paths.config_file = file.clone()
+                let parent: str = pth_parent(file)
+                if parent.len > 0u64 {
+                    paths.config_dir = parent
+                }
+            }
+        },
+        Option.None {} => (),
+    }
+
+    let state_env: str = std.sys.Env.var("BEXECUTOR_STATE_HOME") ?? ""
+    if pth_is_abs_clean(state_env) {
+        paths.state_dir = pth_trim_dir(state_env)
+    }
+
+    let cache_env: str = std.sys.Env.var("BEXECUTOR_CACHE_HOME") ?? ""
+    if pth_is_abs_clean(cache_env) {
+        paths.cache_dir = pth_trim_dir(cache_env)
+    }
+
+    paths.backups_dir = std.path.join(paths.state_dir, "backups")
+    paths.logs_dir = std.path.join(paths.state_dir, "logs")
+    paths
+}

@@ -1,0 +1,187 @@
+// Bounded per-server stderr ring buffer and structured (secret-redacted) daemon log ring.
+namespace bexec.daemon
+
+pub const STDERR_RING_MAX_BYTES: u64 = 65_536u64;
+pub const LOG_RING_MAX_ENTRIES: u64 = 1_024u64;
+
+pub struct StderrRing {
+    pub max_bytes: u64,
+    pub buf: Vec<u8>,
+    pub total_bytes: u64,
+    pub dropped_bytes: u64,
+}
+
+pub fn StderrRing.new() -> StderrRing {
+    StderrRing {
+        max_bytes: STDERR_RING_MAX_BYTES,
+        buf: Vec.with_capacity<u8>(1024u64),
+        total_bytes: 0u64,
+        dropped_bytes: 0u64,
+    }
+}
+
+pub fn StderrRing.with_capacity(max_bytes: u64) -> StderrRing {
+    let cap: u64 = if max_bytes == 0u64 { 1u64 } else { max_bytes }
+    StderrRing {
+        max_bytes: cap,
+        buf: Vec.with_capacity<u8>(if cap < 1024u64 { cap } else { 1024u64 }),
+        total_bytes: 0u64,
+        dropped_bytes: 0u64,
+    }
+}
+
+pub fn StderrRing.push_bytes(mut r: StderrRing, bytes: [u8]) {
+    if bytes.len == 0u64 {
+        return
+    }
+    r.total_bytes += bytes.len
+    if bytes.len >= r.max_bytes {
+        let keep_start: u64 = bytes.len - r.max_bytes
+        r.dropped_bytes += r.buf.len() + keep_start
+        r.buf.clear()
+        for i in keep_start..bytes.len {
+            r.buf.push(bytes[i])
+        }
+        return
+    }
+    let combined: u64 = r.buf.len() + bytes.len
+    if combined > r.max_bytes {
+        let overflow: u64 = combined - r.max_bytes
+        let keep: u64 = r.buf.len() - overflow
+        for i in 0..keep {
+            r.buf[i] = r.buf[i + overflow]
+        }
+        r.buf.truncate(keep)
+        r.dropped_bytes += overflow
+    }
+    for i in 0..bytes.len {
+        r.buf.push(bytes[i])
+    }
+}
+
+pub fn StderrRing.tail_str(r: StderrRing, max_bytes: u64) -> str {
+    if r.buf.len() == 0u64 {
+        return ""
+    }
+    let want: u64 = if max_bytes == 0u64 || max_bytes > r.buf.len() { r.buf.len() } else { max_bytes }
+    let start: u64 = r.buf.len() - want
+    let bytes: [u8] = r.buf.view_of()
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(want)
+    scratch.push_bytes(bytes[start..r.buf.len()])
+    let raw: str = scratch.into_str_lossy()
+    bexec.config.sanitize_terminal_text(raw)
+}
+
+pub fn StderrRing.total_bytes(r: StderrRing) -> u64 {
+    r.total_bytes
+}
+
+pub fn StderrRing.dropped_bytes(r: StderrRing) -> u64 {
+    r.dropped_bytes
+}
+
+pub fn StderrRing.len(r: StderrRing) -> u64 {
+    r.buf.len()
+}
+
+pub fn StderrRing.clear(mut r: StderrRing) {
+    r.buf.clear()
+}
+
+pub struct LogEntry {
+    pub ts_ms: u64,
+    pub level: str,
+    pub server: str,
+    pub message: str,
+}
+
+pub struct LogRing {
+    pub max_entries: u64,
+    pub entries: Vec<LogEntry>,
+    pub dropped: u64,
+}
+
+pub fn LogRing.new() -> LogRing {
+    LogRing {
+        max_entries: LOG_RING_MAX_ENTRIES,
+        entries: Vec.with_capacity<LogEntry>(64u64),
+        dropped: 0u64,
+    }
+}
+
+pub fn LogRing.with_capacity(max_entries: u64) -> LogRing {
+    let cap: u64 = if max_entries == 0u64 { 1u64 } else { max_entries }
+    LogRing {
+        max_entries: cap,
+        entries: Vec.with_capacity<LogEntry>(if cap < 64u64 { cap } else { 64u64 }),
+        dropped: 0u64,
+    }
+}
+
+pub fn LogRing.push(mut r: LogRing, ts_ms: u64, level: str, server: str, message: str, secrets: [str]) {
+    let clean: str = if secrets.len > 0u64 {
+        bexec.vault.redact_secrets_in_text(message, secrets)
+    } else {
+        message
+    }
+    if r.entries.len() >= r.max_entries {
+        let n: u64 = r.entries.len()
+        for i in 0..n - 1u64 {
+            let e: LogEntry = r.entries[i + 1u64]
+            r.entries[i] = LogEntry {
+                ts_ms: e.ts_ms,
+                level: e.level.clone(),
+                server: e.server.clone(),
+                message: e.message.clone(),
+            }
+        }
+        r.entries.truncate(n - 1u64)
+        r.dropped += 1u64
+    }
+    r.entries.push(LogEntry {
+        ts_ms: ts_ms,
+        level: level.clone(),
+        server: server.clone(),
+        message: clean,
+    })
+}
+
+pub fn LogRing.entries_for(r: LogRing, server_filter: Option<str>, limit: u64) -> Vec<LogEntry> {
+    let matched: Vec<LogEntry> = Vec.with_capacity<LogEntry>(r.entries.len())
+    for i in 0..r.entries.len() {
+        let e: LogEntry = r.entries[i]
+        let keep: bool = match server_filter {
+            .Some { value: want } => e.server == want,
+            .None => true,
+        }
+        if keep {
+            matched.push(LogEntry {
+                ts_ms: e.ts_ms,
+                level: e.level.clone(),
+                server: e.server.clone(),
+                message: e.message.clone(),
+            })
+        }
+    }
+    let lim: u64 = if limit == 0u64 || limit >= matched.len() { matched.len() } else { limit }
+    let start: u64 = matched.len() - lim
+    let out: Vec<LogEntry> = Vec.with_capacity<LogEntry>(lim)
+    for i in start..matched.len() {
+        let e: LogEntry = matched[i]
+        out.push(LogEntry {
+            ts_ms: e.ts_ms,
+            level: e.level.clone(),
+            server: e.server.clone(),
+            message: e.message.clone(),
+        })
+    }
+    out
+}
+
+pub fn LogRing.len(r: LogRing) -> u64 {
+    r.entries.len()
+}
+
+pub fn LogRing.dropped(r: LogRing) -> u64 {
+    r.dropped
+}

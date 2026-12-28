@@ -1,0 +1,106 @@
+/// Deterministic unit tests for `bexec.cli` parsing, help/JSON metadata,
+/// completions, `--fields` projection, error envelopes, and agent-harness detection.
+namespace bexec.cli
+
+test "parse_argv handles global flags at nested depth, aliases, and -- handoff" {
+    let inv: ParsedInvocation = match parse_argv([
+        "server", "ls", "--json", "--fields", "servers", "--config=/tmp/m.json",
+    ]) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert inv.path.len() == 2u64
+    assert inv.path[0] == "servers"
+    assert inv.path[1] == "list"
+    assert inv.flags.json
+    assert inv.fields == "servers"
+    assert inv.config_path == .Some("/tmp/m.json")
+
+    let inv2: ParsedInvocation = match parse_argv([
+        "servers", "add", "fs", "--command", "npx", "--", "-y", "pkg", "--help",
+    ]) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert inv2.path[0] == "servers" && inv2.path[1] == "add"
+    assert inv2.positionals.len() == 1u64 && inv2.positionals[0] == "fs"
+    assert inv2.cmd_opt == .Some("npx")
+    assert inv2.passthrough.len() == 3u64
+    assert inv2.passthrough[2] == "--help"
+    assert !inv2.want_help
+}
+
+test "parse_argv rejects -o json suggesting --json and maps rm/del aliases" {
+    let bad = parse_argv(["servers", "list", "-o", "json"])
+    assert bad is .Err(_)
+
+    let rm_inv: ParsedInvocation = match parse_argv(["server", "rm", "demo", "-y"]) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert rm_inv.path[0] == "servers" && rm_inv.path[1] == "remove"
+    assert rm_inv.positionals[0] == "demo"
+    assert rm_inv.flags.yes
+}
+
+test "help metadata, search, JSON schema, and shell completions work offline" {
+    let root_txt: str = render_root_help(false)
+    assert root_txt.contains("serve")
+    assert root_txt.contains("daemon")
+    assert root_txt.contains("setup")
+    assert root_txt.contains("doctor")
+
+    let all_json: str = render_help_json(.None, true)
+    let parsed: std.json.Value = std.json.Value.parse(all_json)?
+    assert parsed.get_view("commands").is_some()
+
+    let hits: Vec<CmdMeta> = search_commands("oauth")
+    assert !hits.is_empty()
+
+    assert render_completions("bash").is_some()
+    assert render_completions("zsh").is_some()
+    assert render_completions("fish").is_some()
+    assert render_completions("unknown").is_none()
+}
+
+test "project_json_fields projects valid keys and rejects unknown fields" {
+    let raw: str = "{\"a\":1,\"b\":\"two\",\"c\":true}"
+    let ok: str = match project_json_fields(raw, "a, c") {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    assert ok.contains("\"a\":1")
+    assert ok.contains("\"c\":true")
+    assert !ok.contains("\"b\"")
+
+    let bad = project_json_fields(raw, "missing_key")
+    assert bad is .Err(_)
+}
+
+test "encode_error_json produces single-line structured envelope with ANSI stripped" {
+    let ce: CliError = err_action_required(
+        "confirmation_required",
+        "Need approval \x1b[31mnow\x1b[0m",
+        true,
+        "{\"effects\":[\"remove demo\"]}",
+        [next_step("bexecutor servers remove demo --yes", ["bexecutor", "servers", "remove", "demo", "--yes"], "After human approval")],
+    )
+    let j: str = encode_error_json(ce)
+    assert !j.contains("\n")
+    assert !j.contains("\x1b")
+    let v: std.json.Value = std.json.Value.parse(j)?
+    assert v.get_view("status") is .Some(.Str { value }) && value == "action_required"
+    assert v.get_view("reason") is .Some(.Str { value }) && value == "confirmation_required"
+    assert v.get_view("userActionRequired") is .Some(.Bool { value }) && value
+}
+
+test "agent harness detection honors overrides and vendor env vars" {
+    provide { std.sys.Env.Test } {
+        assert detect_agent_env(.ForceYes, true) == .Some("explicit")
+        assert detect_agent_env(.ForceNo, false).is_none()
+        std.sys.Env.TestControl.set("CODEX_CI", "1")
+        assert detect_agent_env(.Auto, true) == .Some("codex")
+        std.sys.Env.TestControl.set("AI_AGENT", "my-custom-agent")
+        assert detect_agent_env(.Auto, true) == .Some("my-custom-agent")
+    }
+}

@@ -1,0 +1,9 @@
+/// Root executable entry point for `bexecutor`.
+namespace bexecutor
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.os.Libc, std.sys.ProcSys, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let args: Vec<str> = std.os.args()
+        bexec.cli.run_cli(args)
+    }
+}

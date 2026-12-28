@@ -1,0 +1,17 @@
+Package {
+    name: "bexec_cli"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bexec_proto" }
+        Dep { name: "bexec_config", caps: [.Fs, .Env] }
+        Dep { name: "bexec_vault", caps: [.Fs, .Random, .Env, .Process] }
+        Dep { name: "bexec_ipc", caps: [.Fs, .Net, .Process, .Env, .Clock, .Stdio], allow_ffi: true }
+        Dep { name: "bexec_http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Env], allow_ffi: true }
+        Dep { name: "bexec_daemon", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "ansi", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+}

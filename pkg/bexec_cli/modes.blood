@@ -1,0 +1,245 @@
+/// Independent CLI mode resolution (Interaction, Format, Presentation, Consent)
+/// and vendor agent-harness detection following Vercel CLI Design Guidelines.
+namespace bexec.cli
+
+pub const CLI_VERSION: str = "0.1.0"
+
+/// Authoritative exit codes.
+pub const EXIT_OK: u8 = 0u8
+pub const EXIT_ERR: u8 = 1u8
+pub const EXIT_USAGE: u8 = 2u8
+pub const EXIT_AUTH: u8 = 3u8
+pub const EXIT_UPSTREAM: u8 = 4u8
+pub const EXIT_MCP: u8 = 5u8
+pub const EXIT_CANCEL: u8 = 130u8
+
+@derive(Copy, Eq, Show)
+pub enum AgentOverride {
+    Auto
+    ForceYes
+    ForceNo
+}
+
+/// Resolved independent invocation modes.
+pub struct CliModes {
+    pub interactive: bool
+    pub json: bool
+    pub quiet: bool
+    pub debug: bool
+    pub yes: bool
+    pub force: bool
+    pub dry_run: bool
+    pub accessible: bool
+    pub stdout_tty: bool
+    pub stderr_tty: bool
+    pub stdin_tty: bool
+    pub stdout_color: bool
+    pub stderr_color: bool
+    pub stdout_rich: bool
+    pub stderr_rich: bool
+    pub term_width: u64
+    pub detected_agent: Option<str>
+    pub in_ci: bool
+    pub guidance_disabled: bool
+}
+
+/// Inputs from parsed global flags used to resolve modes.
+pub struct ModeFlags {
+    pub json: bool = false
+    pub quiet: bool = false
+    pub debug: bool = false
+    pub yes: bool = false
+    pub force: bool = false
+    pub dry_run: bool = false
+    pub non_interactive: Option<bool> = .None
+    pub no_color: bool = false
+    pub accessible: bool = false
+    pub agent_override: AgentOverride = .Auto
+    pub stdin_is_payload: bool = false
+}
+
+priv fn is_truthy_env(v: str) -> bool {
+    let t: str = v.trim()
+    if t.is_empty() { return false }
+    if t == "0" || t == "false" || t == "FALSE" || t == "no" || t == "NO" || t == "off" || t == "OFF" {
+        return false
+    }
+    true
+}
+
+priv fn sanitize_agent_name(raw: str) -> Option<str> {
+    let t: str = raw.trim()
+    if t.is_empty() || t.len() > 64u64 { return .None }
+    if !is_truthy_env(t) { return .None }
+    let bs: Vec<u8> = std.bytes.of_str(t)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        let c: u8 = bs[i]
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+        if !ok { return .None }
+        out.push_byte(c)
+    }
+    let s: str = out.to_str() ?? ""
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Detects coding-agent harnesses from environment variables with false-positive guards.
+pub fn detect_agent_env(override_mode: AgentOverride, stderr_tty: bool) -> Option<str> needs { std.sys.Env } {
+    if override_mode == .ForceNo { return .None }
+    if override_mode == .ForceYes { return .Some("explicit") }
+
+    if std.sys.Env.var("AI_AGENT") is .Some(v) {
+        if sanitize_agent_name(v) is .Some(clean) { return .Some(clean) }
+    }
+    if std.sys.Env.var("CLAUDE_CODE_CHILD_SESSION") is .Some(v) && is_truthy_env(v) {
+        return .Some("claude-code")
+    }
+    if std.sys.Env.var("CODEX_CI") is .Some(v) && is_truthy_env(v) {
+        return .Some("codex")
+    }
+    if std.sys.Env.var("CODEX_SANDBOX") is .Some(v) && is_truthy_env(v) {
+        return .Some("codex")
+    }
+    if std.sys.Env.var("CURSOR_AGENT") is .Some(v) && is_truthy_env(v) {
+        return .Some("cursor")
+    }
+    if std.sys.Env.var("OPENCODE") is .Some(v) && is_truthy_env(v) {
+        return .Some("opencode")
+    }
+    if std.sys.Env.var("GEMINI_CLI") is .Some(v) && is_truthy_env(v) {
+        return .Some("gemini-cli")
+    }
+    if std.sys.Env.var("COPILOT_AGENT") is .Some(v) && is_truthy_env(v) {
+        return .Some("copilot")
+    }
+    if std.sys.Env.var("GOOSE_TERMINAL") is .Some(v) && is_truthy_env(v) {
+        return .Some("goose")
+    }
+    if std.sys.Env.var("CLINE_ACTIVE") is .Some(v) && is_truthy_env(v) {
+        return .Some("cline")
+    }
+    if std.sys.Env.var("PI_CODING_AGENT") is .Some(v) && is_truthy_env(v) {
+        return .Some("pi")
+    }
+    if !stderr_tty {
+        if std.sys.Env.var("TERM_PROGRAM") is .Some(v) && v == "kiro" {
+            return .Some("kiro")
+        }
+    }
+    .None
+}
+
+priv fn stream_color_enabled(flag_no_color: bool, is_tty: bool, term_is_dumb: bool) -> bool needs { std.sys.Env } {
+    if flag_no_color { return false }
+    if std.sys.Env.var("NO_COLOR") is .Some(v) && !v.is_empty() { return false }
+    if std.sys.Env.var("FORCE_COLOR") is .Some(v) {
+        if v == "0" || v == "false" { return false }
+        if !v.is_empty() { return true }
+    }
+    is_tty && !term_is_dumb
+}
+
+/// Resolves all four independent modes once at CLI startup.
+pub fn resolve_modes(flags: ModeFlags) -> CliModes needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+    let stdin_tty: bool = std.sys.Stdio.is_tty(0i32)
+    let stdout_tty: bool = std.sys.Stdio.is_tty(1i32)
+    let stderr_tty: bool = std.sys.Stdio.is_tty(2i32)
+
+    let term_val: str = std.sys.Env.var("TERM") ?? ""
+    let term_is_dumb: bool = term_val == "dumb"
+
+    let in_ci: bool = match std.sys.Env.var("CI") {
+        .Some(v) => is_truthy_env(v),
+        .None => false,
+    }
+    let detected_agent: Option<str> = detect_agent_env(flags.agent_override, stderr_tty)
+    let accessible: bool = flags.accessible || match std.sys.Env.var("BEXECUTOR_ACCESSIBLE") {
+        .Some(v) => is_truthy_env(v),
+        .None => false,
+    }
+    let guidance_disabled: bool = match std.sys.Env.var("BEXECUTOR_GUIDANCE_DISABLED") {
+        .Some(v) => is_truthy_env(v),
+        .None => false,
+    }
+
+    // Interaction: never prompt on --json, CI, payload stdin, missing stdin/stderr TTY,
+    // --non-interactive, or detected agent (unless explicit --non-interactive=false on a TTY).
+    let can_prompt_tty: bool = stdin_tty && stderr_tty && !flags.json && !in_ci && !flags.stdin_is_payload
+    let interactive: bool = match flags.non_interactive {
+        .Some(true) => false,
+        .Some(false) => can_prompt_tty,
+        .None => can_prompt_tty && detected_agent.is_none(),
+    }
+
+    let stdout_rich: bool = stdout_tty && !term_is_dumb && !accessible && !flags.json
+    let stderr_rich: bool = stderr_tty && !term_is_dumb && !accessible && !flags.json
+    let stdout_color: bool = if flags.json { false } else { stream_color_enabled(flags.no_color, stdout_tty, term_is_dumb) }
+    let stderr_color: bool = if flags.json { false } else { stream_color_enabled(flags.no_color, stderr_tty, term_is_dumb) }
+
+    let width: u64 = match std.sys.Env.var("COLUMNS") {
+        .Some(c) => {
+            let parsed: u64 = std.num.parse_u64(c) ?? 80u64
+            if parsed >= 20u64 { parsed } else { 80u64 }
+        },
+        .None => 80u64,
+    }
+
+    CliModes {
+        interactive: interactive,
+        json: flags.json,
+        quiet: flags.quiet,
+        debug: flags.debug,
+        yes: flags.yes,
+        force: flags.force,
+        dry_run: flags.dry_run,
+        accessible: accessible,
+        stdout_tty: stdout_tty,
+        stderr_tty: stderr_tty,
+        stdin_tty: stdin_tty,
+        stdout_color: stdout_color,
+        stderr_color: stderr_color,
+        stdout_rich: stdout_rich,
+        stderr_rich: stderr_rich,
+        term_width: width,
+        detected_agent: detected_agent,
+        in_ci: in_ci,
+        guidance_disabled: guidance_disabled,
+    }
+}
+
+/// Semantic ANSI styling helpers (no-op when color is off).
+pub fn style_bold(s: str, color: bool) -> str {
+    if !color { return s.clone() }
+    "\x1b[1m$s\x1b[0m"
+}
+
+pub fn style_faint(s: str, color: bool) -> str {
+    if !color { return s.clone() }
+    "\x1b[2m$s\x1b[0m"
+}
+
+pub fn style_green(s: str, color: bool) -> str {
+    if !color { return s.clone() }
+    "\x1b[32m$s\x1b[0m"
+}
+
+pub fn style_yellow(s: str, color: bool) -> str {
+    if !color { return s.clone() }
+    "\x1b[33m$s\x1b[0m"
+}
+
+pub fn style_red(s: str, color: bool) -> str {
+    if !color { return s.clone() }
+    "\x1b[31m$s\x1b[0m"
+}
+
+pub fn style_cyan(s: str, color: bool) -> str {
+    if !color { return s.clone() }
+    "\x1b[36m$s\x1b[0m"
+}
+
+pub fn style_magenta_bold(s: str, color: bool) -> str {
+    if !color { return s.clone() }
+    "\x1b[1;35m$s\x1b[0m"
+}

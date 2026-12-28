@@ -1,0 +1,355 @@
+/// Strict argv parser supporting global flags at any depth, canonical + hidden aliases,
+/// `--` literal handoff, and close-match suggestions.
+namespace bexec.cli
+
+pub struct ParsedInvocation {
+    pub path: Vec<str>
+    pub positionals: Vec<str>
+    pub passthrough: Vec<str>
+    pub flags: ModeFlags
+    pub want_help: bool
+    pub want_version: bool
+    pub config_path: Option<str>
+    pub runtime_dir: Option<str>
+    pub fields: str
+    pub server_filter: Option<str>
+    pub args_json: Option<str>
+    pub params_json: Option<str>
+    pub file_path: Option<str>
+    pub output_path: Option<str>
+    pub limit: Option<u64>
+    pub timeout_ms: Option<u64>
+    pub follow: bool
+    pub foreground: bool
+    pub list_checks: bool
+    pub all_flag: bool
+    pub no_open: bool
+    pub port: u16
+    pub stdin_flag: bool
+    pub password_stdin: bool
+    pub cmd_opt: Option<str>
+    pub url_opt: Option<str>
+    pub type_opt: Option<str>
+    pub cwd_opt: Option<str>
+    pub env_opts: Vec<str>
+    pub header_opts: Vec<str>
+    pub allow_http: bool
+    pub allow_private_ips: bool
+    pub is_internal_daemon: bool
+}
+
+pub fn empty_invocation() -> ParsedInvocation {
+    ParsedInvocation {
+        path: [],
+        positionals: [],
+        passthrough: [],
+        flags: ModeFlags {},
+        want_help: false,
+        want_version: false,
+        config_path: .None,
+        runtime_dir: .None,
+        fields: "",
+        server_filter: .None,
+        args_json: .None,
+        params_json: .None,
+        file_path: .None,
+        output_path: .None,
+        limit: .None,
+        timeout_ms: .None,
+        follow: false,
+        foreground: false,
+        list_checks: false,
+        all_flag: false,
+        no_open: false,
+        port: 0u16,
+        stdin_flag: false,
+        password_stdin: false,
+        cmd_opt: .None,
+        url_opt: .None,
+        type_opt: .None,
+        cwd_opt: .None,
+        env_opts: [],
+        header_opts: [],
+        allow_http: false,
+        allow_private_ips: false,
+        is_internal_daemon: false,
+    }
+}
+
+/// Normalizes permanent hidden aliases (singular group names, ls/rm/del).
+pub fn normalize_group_token(tok: str) -> str {
+    if tok == "server" { return "servers" }
+    if tok == "tool" { return "tools" }
+    if tok == "resource" { return "resources" }
+    if tok == "prompt" { return "prompts" }
+    if tok == "skill" { return "skills" }
+    if tok == "secret" { return "secrets" }
+    if tok == "completion" { return "completions" }
+    tok.clone()
+}
+
+pub fn normalize_action_token(tok: str) -> str {
+    if tok == "ls" { return "list" }
+    if tok == "rm" || tok == "del" || tok == "delete" { return "remove" }
+    tok.clone()
+}
+
+priv fn is_group_name(tok: str) -> bool {
+    tok == "daemon" || tok == "servers" || tok == "tools" || tok == "resources"
+        || tok == "prompts" || tok == "skills" || tok == "secrets" || tok == "auth"
+        || tok == "config"
+}
+
+priv fn split_eq(arg_str: str) -> (str, Option<str>) {
+    if (try arg_str.find("=")) is .Ok(pos) {
+        let k: view str = arg_str[0u64..pos]
+        let v: view str = arg_str[(pos + 1u64)..]
+        return (k.to_owned(), .Some(v.to_owned()))
+    }
+    (arg_str.clone(), .None)
+}
+
+priv fn parse_bool_val(raw: str) -> Option<bool> {
+    if raw == "true" || raw == "1" || raw == "yes" { return .Some(true) }
+    if raw == "false" || raw == "0" || raw == "no" { return .Some(false) }
+    .None
+}
+
+/// Parses raw argv (`std.os.args()`, which excludes argv[0] in Blood!).
+pub fn parse_argv(argv: Vec<str>) -> Result<ParsedInvocation, CliError> {
+    let inv: ParsedInvocation = empty_invocation()
+    let raw_pos: Vec<str> = []
+    let i: u64 = 0u64
+    let after_dd: bool = false
+
+    while i < argv.len() {
+        let tok: str = argv[i].clone()
+        i += 1u64
+
+        if after_dd {
+            inv.passthrough.push(tok)
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            continue
+        }
+        if tok == "--internal-daemon" {
+            inv.is_internal_daemon = true
+            continue
+        }
+
+        if tok == "-h" || tok == "--help" {
+            inv.want_help = true
+            continue
+        }
+        if tok == "-v" || tok == "--version" {
+            inv.want_version = true
+            continue
+        }
+        if tok == "--json" {
+            inv.flags.json = true
+            continue
+        }
+        if tok == "-q" || tok == "--quiet" {
+            inv.flags.quiet = true
+            continue
+        }
+        if tok == "-d" || tok == "--debug" {
+            inv.flags.debug = true
+            continue
+        }
+        if tok == "-y" || tok == "--yes" {
+            inv.flags.yes = true
+            continue
+        }
+        if tok == "--force" {
+            inv.flags.force = true
+            continue
+        }
+        if tok == "--dry-run" {
+            inv.flags.dry_run = true
+            continue
+        }
+        if tok == "--no-color" {
+            inv.flags.no_color = true
+            continue
+        }
+        if tok == "--accessible" {
+            inv.flags.accessible = true
+            continue
+        }
+        if tok == "-f" || tok == "--follow" {
+            inv.follow = true
+            continue
+        }
+        if tok == "--foreground" {
+            inv.foreground = true
+            continue
+        }
+        if tok == "--list-checks" {
+            inv.list_checks = true
+            continue
+        }
+        if tok == "-a" || tok == "--all" {
+            inv.all_flag = true
+            continue
+        }
+        if tok == "--no-open" || tok == "--no-browser" {
+            inv.no_open = true
+            continue
+        }
+        if tok == "--stdin" {
+            inv.stdin_flag = true
+            inv.flags.stdin_is_payload = true
+            continue
+        }
+        if tok == "--password-stdin" {
+            inv.password_stdin = true
+            inv.flags.stdin_is_payload = true
+            continue
+        }
+        if tok == "--allow-http" {
+            inv.allow_http = true
+            continue
+        }
+        if tok == "--allow-private-ips" {
+            inv.allow_private_ips = true
+            continue
+        }
+
+        if tok.starts_with("--") || (tok.starts_with("-") && tok.len() == 2u64) {
+            let (opt_name, inline_val) = split_eq(tok)
+
+            if opt_name == "--non-interactive" {
+                match inline_val {
+                    .Some(v) => {
+                        match parse_bool_val(v) {
+                            .Some(b) => inv.flags.non_interactive = .Some(b),
+                            .None => return .Err(err_usage("invalid_arguments", "Invalid boolean for --non-interactive: $v.", [])),
+                        }
+                    },
+                    .None => inv.flags.non_interactive = .Some(true),
+                }
+                continue
+            }
+
+            // Options taking a value
+            let is_val_opt: bool = opt_name == "--config" || opt_name == "--runtime-dir"
+                || opt_name == "--fields" || opt_name == "--agent" || opt_name == "--server"
+                || opt_name == "--args" || opt_name == "--params" || opt_name == "--file"
+                || opt_name == "-o" || opt_name == "--output" || opt_name == "-n" || opt_name == "--limit"
+                || opt_name == "--timeout" || opt_name == "--port" || opt_name == "--command"
+                || opt_name == "--url" || opt_name == "--type" || opt_name == "--cwd"
+                || opt_name == "--env" || opt_name == "--header"
+
+            if is_val_opt {
+                let val: str = match inline_val {
+                    .Some(v) => v,
+                    .None => {
+                        if i >= argv.len() {
+                            return .Err(err_usage("missing_value", "Option $opt_name requires a value.", []))
+                        }
+                        let v2: str = argv[i].clone()
+                        i += 1u64
+                        v2
+                    },
+                }
+
+                if opt_name == "--config" { inv.config_path = .Some(val) }
+                else if opt_name == "--runtime-dir" { inv.runtime_dir = .Some(val) }
+                else if opt_name == "--fields" { inv.fields = val }
+                else if opt_name == "--agent" {
+                    if val == "auto" { inv.flags.agent_override = .Auto }
+                    else if val == "yes" || val == "true" { inv.flags.agent_override = .ForceYes }
+                    else if val == "no" || val == "false" { inv.flags.agent_override = .ForceNo }
+                    else { return .Err(err_usage("invalid_arguments", "Invalid --agent value '$val'. Expected auto, yes, or no.", [])) }
+                }
+                else if opt_name == "--server" { inv.server_filter = .Some(val) }
+                else if opt_name == "--args" { inv.args_json = .Some(val) }
+                else if opt_name == "--params" { inv.params_json = .Some(val) }
+                else if opt_name == "--file" {
+                    if val == "-" { inv.flags.stdin_is_payload = true }
+                    inv.file_path = .Some(val)
+                }
+                else if opt_name == "-o" || opt_name == "--output" {
+                    if val == "json" || val == "yaml" || val == "table" || val == "text" {
+                        return .Err(err_usage(
+                            "invalid_arguments",
+                            "Can't use $opt_name $val as a format selector. Use --json for JSON output.",
+                            [next_step("bexecutor --help", ["bexecutor", "--help"], "See format options")],
+                        ))
+                    }
+                    inv.output_path = .Some(val)
+                }
+                else if opt_name == "-n" || opt_name == "--limit" {
+                    let n_opt: Option<u64> = try std.num.parse_u64(val)
+                    let n: u64 = match n_opt {
+                        .Some(v) => v,
+                        .None => return .Err(err_usage("invalid_arguments", "Invalid --limit '$val'. Expected a positive integer.", [])),
+                    }
+                    if n == 0u64 {
+                        return .Err(err_usage("invalid_arguments", "--limit must be at least 1.", []))
+                    }
+                    inv.limit = .Some(n)
+                }
+                else if opt_name == "--timeout" {
+                    let ms_opt: Option<u64> = try std.num.parse_u64(val)
+                    let ms: u64 = match ms_opt {
+                        .Some(v) => v,
+                        .None => return .Err(err_usage("invalid_arguments", "Invalid --timeout '$val'. Expected milliseconds.", [])),
+                    }
+                    inv.timeout_ms = .Some(ms)
+                }
+                else if opt_name == "--port" {
+                    let p_opt: Option<u64> = try std.num.parse_u64(val)
+                    let p: u64 = match p_opt {
+                        .Some(v) => v,
+                        .None => return .Err(err_usage("invalid_arguments", "Invalid --port '$val'. Expected 0-65535.", [])),
+                    }
+                    if p > 65535u64 {
+                        return .Err(err_usage("invalid_arguments", "--port must be between 0 and 65535.", []))
+                    }
+                    inv.port = p.to_u16()
+                }
+                else if opt_name == "--command" { inv.cmd_opt = .Some(val) }
+                else if opt_name == "--url" { inv.url_opt = .Some(val) }
+                else if opt_name == "--type" { inv.type_opt = .Some(val) }
+                else if opt_name == "--cwd" { inv.cwd_opt = .Some(val) }
+                else if opt_name == "--env" { inv.env_opts.push(val) }
+                else if opt_name == "--header" { inv.header_opts.push(val) }
+                continue
+            }
+
+            if !inv.want_help {
+                return .Err(err_usage(
+                    "unknown_option",
+                    "Unknown option $opt_name.",
+                    [next_step("bexecutor --help", ["bexecutor", "--help"], "See all valid options")],
+                ))
+            }
+            continue
+        }
+
+        raw_pos.push(tok)
+    }
+
+    // Route command path tokens + remaining positionals
+    if !raw_pos.is_empty() {
+        let g: str = normalize_group_token(raw_pos[0])
+        inv.path.push(g.clone())
+        if is_group_name(g) && raw_pos.len() >= 2u64 {
+            let act: str = normalize_action_token(raw_pos[1])
+            inv.path.push(act)
+            for pi in 2u64..raw_pos.len() {
+                inv.positionals.push(raw_pos[pi].clone())
+            }
+        } else {
+            for pi in 1u64..raw_pos.len() {
+                inv.positionals.push(raw_pos[pi].clone())
+            }
+        }
+    }
+
+    .Ok(inv)
+}

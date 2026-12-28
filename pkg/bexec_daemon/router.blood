@@ -1,0 +1,3602 @@
+// Slot-Actor Pool core state, dual-era MCP gateway router, and 19 Control RPC actions.
+namespace bexec.daemon
+
+pub const BUILD_ID: str = "bexecutor-0.1.0"
+pub const DEFAULT_DRAIN_MS: u64 = 15_000u64
+pub const MAX_SERVER_SLOTS: u64 = 24u64
+pub const MAX_CLIENT_WORKERS: u64 = 16u64
+
+priv const DEFAULT_LIST_PAGE_SIZE: u64 = 100u64
+priv const MRTR_STATE_TTL_S: u64 = 300u64
+priv const SLOT_IDLE_POLL_NS: u64 = 100_000_000u64
+priv const SETTLE_STEP_MS: u64 = 10u64
+priv const MAX_BATCH_ITEMS: u64 = 64u64
+
+pub enum SlotMsg {
+    Start {
+        server: bexec.config.DedupServer,
+        clear_quarantine: bool,
+    },
+    Reload {
+        server: bexec.config.DedupServer,
+        clear_quarantine: bool,
+    },
+    Call {
+        worker_idx: u64,
+        req_id: u64,
+        method: str,
+        raw_name: str,
+        body_json: str,
+        timeout_ms: u64,
+    },
+    Notify {
+        method: str,
+        body_json: str,
+    },
+    Stop,
+}
+
+pub enum SessionReply {
+    RpcResult {
+        req_id: u64,
+        ok: bool,
+        payload_json: str,
+        err_code: i64,
+        err_message: str,
+        err_data_json: Option<str>,
+    },
+    ListChanged {
+        method: str,
+        notification_json: str,
+    },
+}
+
+pub struct SlotStatus {
+    pub slot_idx: u64,
+    pub assigned: bool,
+    pub slug: str,
+    pub aliases: Vec<str>,
+    pub fingerprint: str,
+    pub config: Option<bexec.config.ServerConfig>,
+    pub breaker: CircuitBreaker,
+    pub catalog: DiscoveredCatalog,
+    pub generation: u64,
+    pub stderr_tail: str,
+    pub last_error: str,
+    pub last_exit: i64,
+    pub schema_pins: Vec<SchemaPin>,
+    pub schema_pin_mismatch: bool,
+}
+
+pub struct DaemonCore {
+    pub started_at_ms: u64,
+    pub pid: u32,
+    pub instance_id: str,
+    pub paths: bexec.config.AppPaths,
+    pub socket_path: str,
+    pub defaults: bexec.config.GatewayDefaults,
+    pub active_dedup: Vec<bexec.config.DedupServer>,
+    pub last_warnings: Vec<bexec.config.ConfigWarning>,
+    pub duplicates_collapsed: u64,
+    pub slots: Vec<SlotStatus>,
+    pub snapshot: bexec.proto.CatalogSnapshot,
+    pub snapshot_generation: u64,
+    pub logs: LogRing,
+    pub sub_hub: bexec.proto.SubHub,
+    pub progress_map: bexec.proto.ProgressMap,
+    pub worker_conn_ids: Vec<u64>,
+    pub next_conn_id: u64,
+    pub next_req_id: u64,
+    pub hmac_key: Vec<u8>,
+    pub shutdown_requested: bool,
+}
+
+pub struct ConnState {
+    pub worker_idx: u64,
+    pub conn_id: u64,
+    pub era: bexec.proto.Era,
+    pub version: bexec.proto.ProtoVersion,
+    pub initialized: bool,
+    pub legacy_strict: bool,
+    pub client_name: str,
+    pub has_modern_seen: bool,
+}
+
+pub struct ApplyConfigSummary {
+    pub added: u64,
+    pub updated: u64,
+    pub removed: u64,
+    pub unchanged: u64,
+    pub warnings: Vec<bexec.config.ConfigWarning>,
+}
+
+priv struct SlotDispatchInfo {
+    found: bool,
+    slot_idx: u64,
+    generation: u64,
+    timeout_ms: u64,
+    state: ServerState,
+}
+
+priv struct PendingSlotAction {
+    slot_idx: u64,
+    msg: SlotMsg,
+}
+
+priv fn now_mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+priv fn now_wall_s() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / 1_000_000_000u64
+}
+
+priv fn default_gateway_defaults() -> bexec.config.GatewayDefaults {
+    bexec.config.GatewayDefaults {
+        startup_timeout_ms: bexec.config.DEFAULT_STARTUP_TIMEOUT_MS,
+        tool_timeout_ms: bexec.config.DEFAULT_TOOL_TIMEOUT_MS,
+        initial_settle_ms: bexec.config.DEFAULT_INITIAL_SETTLE_MS,
+        max_public_name_len: bexec.config.DEFAULT_MAX_PUBLIC_NAME_LEN,
+    }
+}
+
+pub fn empty_slot_status(slot_idx: u64) -> SlotStatus {
+    SlotStatus {
+        slot_idx: slot_idx,
+        assigned: false,
+        slug: "",
+        aliases: Vec.new<str>(),
+        fingerprint: "",
+        config: Option.None {},
+        breaker: CircuitBreaker.with_seed(slot_idx + 1u64),
+        catalog: catalog_empty(),
+        generation: 0u64,
+        stderr_tail: "",
+        last_error: "",
+        last_exit: 0i64,
+        schema_pins: Vec.new<SchemaPin>(),
+        schema_pin_mismatch: false,
+    }
+}
+
+pub fn conn_state_new(worker_idx: u64, conn_id: u64) -> ConnState {
+    ConnState {
+        worker_idx: worker_idx,
+        conn_id: conn_id,
+        era: bexec.proto.Era.Legacy,
+        version: bexec.proto.ProtoVersion.latest_legacy(),
+        initialized: false,
+        legacy_strict: false,
+        client_name: "",
+        has_modern_seen: false,
+    }
+}
+
+pub fn daemon_core_new(
+    paths: bexec.config.AppPaths,
+    socket_path: str,
+    pid: u32,
+    started_at_ms: u64,
+    hmac_key: Vec<u8>,
+) -> DaemonCore {
+    let slots: Vec<SlotStatus> = Vec.with_capacity<SlotStatus>(MAX_SERVER_SLOTS)
+    for i in 0..MAX_SERVER_SLOTS {
+        slots.push(empty_slot_status(i))
+    }
+    let worker_conn_ids: Vec<u64> = Vec.with_capacity<u64>(MAX_CLIENT_WORKERS)
+    for _i in 0..MAX_CLIENT_WORKERS {
+        worker_conn_ids.push(0u64)
+    }
+    let inst_id: str = "${pid}-${started_at_ms}"
+    DaemonCore {
+        started_at_ms: started_at_ms,
+        pid: pid,
+        instance_id: inst_id,
+        paths: paths.clone(),
+        socket_path: socket_path.clone(),
+        defaults: default_gateway_defaults(),
+        active_dedup: Vec.new<bexec.config.DedupServer>(),
+        last_warnings: Vec.new<bexec.config.ConfigWarning>(),
+        duplicates_collapsed: 0u64,
+        slots: slots,
+        snapshot: bexec.proto.CatalogSnapshot.empty(),
+        snapshot_generation: 0u64,
+        logs: LogRing.new(),
+        sub_hub: bexec.proto.SubHub.new(),
+        progress_map: bexec.proto.ProgressMap.new(),
+        worker_conn_ids: worker_conn_ids,
+        next_conn_id: 1u64,
+        next_req_id: 1u64,
+        hmac_key: hmac_key.clone(),
+        shutdown_requested: false,
+    }
+}
+
+priv fn ensure_dir_recursive(dir: str, mode: u32) needs { std.sys.Fs } {
+    if dir.len == 0u64 || dir == "/" {
+        return
+    }
+    let exists_ok: bool = try {
+        std.sys.Fs.exists(dir)?
+    } catch { std.sys.IoError { .. } => false }
+    if exists_ok {
+        return
+    }
+    let b: [u8] = dir
+    let last_slash: u64 = 0u64
+    let found: bool = false
+    for i in 1..b.len {
+        if b[i] == '/' {
+            last_slash = i
+            found = true
+        }
+    }
+    if found && last_slash > 0u64 {
+        let parent: str = std.text.from_utf8_slice(b[0..last_slash]) ?? ""
+        if parent.len > 0u64 && parent != dir {
+            ensure_dir_recursive(parent, mode)
+        }
+    }
+    let _res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.create_dir_mode(dir, mode)?
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+}
+
+priv fn server_state_file_path(state_dir: str, slug: str) -> str {
+    let srv_dir: str = std.path.join(std.path.join(state_dir, "servers"), slug)
+    std.path.join(srv_dir, "state.json")
+}
+
+priv fn persist_slot_state_locked(state_dir: str, slot: SlotStatus) needs { std.sys.Fs } {
+    if !slot.assigned || slot.slug.len == 0u64 || state_dir.len == 0u64 {
+        return
+    }
+    let servers_dir: str = std.path.join(state_dir, "servers")
+    let srv_dir: str = std.path.join(servers_dir, slot.slug.clone())
+    ensure_dir_recursive(srv_dir.clone(), 448u32)
+    let path: str = std.path.join(srv_dir, "state.json")
+    let persisted: PersistedCircuitState = PersistedCircuitState {
+        state: slot.breaker.state,
+        quarantine: slot.breaker.quarantine.clone(),
+        schema_pins: slot.schema_pins.clone(),
+    }
+    let _res: Result<(), std.sys.IoError> = try {
+        save_circuit_state(path, persisted)?
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+}
+
+priv fn str_vec_contains(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn tool_allowed_by_config(cfg: bexec.config.ServerConfig, raw_name: str, public_name: str) -> bool {
+    if cfg.enabled_tools.len() > 0u64 {
+        if !str_vec_contains(cfg.enabled_tools, raw_name) && !str_vec_contains(cfg.enabled_tools, public_name) {
+            return false
+        }
+    }
+    if cfg.disabled_tools.len() > 0u64 {
+        if str_vec_contains(cfg.disabled_tools, raw_name) || str_vec_contains(cfg.disabled_tools, public_name) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn push_i64(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte('-')
+        let mag: u64 = (0i64 - v).to_u64()
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn encode_catalog_cache_json(snap: bexec.proto.CatalogSnapshot) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("{\"generation\":")
+    out.push_u64(snap.generation)
+    out.push_str(",\"min_ttl_ms\":")
+    out.push_u64(snap.min_ttl_ms)
+    out.push_str(",\"cache_scope_private\":")
+    out.push_str(if snap.cache_scope_private { "true" } else { "false" })
+    out.push_str(",\"tools\":[")
+    for i in 0..snap.tools.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let e: bexec.proto.RouteEntry = snap.tools[i]
+        out.push_str("{\"public_name\":")
+        std.json.push_str(mut out, e.public_name.clone())
+        out.push_str(",\"server\":")
+        std.json.push_str(mut out, e.server.clone())
+        out.push_str(",\"raw_name\":")
+        std.json.push_str(mut out, e.raw_name.clone())
+        out.push_str(",\"schema_hash\":")
+        std.json.push_str(mut out, e.schema_hash.clone())
+        out.push_byte('}')
+    }
+    out.push_str("],\"prompts\":[")
+    for i in 0..snap.prompts.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let e: bexec.proto.RouteEntry = snap.prompts[i]
+        out.push_str("{\"public_name\":")
+        std.json.push_str(mut out, e.public_name.clone())
+        out.push_str(",\"server\":")
+        std.json.push_str(mut out, e.server.clone())
+        out.push_str(",\"raw_name\":")
+        std.json.push_str(mut out, e.raw_name.clone())
+        out.push_byte('}')
+    }
+    out.push_str("],\"resources\":[")
+    for i in 0..snap.resources.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let e: bexec.proto.RouteEntry = snap.resources[i]
+        out.push_str("{\"public_name\":")
+        std.json.push_str(mut out, e.public_name.clone())
+        out.push_str(",\"server\":")
+        std.json.push_str(mut out, e.server.clone())
+        out.push_str(",\"raw_name\":")
+        std.json.push_str(mut out, e.raw_name.clone())
+        out.push_byte('}')
+    }
+    out.push_str("],\"resource_templates\":[")
+    for i in 0..snap.resource_templates.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let e: bexec.proto.RouteEntry = snap.resource_templates[i]
+        out.push_str("{\"public_name\":")
+        std.json.push_str(mut out, e.public_name.clone())
+        out.push_str(",\"server\":")
+        std.json.push_str(mut out, e.server.clone())
+        out.push_str(",\"raw_name\":")
+        std.json.push_str(mut out, e.raw_name.clone())
+        out.push_byte('}')
+    }
+    out.push_str("],\"skills\":[")
+    for i in 0..snap.skills.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let e: bexec.proto.RouteEntry = snap.skills[i]
+        out.push_str("{\"public_name\":")
+        std.json.push_str(mut out, e.public_name.clone())
+        out.push_str(",\"server\":")
+        std.json.push_str(mut out, e.server.clone())
+        out.push_str(",\"raw_name\":")
+        std.json.push_str(mut out, e.raw_name.clone())
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn persist_catalog_cache(cache_dir: str, snap: bexec.proto.CatalogSnapshot) needs { std.sys.Fs } {
+    if cache_dir.len == 0u64 {
+        return
+    }
+    ensure_dir_recursive(cache_dir.clone(), 448u32)
+    let path: str = std.path.join(cache_dir, "catalog.json")
+    let payload: str = encode_catalog_cache_json(snap)
+    let _res: Result<(), std.sys.IoError> = try {
+        let af: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 384u32)?
+        let wr: Result<(), std.sys.IoError> = try {
+            std.sys.AtomicFile.write_all(af, payload)?
+            Result.Ok { value: () }
+        } catch { e => Result.Err { error: e } }
+        match wr {
+            .Ok { .. } => std.sys.AtomicFile.commit(move af)?,
+            .Err { error } => {
+                std.sys.AtomicFile.abort(move af)
+                fail error
+            },
+        }
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
+}
+
+priv fn rebuild_snapshot_locked(mut c: DaemonCore) -> (str, bexec.proto.CatalogSnapshot) {
+    let max_name_len: u64 = if c.defaults.max_public_name_len > 0u64 {
+        c.defaults.max_public_name_len
+    } else {
+        bexec.proto.DEFAULT_MAX_PUBLIC_NAME
+    }
+    let tools: Vec<bexec.proto.RouteEntry> = Vec.new<bexec.proto.RouteEntry>()
+    let prompts: Vec<bexec.proto.RouteEntry> = Vec.new<bexec.proto.RouteEntry>()
+    let resources: Vec<bexec.proto.RouteEntry> = Vec.new<bexec.proto.RouteEntry>()
+    let templates: Vec<bexec.proto.RouteEntry> = Vec.new<bexec.proto.RouteEntry>()
+    let skills: Vec<bexec.proto.RouteEntry> = Vec.new<bexec.proto.RouteEntry>()
+    let min_ttl: u64 = 0u64
+    let seen_ttl: bool = false
+    let any_private: bool = false
+    let ready_slots: u64 = 0u64
+
+    for i in 0..c.slots.len() {
+        let sl: SlotStatus = c.slots[i]
+        if !sl.assigned {
+            continue
+        }
+        if !(sl.breaker.state is ServerState.Ready) {
+            continue
+        }
+        if sl.schema_pin_mismatch {
+            continue
+        }
+        let cfg_opt: Option<bexec.config.ServerConfig> = sl.config.clone()
+        let cfg: bexec.config.ServerConfig = match cfg_opt {
+            .Some { value: v } => v,
+            .None => continue,
+        }
+        if cfg.disabled {
+            continue
+        }
+        ready_slots += 1u64
+        if sl.catalog.is_private {
+            any_private = true
+        }
+        if sl.catalog.ttl_ms > 0u64 {
+            if !seen_ttl || sl.catalog.ttl_ms < min_ttl {
+                min_ttl = sl.catalog.ttl_ms
+                seen_ttl = true
+            }
+        }
+        for ti in 0..sl.catalog.tools.len() {
+            let entry: bexec.proto.RouteEntry = sl.catalog.tools[ti]
+            let pub_name: str = bexec.proto.prefix_name(sl.slug, entry.raw_name, max_name_len)
+            if !tool_allowed_by_config(cfg, entry.raw_name, pub_name) {
+                continue
+            }
+            tools.push(bexec.proto.RouteEntry {
+                server: sl.slug.clone(),
+                raw_name: entry.raw_name.clone(),
+                public_name: pub_name,
+                raw_json: entry.raw_json.clone(),
+                schema_hash: entry.schema_hash.clone(),
+            })
+        }
+        for pi in 0..sl.catalog.prompts.len() {
+            let entry: bexec.proto.RouteEntry = sl.catalog.prompts[pi]
+            let pub_name: str = bexec.proto.prefix_name(sl.slug, entry.raw_name, max_name_len)
+            prompts.push(bexec.proto.RouteEntry {
+                server: sl.slug.clone(),
+                raw_name: entry.raw_name.clone(),
+                public_name: pub_name,
+                raw_json: entry.raw_json.clone(),
+                schema_hash: entry.schema_hash.clone(),
+            })
+        }
+        for ri in 0..sl.catalog.resources.len() {
+            let entry: bexec.proto.RouteEntry = sl.catalog.resources[ri]
+            let pub_uri: str = bexec.proto.prefix_resource_uri(sl.slug, entry.raw_name)
+            resources.push(bexec.proto.RouteEntry {
+                server: sl.slug.clone(),
+                raw_name: entry.raw_name.clone(),
+                public_name: pub_uri,
+                raw_json: entry.raw_json.clone(),
+                schema_hash: entry.schema_hash.clone(),
+            })
+        }
+        for tmi in 0..sl.catalog.templates.len() {
+            let entry: bexec.proto.RouteEntry = sl.catalog.templates[tmi]
+            let pub_uri: str = bexec.proto.prefix_resource_uri(sl.slug, entry.raw_name)
+            templates.push(bexec.proto.RouteEntry {
+                server: sl.slug.clone(),
+                raw_name: entry.raw_name.clone(),
+                public_name: pub_uri,
+                raw_json: entry.raw_json.clone(),
+                schema_hash: entry.schema_hash.clone(),
+            })
+        }
+        for si in 0..sl.catalog.skills.len() {
+            let entry: bexec.proto.RouteEntry = sl.catalog.skills[si]
+            let pub_uri: str = bexec.proto.prefix_resource_uri(sl.slug, entry.raw_name)
+            skills.push(bexec.proto.RouteEntry {
+                server: sl.slug.clone(),
+                raw_name: entry.raw_name.clone(),
+                public_name: pub_uri,
+                raw_json: entry.raw_json.clone(),
+                schema_hash: entry.schema_hash.clone(),
+            })
+        }
+    }
+
+    c.snapshot_generation += 1u64
+    let is_priv: bool = if ready_slots == 0u64 { true } else { any_private }
+    let snap: bexec.proto.CatalogSnapshot = bexec.proto.CatalogSnapshot.from_routes(
+        move tools,
+        move prompts,
+        move resources,
+        move templates,
+        move skills,
+        c.snapshot_generation,
+        min_ttl,
+        is_priv,
+    )
+    c.snapshot = snap.clone()
+    (c.paths.cache_dir.clone(), snap)
+}
+
+pub fn core_rebuild_snapshot(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> u64 needs { std.sys.Fs } {
+    let pair: (str, bexec.proto.CatalogSnapshot) = std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> (str, bexec.proto.CatalogSnapshot) {
+        rebuild_snapshot_locked(mut c)
+    })
+    let (cache_dir, snap) = pair
+    persist_catalog_cache(cache_dir, snap.clone())
+    snap.generation
+}
+
+priv fn collect_list_changed_targets(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> Vec<(u64, str, str)> {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> Vec<(u64, str, str)> {
+        let out: Vec<(u64, str, str)> = Vec.new<(u64, str, str)>()
+        let tools_note: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}"
+        let prompts_note: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/prompts/list_changed\"}"
+        let res_note: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}"
+
+        let t_fans: Vec<(u64, str)> = c.sub_hub.fanout_tools_changed(tools_note)
+        for i in 0..t_fans.len() {
+            let cid: u64 = t_fans[i].0
+            let payload: str = t_fans[i].1.clone()
+            for w in 0..c.worker_conn_ids.len() {
+                if c.worker_conn_ids[w] == cid && cid != 0u64 {
+                    out.push((w, "notifications/tools/list_changed", payload.clone()))
+                }
+            }
+        }
+        let p_fans: Vec<(u64, str)> = c.sub_hub.fanout_prompts_changed(prompts_note)
+        for i in 0..p_fans.len() {
+            let cid: u64 = p_fans[i].0
+            let payload: str = p_fans[i].1.clone()
+            for w in 0..c.worker_conn_ids.len() {
+                if c.worker_conn_ids[w] == cid && cid != 0u64 {
+                    out.push((w, "notifications/prompts/list_changed", payload.clone()))
+                }
+            }
+        }
+        let _ = res_note
+        out
+    })
+}
+
+pub fn broadcast_list_changed(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    worker_chs: [std.sync.Channel<SessionReply>],
+) {
+    let targets: Vec<(u64, str, str)> = collect_list_changed_targets(core)
+    for i in 0..targets.len() {
+        let w: u64 = targets[i].0
+        let method: str = targets[i].1.clone()
+        let payload: str = targets[i].2.clone()
+        if w < worker_chs.len {
+            let _ = std.sync.Channel.try_send(worker_chs[w], SessionReply.ListChanged {
+                method: method,
+                notification_json: payload,
+            })
+        }
+    }
+}
+
+priv fn core_get_snapshot(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> bexec.proto.CatalogSnapshot {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> bexec.proto.CatalogSnapshot {
+        c.snapshot.clone()
+    })
+}
+
+priv fn core_get_defaults(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> bexec.config.GatewayDefaults {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> bexec.config.GatewayDefaults {
+        c.defaults
+    })
+}
+
+priv fn core_get_paths(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> bexec.config.AppPaths {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> bexec.config.AppPaths {
+        c.paths.clone()
+    })
+}
+
+pub fn core_get_identity(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> (u32, str) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> (u32, str) {
+        (c.pid, c.instance_id.clone())
+    })
+}
+
+priv fn core_get_hmac_key(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> Vec<u8> {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> Vec<u8> {
+        c.hmac_key.clone()
+    })
+}
+
+priv fn core_next_req_id(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> u64 {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> u64 {
+        let id: u64 = c.next_req_id
+        c.next_req_id += 1u64
+        id
+    })
+}
+
+pub fn core_register_conn(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>, worker_idx: u64) -> u64 {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> u64 {
+        let cid: u64 = c.next_conn_id
+        c.next_conn_id += 1u64
+        if worker_idx < c.worker_conn_ids.len() {
+            c.worker_conn_ids[worker_idx] = cid
+        }
+        cid
+    })
+}
+
+pub fn core_unregister_conn(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>, worker_idx: u64, conn_id: u64) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> () {
+        if worker_idx < c.worker_conn_ids.len() && c.worker_conn_ids[worker_idx] == conn_id {
+            c.worker_conn_ids[worker_idx] = 0u64
+        }
+        let _ = c.sub_hub.remove_connection(conn_id)
+        let _ = c.progress_map.remove_connection(conn_id)
+    })
+}
+
+priv fn core_merge_logs(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>, local_logs: LogRing) {
+    if local_logs.entries.len() == 0u64 {
+        return
+    }
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> () {
+        for i in 0..local_logs.entries.len() {
+            let e: LogEntry = local_logs.entries[i]
+            c.logs.push(e.ts_ms, e.level.clone(), e.server.clone(), e.message.clone(), [])
+        }
+    })
+}
+
+pub fn core_push_log(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    ts_ms: u64,
+    level: str,
+    server: str,
+    message: str,
+) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> () {
+        c.logs.push(ts_ms, level.clone(), server.clone(), message.clone(), [])
+    })
+}
+
+priv fn core_any_slot_starting(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> bool {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> bool {
+        for i in 0..c.slots.len() {
+            let sl: SlotStatus = c.slots[i]
+            if sl.assigned && sl.breaker.state is ServerState.Starting {
+                return true
+            }
+        }
+        false
+    })
+}
+
+priv fn core_has_skills_and_instructions(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> (bool, str, u64, bool) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> (bool, str, u64, bool) {
+        let has_sk: bool = c.snapshot.skills.len() > 0u64
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let count: u64 = 0u64
+        for i in 0..c.slots.len() {
+            let sl: SlotStatus = c.slots[i]
+            if sl.assigned && sl.breaker.state is ServerState.Ready {
+                if sl.catalog.has_skills {
+                    has_sk = true
+                }
+                if sl.catalog.instructions.len > 0u64 {
+                    if count > 0u64 {
+                        out.push_str("\n\n")
+                    }
+                    out.push_str("[")
+                    out.push_str(sl.slug.clone())
+                    out.push_str("] ")
+                    out.push_str(sl.catalog.instructions.clone())
+                    count += 1u64
+                }
+            }
+        }
+        (has_sk, out.into_str_lossy(), c.snapshot.min_ttl_ms, c.snapshot.cache_scope_private)
+    })
+}
+
+priv fn core_find_dispatch_slot(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>, slug: str) -> SlotDispatchInfo {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> SlotDispatchInfo {
+        let def_ms: u64 = if c.defaults.tool_timeout_ms > 0u64 {
+            c.defaults.tool_timeout_ms
+        } else {
+            bexec.config.DEFAULT_TOOL_TIMEOUT_MS
+        }
+        for i in 0..c.slots.len() {
+            let sl: SlotStatus = c.slots[i]
+            if sl.assigned && sl.slug == slug {
+                let to_ms: u64 = match sl.config {
+                    .Some { value: cfg } => if cfg.timeout_ms > 0u64 { cfg.timeout_ms } else { def_ms },
+                    .None => def_ms,
+                }
+                return SlotDispatchInfo {
+                    found: true,
+                    slot_idx: i,
+                    generation: sl.generation,
+                    timeout_ms: to_ms,
+                    state: sl.breaker.state,
+                }
+            }
+        }
+        SlotDispatchInfo {
+            found: false,
+            slot_idx: 0u64,
+            generation: 0u64,
+            timeout_ms: def_ms,
+            state: ServerState.Disabled,
+        }
+    })
+}
+
+priv fn core_find_slot_by_slug_or_alias_locked(c: DaemonCore, name: str) -> Option<u64> {
+    for i in 0..c.slots.len() {
+        let sl: SlotStatus = c.slots[i]
+        if !sl.assigned { continue }
+        if sl.slug == name {
+            return Option.Some { value: i }
+        }
+    }
+    for i in 0..c.slots.len() {
+        let sl: SlotStatus = c.slots[i]
+        if !sl.assigned { continue }
+        if str_vec_contains(sl.aliases, name) {
+            return Option.Some { value: i }
+        }
+    }
+    Option.None {}
+}
+
+pub fn core_apply_config(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    parsed: bexec.config.ParsedConfig,
+    dedup: bexec.config.DedupResult,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+) -> ApplyConfigSummary needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms: u64 = now_mono_ms()
+    let state_dir: str = core_get_paths(core).state_dir
+
+    let preloaded_states: Vec<(str, Option<PersistedCircuitState>)> = Vec.with_capacity<(str, Option<PersistedCircuitState>)>(dedup.servers.len())
+    for i in 0..dedup.servers.len() {
+        let ds: bexec.config.DedupServer = dedup.servers[i]
+        let sp: str = server_state_file_path(state_dir, ds.canonical_slug)
+        let ps: Option<PersistedCircuitState> = load_circuit_state(sp)
+        preloaded_states.push((ds.canonical_slug.clone(), ps))
+    }
+
+    let tuple_res: (ApplyConfigSummary, Vec<PendingSlotAction>, bool) = std.sync.Shared.with_mutex(
+        core,
+        |mut c: DaemonCore| -> (ApplyConfigSummary, Vec<PendingSlotAction>, bool) {
+            let diff: ConfigDiff = diff_configs(c.active_dedup.clone(), dedup.servers.clone())
+            c.defaults = parsed.defaults
+            c.active_dedup = dedup.servers.clone()
+            let all_warn: Vec<bexec.config.ConfigWarning> = Vec.new<bexec.config.ConfigWarning>()
+            for wi in 0..parsed.warnings.len() {
+                all_warn.push(parsed.warnings[wi].clone())
+            }
+            for wi in 0..dedup.warnings.len() {
+                all_warn.push(dedup.warnings[wi].clone())
+            }
+            c.last_warnings = all_warn.clone()
+            c.duplicates_collapsed = dedup.duplicates_collapsed
+
+            let actions: Vec<PendingSlotAction> = Vec.new<PendingSlotAction>()
+            let removed_count: u64 = 0u64
+            let updated_count: u64 = 0u64
+            let added_count: u64 = 0u64
+            let snapshot_dirty: bool = false
+
+            for ri in 0..diff.removed_slugs.len() {
+                let rslug: str = diff.removed_slugs[ri].clone()
+                for si in 0..c.slots.len() {
+                    if c.slots[si].assigned && c.slots[si].slug == rslug {
+                        c.slots[si] = empty_slot_status(si)
+                        actions.push(PendingSlotAction { slot_idx: si, msg: SlotMsg.Stop })
+                        removed_count += 1u64
+                        snapshot_dirty = true
+                        break
+                    }
+                }
+            }
+
+            for ui in 0..diff.updated.len() {
+                let ds: bexec.config.DedupServer = diff.updated[ui]
+                let found_idx: Option<u64> = Option.None {}
+                for si in 0..c.slots.len() {
+                    if c.slots[si].assigned && c.slots[si].slug == ds.canonical_slug {
+                        found_idx = Option.Some { value: si }
+                        break
+                    }
+                }
+                match found_idx {
+                    .Some { value: si } => {
+                        let sl: SlotStatus = c.slots[si].clone()
+                        let fp_changed: bool = sl.fingerprint != ds.fingerprint
+                        sl.aliases = ds.aliases.clone()
+                        sl.fingerprint = ds.fingerprint.clone()
+                        sl.config = Option.Some { value: ds.config.clone() }
+                        sl.last_error = ""
+                        if fp_changed {
+                            sl.breaker = CircuitBreaker.with_seed(si + 1u64)
+                            sl.schema_pin_mismatch = false
+                        }
+                        if ds.config.disabled {
+                            sl.breaker.mark_disabled()
+                            sl.catalog = catalog_empty()
+                            c.slots[si] = sl
+                            actions.push(PendingSlotAction { slot_idx: si, msg: SlotMsg.Stop })
+                            snapshot_dirty = true
+                        } else {
+                            sl.breaker.mark_starting(now_ms)
+                            c.slots[si] = sl
+                            actions.push(PendingSlotAction {
+                                slot_idx: si,
+                                msg: SlotMsg.Reload {
+                                    server: ds.clone(),
+                                    clear_quarantine: fp_changed,
+                                },
+                            })
+                        }
+                        updated_count += 1u64
+                    },
+                    .None => (),
+                }
+            }
+
+            for ai in 0..diff.added.len() {
+                let ds: bexec.config.DedupServer = diff.added[ai]
+                let free_idx: Option<u64> = Option.None {}
+                for si in 0..c.slots.len() {
+                    if !c.slots[si].assigned {
+                        free_idx = Option.Some { value: si }
+                        break
+                    }
+                }
+                match free_idx {
+                    .Some { value: si } => {
+                        let sl: SlotStatus = empty_slot_status(si)
+                        sl.assigned = true
+                        sl.slug = ds.canonical_slug.clone()
+                        sl.aliases = ds.aliases.clone()
+                        sl.fingerprint = ds.fingerprint.clone()
+                        sl.config = Option.Some { value: ds.config.clone() }
+
+                        let loaded_opt: Option<PersistedCircuitState> = Option.None {}
+                        for pi in 0..preloaded_states.len() {
+                            if preloaded_states[pi].0 == ds.canonical_slug {
+                                loaded_opt = preloaded_states[pi].1.clone()
+                                break
+                            }
+                        }
+                        let start_quarantined: bool = false
+                        match loaded_opt {
+                            .Some { value: ps } => {
+                                sl.schema_pins = ps.schema_pins.clone()
+                                if ps.state is ServerState.Quarantined {
+                                    match ps.quarantine {
+                                        .Some { value: q } => {
+                                            if q.fingerprint == ds.fingerprint {
+                                                sl.breaker.state = ServerState.Quarantined
+                                                sl.breaker.quarantine = Option.Some { value: q.clone() }
+                                                sl.last_error = q.reason.clone()
+                                                sl.last_exit = q.last_exit
+                                                sl.stderr_tail = q.stderr_tail.clone()
+                                                start_quarantined = true
+                                            }
+                                        },
+                                        .None => (),
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+
+                        if ds.config.disabled {
+                            sl.breaker.mark_disabled()
+                            c.slots[si] = sl
+                        } else if start_quarantined {
+                            c.slots[si] = sl
+                        } else {
+                            sl.breaker.mark_starting(now_ms)
+                            c.slots[si] = sl
+                            actions.push(PendingSlotAction {
+                                slot_idx: si,
+                                msg: SlotMsg.Start {
+                                    server: ds.clone(),
+                                    clear_quarantine: false,
+                                },
+                            })
+                        }
+                        added_count += 1u64
+                    },
+                    .None => {
+                        c.logs.push(
+                            now_ms,
+                            "error",
+                            ds.canonical_slug.clone(),
+                            "no free server slot (MAX_SERVER_SLOTS=${MAX_SERVER_SLOTS})",
+                            [],
+                        )
+                    },
+                }
+            }
+
+            let summary: ApplyConfigSummary = ApplyConfigSummary {
+                added: added_count,
+                updated: updated_count,
+                removed: removed_count,
+                unchanged: diff.unchanged_count,
+                warnings: all_warn,
+            }
+            (summary, actions, snapshot_dirty)
+        },
+    )
+
+    let (summary, actions, snapshot_dirty) = tuple_res
+    for i in 0..actions.len() {
+        let act: PendingSlotAction = actions[i]
+        if act.slot_idx < slot_chs.len {
+            let _ = std.sync.Channel.send(slot_chs[act.slot_idx], act.msg.clone())
+        }
+    }
+    if snapshot_dirty {
+        let _ = core_rebuild_snapshot(core)
+        broadcast_list_changed(core, worker_chs)
+    }
+    summary
+}
+
+priv fn slot_load_secrets(state_dir: str) -> Vec<(str, str)>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process }
+{
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    if state_dir.len == 0u64 {
+        return out
+    }
+    let vault_res: Result<bexec.vault.Vault, bexec.vault.VaultError> = try {
+        Result.Ok { value: bexec.vault.Vault.open(state_dir.clone())? }
+    } catch { e => Result.Err { error: e } }
+    match vault_res {
+        .Ok { value: v } => {
+            let names: Vec<str> = bexec.vault.Vault.list_secret_names(v)
+            for i in 0..names.len() {
+                let name: str = names[i].clone()
+                match bexec.vault.Vault.get_secret(v, name.clone()) {
+                    .Some { value: val } => out.push((name, val)),
+                    .None => (),
+                }
+            }
+            bexec.vault.Vault.close(move v)
+            out
+        },
+        .Err { .. } => {
+            let fallback: Result<bexec.vault.Vault, bexec.vault.VaultError> = try {
+                Result.Ok { value: bexec.vault.Vault.open_in_dir_file_only(state_dir)? }
+            } catch { e => Result.Err { error: e } }
+            match fallback {
+                .Ok { value: v2 } => {
+                    let names2: Vec<str> = bexec.vault.Vault.list_secret_names(v2)
+                    for i in 0..names2.len() {
+                        let name2: str = names2[i].clone()
+                        match bexec.vault.Vault.get_secret(v2, name2.clone()) {
+                            .Some { value: val2 } => out.push((name2, val2)),
+                            .None => (),
+                        }
+                    }
+                    bexec.vault.Vault.close(move v2)
+                },
+                .Err { .. } => (),
+            }
+            out
+        },
+    }
+}
+
+priv fn slot_open_vault_for_http(state_dir: str) -> Option<bexec.vault.Vault>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process }
+{
+    let r1: Result<bexec.vault.Vault, bexec.vault.VaultError> = try {
+        Result.Ok { value: bexec.vault.Vault.open(state_dir.clone())? }
+    } catch { e => Result.Err { error: e } }
+    match r1 {
+        .Ok { value: v } => return Option.Some { value: v },
+        .Err { .. } => (),
+    }
+    let r2: Result<bexec.vault.Vault, bexec.vault.VaultError> = try {
+        Result.Ok { value: bexec.vault.Vault.open_in_dir_file_only(state_dir)? }
+    } catch { e => Result.Err { error: e } }
+    match r2 {
+        .Ok { value: v2 } => Option.Some { value: v2 },
+        .Err { .. } => Option.None {},
+    }
+}
+
+priv fn parse_exit_code_from_error(msg: str) -> i64 {
+    let needle: str = "exited code "
+    let nb: [u8] = needle
+    let mb: [u8] = msg
+    if mb.len < nb.len {
+        return -1i64
+    }
+    for i in 0..(mb.len - nb.len + 1u64) {
+        let matched: bool = true
+        for j in 0..nb.len {
+            if mb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let start: u64 = i + nb.len
+            let end: u64 = start
+            if end < mb.len && mb[end] == '-' {
+                end += 1u64
+            }
+            while end < mb.len && mb[end] >= '0' && mb[end] <= '9' {
+                end += 1u64
+            }
+            if end > start {
+                let slice: str = std.text.from_utf8_slice(mb[start..end]) ?? ""
+                return std.num.parse_i64(slice) ?? -1i64
+            }
+        }
+    }
+    -1i64
+}
+
+priv fn parse_rpc_error_from_actor_err(err_msg: str) -> Option<(i64, str, Option<str>)> {
+    if !err_msg.starts_with("rpc_error ") {
+        return Option.None {}
+    }
+    let b: [u8] = err_msg
+    let colon: u64 = 0u64
+    let found: bool = false
+    for i in 10u64..b.len {
+        if b[i] == ':' {
+            colon = i
+            found = true
+            break
+        }
+    }
+    if !found {
+        return Option.None {}
+    }
+    let code_str: str = std.text.from_utf8_slice(b[10u64..colon]) ?? ""
+    let code: i64 = std.num.parse_i64(std.text.trim(code_str)) ?? bexec.proto.ERR_INTERNAL_ERROR
+    let rest_start: u64 = if colon + 1u64 < b.len { colon + 1u64 } else { b.len }
+    let obj_str: str = std.text.trim(std.text.from_utf8_slice(b[rest_start..b.len]) ?? "")
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        Result.Ok { value: std.json.Doc.parse(obj_str.clone())? }
+    } catch { std.json.Bad { .. } => Result.Err { error: std.json.Bad { at: 0u64, expected: "json", found: std.json.Token.End } } }
+    match doc_res {
+        .Ok { value: doc } => {
+            let root: std.json.DocNode = doc.root()
+            let msg: str = json_doc_str(root, "message")
+            let use_msg: str = if msg.len > 0u64 { msg } else { err_msg.clone() }
+            let data_opt: Option<str> = match root.get("data") {
+                .Some { value: dv } => Option.Some { value: dv.encode() },
+                .None => Option.None {},
+            }
+            Option.Some { value: (code, use_msg, data_opt) }
+        },
+        .Err { .. } => Option.Some { value: (code, err_msg.clone(), Option.None {}) },
+    }
+}
+
+priv fn core_slot_prepare_start(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_idx: u64,
+    srv: bexec.config.DedupServer,
+    clear_quarantine: bool,
+    now_ms: u64,
+) -> (bool, str, u64) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> (bool, str, u64) {
+        let state_dir: str = c.paths.state_dir.clone()
+        let def_startup: u64 = if c.defaults.startup_timeout_ms > 0u64 {
+            c.defaults.startup_timeout_ms
+        } else {
+            bexec.config.DEFAULT_STARTUP_TIMEOUT_MS
+        }
+        let startup_ms: u64 = if srv.config.startup_timeout_ms > 0u64 {
+            srv.config.startup_timeout_ms
+        } else {
+            def_startup
+        }
+        if slot_idx >= c.slots.len() {
+            return (false, state_dir, startup_ms)
+        }
+        let sl: SlotStatus = c.slots[slot_idx].clone()
+        sl.assigned = true
+        sl.slug = srv.canonical_slug.clone()
+        sl.aliases = srv.aliases.clone()
+        sl.fingerprint = srv.fingerprint.clone()
+        sl.config = Option.Some { value: srv.config.clone() }
+        if clear_quarantine {
+            sl.breaker = CircuitBreaker.with_seed(slot_idx + 1u64)
+            sl.schema_pin_mismatch = false
+        }
+        if srv.config.disabled {
+            sl.breaker.mark_disabled()
+            sl.catalog = catalog_empty()
+            c.slots[slot_idx] = sl
+            return (false, state_dir, startup_ms)
+        }
+        if !sl.breaker.can_attempt(now_ms) {
+            c.slots[slot_idx] = sl
+            return (false, state_dir, startup_ms)
+        }
+        sl.breaker.mark_starting(now_ms)
+        c.slots[slot_idx] = sl
+        (true, state_dir, startup_ms)
+    })
+}
+
+priv fn core_slot_mark_ready(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_idx: u64,
+    catalog: DiscoveredCatalog,
+    stderr_tail: str,
+    now_ms: u64,
+) -> (str, SlotStatus) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> (str, SlotStatus) {
+        let sl: SlotStatus = c.slots[slot_idx].clone()
+        sl.breaker.mark_ready(now_ms)
+        sl.catalog = catalog.clone()
+        sl.generation += 1u64
+        sl.stderr_tail = stderr_tail.clone()
+        sl.last_error = ""
+        sl.schema_pin_mismatch = false
+
+        let pin_enabled: bool = match sl.config {
+            .Some { value: cfg } => cfg.pin_schemas,
+            .None => false,
+        }
+        if pin_enabled && catalog.tools.len() > 0u64 {
+            if sl.schema_pins.len() == 0u64 {
+                for ti in 0..catalog.tools.len() {
+                    let te: bexec.proto.RouteEntry = catalog.tools[ti]
+                    sl.schema_pins.push(SchemaPin {
+                        server: sl.slug.clone(),
+                        tool_name: te.raw_name.clone(),
+                        hash: te.schema_hash.clone(),
+                    })
+                }
+            } else {
+                let mismatch: bool = false
+                for ti in 0..catalog.tools.len() {
+                    let te: bexec.proto.RouteEntry = catalog.tools[ti]
+                    match schema_pin_hash(sl.schema_pins.view_of(), sl.slug.clone(), te.raw_name.clone()) {
+                        .Some { value: pinned } => {
+                            if pinned != te.schema_hash {
+                                mismatch = true
+                                break
+                            }
+                        },
+                        .None => {
+                            mismatch = true
+                            break
+                        },
+                    }
+                }
+                if mismatch {
+                    sl.schema_pin_mismatch = true
+                    sl.last_error = "tool schema hash drift detected; run servers/approve to accept"
+                    c.logs.push(
+                        now_ms,
+                        "warn",
+                        sl.slug.clone(),
+                        "schema pin mismatch; tools withheld until servers/approve",
+                        [],
+                    )
+                }
+            }
+        }
+
+        c.slots[slot_idx] = sl.clone()
+        (c.paths.state_dir.clone(), sl)
+    })
+}
+
+priv fn core_slot_record_init_failure(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_idx: u64,
+    err_msg: str,
+    exit_code: i64,
+    stderr_tail: str,
+    now_ms: u64,
+) -> (str, SlotStatus, bool) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> (str, SlotStatus, bool) {
+        let sl: SlotStatus = c.slots[slot_idx].clone()
+        let was_ready: bool = sl.breaker.state is ServerState.Ready
+        sl.last_error = err_msg.clone()
+        sl.last_exit = exit_code
+        if stderr_tail.len > 0u64 {
+            sl.stderr_tail = stderr_tail.clone()
+        }
+        if err_msg.starts_with("needs_auth:") {
+            sl.breaker.mark_needs_auth(err_msg.clone())
+        } else if err_msg.starts_with("needs_scope:") {
+            sl.breaker.mark_needs_scope(err_msg.clone())
+        } else {
+            sl.breaker.on_init_failure(
+                now_ms,
+                err_msg.clone(),
+                exit_code,
+                sl.stderr_tail.clone(),
+                sl.fingerprint.clone(),
+            )
+        }
+        let became_quarantined: bool = sl.breaker.state is ServerState.Quarantined
+        if became_quarantined || was_ready {
+            sl.catalog = catalog_empty()
+        }
+        c.logs.push(
+            now_ms,
+            if became_quarantined { "error" } else { "warn" },
+            sl.slug.clone(),
+            "init failure (${sl.breaker.state.to_str()}): ${err_msg}",
+            [],
+        )
+        c.slots[slot_idx] = sl.clone()
+        (c.paths.state_dir.clone(), sl, was_ready || became_quarantined)
+    })
+}
+
+priv fn core_slot_record_runtime_failure(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_idx: u64,
+    err_msg: str,
+    class: FailureClass,
+    exit_code: i64,
+    stderr_tail: str,
+    now_ms: u64,
+) -> (str, SlotStatus, bool) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> (str, SlotStatus, bool) {
+        let sl: SlotStatus = c.slots[slot_idx].clone()
+        let prev_ready: bool = sl.breaker.state is ServerState.Ready
+        sl.last_error = err_msg.clone()
+        if exit_code != 0i64 {
+            sl.last_exit = exit_code
+        }
+        if stderr_tail.len > 0u64 {
+            sl.stderr_tail = stderr_tail.clone()
+        }
+        sl.breaker.on_classified_failure(
+            now_ms,
+            class,
+            sl.last_exit,
+            sl.stderr_tail.clone(),
+            sl.fingerprint.clone(),
+        )
+        let now_ready: bool = sl.breaker.state is ServerState.Ready
+        if !now_ready {
+            sl.catalog = catalog_empty()
+        }
+        c.logs.push(
+            now_ms,
+            if sl.breaker.state is ServerState.Quarantined { "error" } else { "warn" },
+            sl.slug.clone(),
+            "upstream failure (${sl.breaker.state.to_str()}): ${err_msg}",
+            [],
+        )
+        c.slots[slot_idx] = sl.clone()
+        (c.paths.state_dir.clone(), sl, prev_ready && !now_ready)
+    })
+}
+
+priv fn core_slot_update_stderr(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_idx: u64,
+    stderr_tail: str,
+) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> () {
+        if slot_idx < c.slots.len() {
+            c.slots[slot_idx].stderr_tail = stderr_tail.clone()
+        }
+    })
+}
+
+priv fn core_slot_tick_and_check_retry(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_idx: u64,
+    now_ms: u64,
+    has_live_upstream: bool,
+) -> bool {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> bool {
+        if slot_idx >= c.slots.len() {
+            return false
+        }
+        let sl: SlotStatus = c.slots[slot_idx].clone()
+        if !sl.assigned {
+            return false
+        }
+        sl.breaker.tick(now_ms)
+        let retry: bool = false
+        if !has_live_upstream {
+            if sl.breaker.state is ServerState.Cooldown
+                || sl.breaker.state is ServerState.Degraded
+                || sl.breaker.state is ServerState.HalfOpen
+            {
+                if sl.breaker.can_attempt(now_ms) {
+                    retry = true
+                }
+            }
+        }
+        c.slots[slot_idx] = sl
+        retry
+    })
+}
+
+priv fn core_slot_unavailable_reason(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>, slot_idx: u64) -> str {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> str {
+        if slot_idx >= c.slots.len() {
+            return "invalid slot"
+        }
+        let sl: SlotStatus = c.slots[slot_idx]
+        "server '${sl.slug}' is unavailable (state: ${sl.breaker.state.to_str()})"
+    })
+}
+
+priv fn slot_close_stdio(move stdio_up: Option<StdioUpstream>)
+    needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock }
+{
+    match move stdio_up {
+        .Some { value: u } => {
+            let _code: i64 = stdio_shutdown(move u)
+        },
+        .None => (),
+    }
+}
+
+priv fn slot_start_upstream(
+    slot_idx: u64,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    srv: bexec.config.DedupServer,
+    clear_quarantine: bool,
+    worker_chs: [std.sync.Channel<SessionReply>],
+) -> (Option<StdioUpstream>, Option<HttpUpstream>) needs {
+    std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys
+} {
+    let now_ms: u64 = now_mono_ms()
+    let prep: (bool, str, u64) = core_slot_prepare_start(core, slot_idx, srv.clone(), clear_quarantine, now_ms)
+    let (should_start, state_dir, startup_ms) = prep
+    if !should_start {
+        return (Option.None {}, Option.None {})
+    }
+
+    let local_logs: LogRing = LogRing.with_capacity(64u64)
+    if srv.config.transport is bexec.config.TransportKind.Stdio {
+        let secrets: Vec<(str, str)> = slot_load_secrets(state_dir.clone())
+        let spawn_res: Result<(StdioUpstream, DiscoveredCatalog), str> = stdio_spawn_and_discover(
+            srv.config.clone(),
+            secrets,
+            startup_ms,
+            mut local_logs,
+        )
+        core_merge_logs(core, local_logs)
+        match spawn_res {
+            .Ok { value: pair } => {
+                let (u, cat) = pair
+                let tail: str = u.stderr_ring.tail_str(4096u64)
+                let ready_now: u64 = now_mono_ms()
+                let (sd, sl_snap) = core_slot_mark_ready(core, slot_idx, cat, tail, ready_now)
+                persist_slot_state_locked(sd, sl_snap)
+                let _ = core_rebuild_snapshot(core)
+                broadcast_list_changed(core, worker_chs)
+                return (Option.Some { value: move u }, Option.None {})
+            },
+            .Err { error: err_msg } => {
+                let fail_now: u64 = now_mono_ms()
+                let exit_code: i64 = parse_exit_code_from_error(err_msg.clone())
+                let (sd, sl_snap, dirty) = core_slot_record_init_failure(
+                    core,
+                    slot_idx,
+                    err_msg,
+                    exit_code,
+                    "",
+                    fail_now,
+                )
+                persist_slot_state_locked(sd, sl_snap)
+                if dirty {
+                    let _ = core_rebuild_snapshot(core)
+                    broadcast_list_changed(core, worker_chs)
+                }
+                return (Option.None {}, Option.None {})
+            },
+        }
+    }
+
+    let vault_opt: Option<bexec.vault.Vault> = slot_open_vault_for_http(state_dir.clone())
+    let vault: bexec.vault.Vault = match vault_opt {
+        .Some { value: v } => v,
+        .None => {
+            let fail_now: u64 = now_mono_ms()
+            let (sd, sl_snap, dirty) = core_slot_record_init_failure(
+                core,
+                slot_idx,
+                "vault open failed for HTTP upstream",
+                -1i64,
+                "",
+                fail_now,
+            )
+            persist_slot_state_locked(sd, sl_snap)
+            if dirty {
+                let _ = core_rebuild_snapshot(core)
+                broadcast_list_changed(core, worker_chs)
+            }
+            return (Option.None {}, Option.None {})
+        },
+    }
+    let http_res: Result<(HttpUpstream, DiscoveredCatalog), str> = http_connect_and_discover(
+        srv.config.clone(),
+        mut vault,
+        startup_ms,
+        mut local_logs,
+    )
+    bexec.vault.Vault.close(move vault)
+    core_merge_logs(core, local_logs)
+    match http_res {
+        .Ok { value: pair } => {
+            let (hu, cat) = pair
+            let tail: str = hu.stderr_ring.tail_str(4096u64)
+            let ready_now: u64 = now_mono_ms()
+            let (sd, sl_snap) = core_slot_mark_ready(core, slot_idx, cat, tail, ready_now)
+            persist_slot_state_locked(sd, sl_snap)
+            let _ = core_rebuild_snapshot(core)
+            broadcast_list_changed(core, worker_chs)
+            (Option.None {}, Option.Some { value: hu })
+        },
+        .Err { error: err_msg } => {
+            let fail_now: u64 = now_mono_ms()
+            let (sd, sl_snap, dirty) = core_slot_record_init_failure(
+                core,
+                slot_idx,
+                err_msg,
+                -1i64,
+                "",
+                fail_now,
+            )
+            persist_slot_state_locked(sd, sl_snap)
+            if dirty {
+                let _ = core_rebuild_snapshot(core)
+                broadcast_list_changed(core, worker_chs)
+            }
+            (Option.None {}, Option.None {})
+        },
+    }
+}
+
+priv fn classify_http_actor_error(err_msg: str) -> FailureClass {
+    if err_msg.starts_with("needs_auth:") {
+        return FailureClass.Auth401
+    }
+    if err_msg.starts_with("needs_scope:") {
+        return FailureClass.InsufficientScope403
+    }
+    if err_msg.starts_with("rate_limited:") {
+        return FailureClass.RateLimited429
+    }
+    if err_msg.starts_with("server_error:") {
+        return FailureClass.Http5xx
+    }
+    if err_msg.starts_with("network:") || err_msg.starts_with("session_expired") {
+        return FailureClass.Transport
+    }
+    FailureClass.ProtocolError
+}
+
+priv fn send_worker_reply(
+    worker_chs: [std.sync.Channel<SessionReply>],
+    worker_idx: u64,
+    move reply: SessionReply,
+) {
+    if worker_idx < worker_chs.len {
+        let _ = std.sync.Channel.send(worker_chs[worker_idx], move reply)
+    }
+}
+
+priv fn router_load_atomic_bool(s: view std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(s, |a: std.sync.Atomic<bool>| -> bool {
+        std.sync.Atomic.load(a, .Acquire)
+    })
+}
+
+pub fn slot_actor_loop(
+    slot_idx: u64,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    cmd_ch: std.sync.Channel<SlotMsg>,
+    worker_chs: [std.sync.Channel<SessionReply>],
+    shutdown_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys
+} {
+    let stdio_up: Option<StdioUpstream> = Option.None {}
+    let http_up: Option<HttpUpstream> = Option.None {}
+    let current_server: Option<bexec.config.DedupServer> = Option.None {}
+
+    loop {
+        if router_load_atomic_bool(shutdown_flag) {
+            break
+        }
+        let rec: Result<SlotMsg, std.sync.RecvTimeoutError> = std.sync.Channel.recv_timeout(cmd_ch, SLOT_IDLE_POLL_NS)
+        match rec {
+            .Ok { value: msg } => {
+                match msg {
+                    SlotMsg.Start { server, clear_quarantine } => {
+                        slot_close_stdio(move stdio_up)
+                        http_up = Option.None {}
+                        current_server = Option.Some { value: server.clone() }
+                        let (ns, nh) = slot_start_upstream(slot_idx, core, server, clear_quarantine, worker_chs)
+                        stdio_up = move ns
+                        http_up = nh
+                    },
+                    SlotMsg.Reload { server, clear_quarantine } => {
+                        slot_close_stdio(move stdio_up)
+                        http_up = Option.None {}
+                        current_server = Option.Some { value: server.clone() }
+                        let (ns, nh) = slot_start_upstream(slot_idx, core, server, clear_quarantine, worker_chs)
+                        stdio_up = move ns
+                        http_up = nh
+                    },
+                    SlotMsg.Stop => {
+                        slot_close_stdio(move stdio_up)
+                        stdio_up = Option.None {}
+                        http_up = Option.None {}
+                        current_server = Option.None {}
+                    },
+                    SlotMsg.Notify { method: _, body_json } => {
+                        stdio_up = match move stdio_up {
+                            .Some { value: u } => {
+                                let _ = stdio_send_notification(mut u, body_json)
+                                Option.Some { value: move u }
+                            },
+                            .None => Option.None {},
+                        }
+                    },
+                    SlotMsg.Call { worker_idx, req_id, method, raw_name, body_json, timeout_ms } => {
+                        let handled: bool = false
+                        stdio_up = match move stdio_up {
+                            .Some { value: u } => {
+                                handled = true
+                                let local_logs: LogRing = LogRing.with_capacity(32u64)
+                                let call_res: Result<str, str> = stdio_send_request(
+                                    mut u,
+                                    method.clone(),
+                                    body_json.clone(),
+                                    timeout_ms,
+                                    mut local_logs,
+                                )
+                                let tail: str = u.stderr_ring.tail_str(4096u64)
+                                core_merge_logs(core, local_logs)
+                                core_slot_update_stderr(core, slot_idx, tail.clone())
+                                match call_res {
+                                    .Ok { value: res_json } => {
+                                        let now_ms: u64 = now_mono_ms()
+                                        let _ = core_slot_tick_and_check_retry(core, slot_idx, now_ms, true)
+                                        send_worker_reply(worker_chs, worker_idx, SessionReply.RpcResult {
+                                            req_id: req_id,
+                                            ok: true,
+                                            payload_json: res_json,
+                                            err_code: 0i64,
+                                            err_message: "",
+                                            err_data_json: Option.None {},
+                                        })
+                                        Option.Some { value: move u }
+                                    },
+                                    .Err { error: err_msg } => {
+                                        match parse_rpc_error_from_actor_err(err_msg.clone()) {
+                                            .Some { value: triple } => {
+                                                let (ec, em, ed) = triple
+                                                send_worker_reply(worker_chs, worker_idx, SessionReply.RpcResult {
+                                                    req_id: req_id,
+                                                    ok: false,
+                                                    payload_json: "",
+                                                    err_code: ec,
+                                                    err_message: em,
+                                                    err_data_json: ed,
+                                                })
+                                                Option.Some { value: move u }
+                                            },
+                                            .None => {
+                                                let exit_code: i64 = stdio_shutdown(move u)
+                                                let now_ms: u64 = now_mono_ms()
+                                                let cls: FailureClass = if err_msg.starts_with("timeout:") {
+                                                    FailureClass.Timeout
+                                                } else {
+                                                    FailureClass.Exit
+                                                }
+                                                let (sd, sl_snap, dirty) = core_slot_record_runtime_failure(
+                                                    core,
+                                                    slot_idx,
+                                                    err_msg.clone(),
+                                                    cls,
+                                                    exit_code,
+                                                    tail,
+                                                    now_ms,
+                                                )
+                                                persist_slot_state_locked(sd, sl_snap)
+                                                if dirty {
+                                                    let _ = core_rebuild_snapshot(core)
+                                                    broadcast_list_changed(core, worker_chs)
+                                                }
+                                                send_worker_reply(worker_chs, worker_idx, SessionReply.RpcResult {
+                                                    req_id: req_id,
+                                                    ok: false,
+                                                    payload_json: "",
+                                                    err_code: bexec.proto.ERR_INTERNAL_ERROR,
+                                                    err_message: err_msg,
+                                                    err_data_json: Option.None {},
+                                                })
+                                                Option.None {}
+                                            },
+                                        }
+                                    },
+                                }
+                            },
+                            .None => Option.None {},
+                        }
+                        if !handled {
+                            match http_up.clone() {
+                                .Some { value: hu } => {
+                                    handled = true
+                                    let state_dir: str = core_get_paths(core).state_dir
+                                    let local_logs: LogRing = LogRing.with_capacity(32u64)
+                                    match slot_open_vault_for_http(state_dir) {
+                                        .Some { value: v } => {
+                                            let hu_mut: HttpUpstream = hu.clone()
+                                            let call_res: Result<str, str> = http_send_request(
+                                                mut hu_mut,
+                                                method.clone(),
+                                                raw_name.clone(),
+                                                body_json.clone(),
+                                                mut v,
+                                                timeout_ms,
+                                                mut local_logs,
+                                            )
+                                            bexec.vault.Vault.close(move v)
+                                            core_merge_logs(core, local_logs)
+                                            let tail: str = hu_mut.stderr_ring.tail_str(4096u64)
+                                            core_slot_update_stderr(core, slot_idx, tail.clone())
+                                            match call_res {
+                                                .Ok { value: res_json } => {
+                                                    http_up = Option.Some { value: hu_mut }
+                                                    send_worker_reply(worker_chs, worker_idx, SessionReply.RpcResult {
+                                                        req_id: req_id,
+                                                        ok: true,
+                                                        payload_json: res_json,
+                                                        err_code: 0i64,
+                                                        err_message: "",
+                                                        err_data_json: Option.None {},
+                                                    })
+                                                },
+                                                .Err { error: err_msg } => {
+                                                    match parse_rpc_error_from_actor_err(err_msg.clone()) {
+                                                        .Some { value: triple } => {
+                                                            let (ec, em, ed) = triple
+                                                            http_up = Option.Some { value: hu_mut }
+                                                            send_worker_reply(worker_chs, worker_idx, SessionReply.RpcResult {
+                                                                req_id: req_id,
+                                                                ok: false,
+                                                                payload_json: "",
+                                                                err_code: ec,
+                                                                err_message: em,
+                                                                err_data_json: ed,
+                                                            })
+                                                        },
+                                                        .None => {
+                                                            let cls: FailureClass = classify_http_actor_error(err_msg.clone())
+                                                            let now_ms: u64 = now_mono_ms()
+                                                            let (sd, sl_snap, dirty) = core_slot_record_runtime_failure(
+                                                                core,
+                                                                slot_idx,
+                                                                err_msg.clone(),
+                                                                cls,
+                                                                -1i64,
+                                                                tail,
+                                                                now_ms,
+                                                            )
+                                                            persist_slot_state_locked(sd, sl_snap)
+                                                            if cls.trips() || cls is FailureClass.Auth401 || cls is FailureClass.InsufficientScope403 {
+                                                                http_up = Option.None {}
+                                                            } else {
+                                                                http_up = Option.Some { value: hu_mut }
+                                                            }
+                                                            if dirty {
+                                                                let _ = core_rebuild_snapshot(core)
+                                                                broadcast_list_changed(core, worker_chs)
+                                                            }
+                                                            send_worker_reply(worker_chs, worker_idx, SessionReply.RpcResult {
+                                                                req_id: req_id,
+                                                                ok: false,
+                                                                payload_json: "",
+                                                                err_code: bexec.proto.ERR_INTERNAL_ERROR,
+                                                                err_message: err_msg,
+                                                                err_data_json: Option.None {},
+                                                            })
+                                                        },
+                                                    }
+                                                },
+                                            }
+                                        },
+                                        .None => {
+                                            http_up = Option.Some { value: hu }
+                                            send_worker_reply(worker_chs, worker_idx, SessionReply.RpcResult {
+                                                req_id: req_id,
+                                                ok: false,
+                                                payload_json: "",
+                                                err_code: bexec.proto.ERR_INTERNAL_ERROR,
+                                                err_message: "vault unavailable for HTTP request",
+                                                err_data_json: Option.None {},
+                                            })
+                                        },
+                                    }
+                                },
+                                .None => (),
+                            }
+                        }
+                        if !handled {
+                            let reason: str = core_slot_unavailable_reason(core, slot_idx)
+                            send_worker_reply(worker_chs, worker_idx, SessionReply.RpcResult {
+                                req_id: req_id,
+                                ok: false,
+                                payload_json: "",
+                                err_code: bexec.proto.ERR_INTERNAL_ERROR,
+                                err_message: reason,
+                                err_data_json: Option.None {},
+                            })
+                        }
+                    },
+                }
+            },
+            .Err { error: te } => {
+                if te is std.sync.RecvTimeoutError.Closed {
+                    break
+                }
+                let now_ms: u64 = now_mono_ms()
+                stdio_up = match move stdio_up {
+                    .Some { value: u } => {
+                        let drained: u64 = stdio_drain_stderr(mut u)
+                        if drained > 0u64 {
+                            core_slot_update_stderr(core, slot_idx, u.stderr_ring.tail_str(4096u64))
+                        }
+                        let wait_opt: Option<std.sys.Exit> = try {
+                            std.sys.IoChild.try_wait(mut u.child)?
+                        } catch { std.sys.IoError { .. } => Option.None {} }
+                        match wait_opt {
+                            .Some { value: ex } => {
+                                let tail: str = u.stderr_ring.tail_str(4096u64)
+                                let ex_code: i64 = exit_value(ex)
+                                let _ = stdio_shutdown(move u)
+                                let (sd, sl_snap, dirty) = core_slot_record_runtime_failure(
+                                    core,
+                                    slot_idx,
+                                    "child exited unexpectedly with code ${ex_code}",
+                                    FailureClass.Exit,
+                                    ex_code,
+                                    tail,
+                                    now_ms,
+                                )
+                                persist_slot_state_locked(sd, sl_snap)
+                                if dirty {
+                                    let _ = core_rebuild_snapshot(core)
+                                    broadcast_list_changed(core, worker_chs)
+                                }
+                                Option.None {}
+                            },
+                            .None => Option.Some { value: move u },
+                        }
+                    },
+                    .None => Option.None {},
+                }
+                let has_live: bool = stdio_up.is_some() || http_up.is_some()
+                let should_retry: bool = core_slot_tick_and_check_retry(core, slot_idx, now_ms, has_live)
+                if should_retry {
+                    match current_server {
+                        .Some { value: srv } => {
+                            slot_close_stdio(move stdio_up)
+                            let (ns, nh) = slot_start_upstream(slot_idx, core, srv.clone(), false, worker_chs)
+                            stdio_up = move ns
+                            http_up = nh
+                        },
+                        .None => (),
+                    }
+                }
+            },
+        }
+    }
+
+    slot_close_stdio(move stdio_up)
+    let _ = http_up
+}
+
+// --- JSON Value Mutation Helpers for Gateway Routing & MRTR ---
+
+priv fn rt_obj_new() -> std.json.Value {
+    .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+}
+
+priv fn rt_get_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match std.json.Value.get_view(v, key) {
+        .Some(fv) => .Some(fv.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn rt_set_field(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let nk: buf<str> = std.buf.new<str>()
+            let nv: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            let replaced: bool = false
+            for i in 0..n {
+                let k: str = keys.get(i).clone()
+                if k == key {
+                    if !replaced {
+                        nk.push(k)
+                        nv.push(value.clone())
+                        replaced = true
+                    }
+                } else {
+                    nk.push(k)
+                    nv.push(values.get(i).clone())
+                }
+            }
+            if !replaced {
+                nk.push(key.clone())
+                nv.push(value.clone())
+            }
+            .Object { keys: nk, values: nv }
+        },
+        _ => v,
+    }
+}
+
+priv fn rt_parse_obj(raw: str) -> std.json.Value {
+    let trimmed: str = std.text.trim(raw)
+    if trimmed.len == 0u64 {
+        return rt_obj_new()
+    }
+    let parsed: Option<std.json.Value> = try {
+        let v: std.json.Value = std.json.Value.parse(trimmed)?
+        if v is .Object { Option.Some { value: v } } else { Option.None {} }
+    } catch { std.json.Bad { .. } => Option.None {} }
+    match parsed {
+        .Some { value: v } => v,
+        .None => rt_obj_new(),
+    }
+}
+
+priv fn rt_rewrite_str_field(raw_json: str, field: str, new_val: str) -> str {
+    let obj: std.json.Value = rt_parse_obj(raw_json)
+    let updated: std.json.Value = rt_set_field(obj, field, .Str { value: new_val.clone() })
+    std.json.Value.encode(updated)
+}
+
+priv fn rt_get_str_field(raw_json: str, field: str) -> Option<str> {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        Result.Ok { value: std.json.Doc.parse(raw_json)? }
+    } catch { std.json.Bad { .. } => Result.Err { error: std.json.Bad { at: 0u64, expected: "json", found: std.json.Token.End } } }
+    match doc_res {
+        .Ok { value: doc } => match doc.root().get(field) {
+            .Some { value: v } => v.as_str(),
+            .None => Option.None {},
+        },
+        .Err { .. } => Option.None {},
+    }
+}
+
+priv fn rt_get_bool_field(raw_json: str, field: str) -> bool {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        Result.Ok { value: std.json.Doc.parse(raw_json)? }
+    } catch { std.json.Bad { .. } => Result.Err { error: std.json.Bad { at: 0u64, expected: "json", found: std.json.Token.End } } }
+    match doc_res {
+        .Ok { value: doc } => match doc.root().get(field) {
+            .Some { value: v } => v.as_bool() ?? false,
+            .None => false,
+        },
+        .Err { .. } => false,
+    }
+}
+
+priv fn wait_for_initial_settle(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) needs { std.sys.Clock } {
+    let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+    if snap.generation > 0u64 && !core_any_slot_starting(core) {
+        return
+    }
+    if !core_any_slot_starting(core) {
+        return
+    }
+    let defs: bexec.config.GatewayDefaults = core_get_defaults(core)
+    let budget_ms: u64 = if defs.initial_settle_ms > 0u64 {
+        defs.initial_settle_ms
+    } else {
+        bexec.config.DEFAULT_INITIAL_SETTLE_MS
+    }
+    let start: u64 = now_mono_ms()
+    while core_any_slot_starting(core) {
+        let elapsed: u64 = now_mono_ms() - start
+        if elapsed >= budget_ms {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(SETTLE_STEP_MS.to_i64()))
+    }
+}
+
+priv fn dispatch_call_to_slot(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    worker_idx: u64,
+    server_slug: str,
+    method: str,
+    raw_name: str,
+    body_json: str,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+) -> (bool, str, i64, str, Option<str>, u64) needs { std.sys.Clock } {
+    let info: SlotDispatchInfo = core_find_dispatch_slot(core, server_slug.clone())
+    if !info.found || info.slot_idx >= slot_chs.len || worker_idx >= worker_chs.len {
+        return (
+            false,
+            "",
+            bexec.proto.ERR_INTERNAL_ERROR,
+            "unknown server '${server_slug}'",
+            Option.None {},
+            0u64,
+        )
+    }
+    if !(info.state is ServerState.Ready) {
+        return (
+            false,
+            "",
+            bexec.proto.ERR_INTERNAL_ERROR,
+            "server '${server_slug}' is unavailable (state: ${info.state.to_str()})",
+            Option.None {},
+            info.generation,
+        )
+    }
+    let req_id: u64 = core_next_req_id(core)
+    let send_res = std.sync.Channel.send(slot_chs[info.slot_idx], SlotMsg.Call {
+        worker_idx: worker_idx,
+        req_id: req_id,
+        method: method.clone(),
+        raw_name: raw_name.clone(),
+        body_json: body_json.clone(),
+        timeout_ms: info.timeout_ms,
+    })
+    match send_res {
+        .Ok { .. } => (),
+        .Err { .. } => {
+            return (
+                false,
+                "",
+                bexec.proto.ERR_INTERNAL_ERROR,
+                "failed to dispatch request to slot '${server_slug}'",
+                Option.None {},
+                info.generation,
+            )
+        },
+    }
+
+    let deadline_ms: u64 = now_mono_ms() + info.timeout_ms + 2_000u64
+    loop {
+        let now: u64 = now_mono_ms()
+        if now >= deadline_ms {
+            return (
+                false,
+                "",
+                bexec.proto.ERR_INTERNAL_ERROR,
+                "gateway dispatch timeout waiting for '${server_slug}'",
+                Option.None {},
+                info.generation,
+            )
+        }
+        let rem_ms: u64 = deadline_ms - now
+        let wait_ms: u64 = if rem_ms > 200u64 { 200u64 } else { rem_ms }
+        let r = std.sync.Channel.recv_timeout(worker_chs[worker_idx], wait_ms * 1_000_000u64)
+        match r {
+            .Ok { value: reply } => match reply {
+                SessionReply.RpcResult { req_id: got_id, ok, payload_json, err_code, err_message, err_data_json } => {
+                    if got_id == req_id {
+                        return (ok, payload_json, err_code, err_message, err_data_json, info.generation)
+                    }
+                },
+                SessionReply.ListChanged { .. } => (),
+            },
+            .Err { error: te } => {
+                if te is std.sync.RecvTimeoutError.Closed {
+                    return (
+                        false,
+                        "",
+                        bexec.proto.ERR_INTERNAL_ERROR,
+                        "session reply channel closed",
+                        Option.None {},
+                        info.generation,
+                    )
+                }
+            },
+        }
+    }
+}
+
+priv fn finalize_routed_result(
+    id_raw: str,
+    conn: ConnState,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    server: str,
+    method: str,
+    public_name: str,
+    ok: bool,
+    payload_json: str,
+    err_code: i64,
+    err_message: str,
+    err_data_json: Option<str>,
+    slot_gen: u64,
+) -> str needs { std.sys.Clock } {
+    if !ok {
+        let code: i64 = bexec.proto.translate_error_code(method, err_code, conn.era)
+        return bexec.proto.build_error_json(id_raw, code, err_message, err_data_json)
+    }
+    let rewritten: str = bexec.proto.rewrite_uris_in_json(payload_json, server.clone())
+    let sealed_json: str = match rt_get_str_field(rewritten.clone(), "requestState") {
+        .Some { value: up_state } => {
+            let hmac_key: Vec<u8> = core_get_hmac_key(core)
+            let exp_s: u64 = now_wall_s() + MRTR_STATE_TTL_S
+            let token: str = bexec.proto.seal_request_state(
+                hmac_key.view_of(),
+                conn.conn_id,
+                server.clone(),
+                method.clone(),
+                public_name,
+                slot_gen,
+                exp_s,
+                up_state,
+            )
+            rt_rewrite_str_field(rewritten, "requestState", token)
+        },
+        .None => rewritten,
+    }
+    let translated: str = bexec.proto.translate_result_for_era(
+        sealed_json,
+        conn.era,
+        conn.version,
+        "bexecutor",
+        BUILD_ID,
+        false,
+        0u64,
+        true,
+    )
+    bexec.proto.build_result_json(id_raw, translated)
+}
+
+priv fn core_sub_subscribe(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    conn_id: u64,
+    sub_id: str,
+    filter: bexec.proto.SubFilter,
+) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> () {
+        c.sub_hub.subscribe(conn_id, sub_id, filter)
+    })
+}
+
+priv fn core_sub_unsubscribe(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    conn_id: u64,
+    sub_id: str,
+) -> bool {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> bool {
+        c.sub_hub.unsubscribe(conn_id, sub_id)
+    })
+}
+
+priv fn core_sub_legacy_subscribe(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    conn_id: u64,
+    sub_id: str,
+    uri: str,
+) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> () {
+        let _ = c.sub_hub.legacy_subscribe(conn_id, sub_id, uri)
+    })
+}
+
+priv fn core_sub_legacy_unsubscribe(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    conn_id: u64,
+    sub_id: str,
+    uri: str,
+) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> () {
+        let _ = c.sub_hub.legacy_unsubscribe(conn_id, sub_id, uri)
+    })
+}
+
+priv fn broadcast_cancel_notification(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    raw_msg: str,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+) {
+    let active_slots: Vec<u64> = std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> Vec<u64> {
+        let out: Vec<u64> = Vec.new<u64>()
+        for i in 0..c.slots.len() {
+            if c.slots[i].assigned && c.slots[i].breaker.state is ServerState.Ready {
+                out.push(i)
+            }
+        }
+        out
+    })
+    for i in 0..active_slots.len() {
+        let si: u64 = active_slots[i]
+        if si < slot_chs.len {
+            let _ = std.sync.Channel.try_send(slot_chs[si], SlotMsg.Notify {
+                method: "notifications/cancelled",
+                body_json: raw_msg.clone(),
+            })
+        }
+    }
+}
+
+priv fn parse_sub_filter(params_raw: str) -> bexec.proto.SubFilter {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        Result.Ok { value: std.json.Doc.parse(params_raw)? }
+    } catch { std.json.Bad { .. } => Result.Err { error: std.json.Bad { at: 0u64, expected: "json", found: std.json.Token.End } } }
+    match doc_res {
+        .Ok { value: doc } => {
+            let root: std.json.DocNode = doc.root()
+            let filter_node: std.json.DocNode = match root.get("filter") {
+                .Some { value: fn_node } => fn_node,
+                .None => root,
+            }
+            let has_any_key: bool = filter_node.get("toolsListChanged").is_some()
+                || filter_node.get("promptsListChanged").is_some()
+                || filter_node.get("resourcesListChanged").is_some()
+                || filter_node.get("resourceUris").is_some()
+            if !has_any_key {
+                return bexec.proto.SubFilter.all()
+            }
+            let f: bexec.proto.SubFilter = bexec.proto.SubFilter.empty()
+            match filter_node.get("toolsListChanged") {
+                .Some { value: v } => f.tools_list_changed = v.as_bool() ?? false,
+                .None => (),
+            }
+            match filter_node.get("promptsListChanged") {
+                .Some { value: v } => f.prompts_list_changed = v.as_bool() ?? false,
+                .None => (),
+            }
+            match filter_node.get("resourcesListChanged") {
+                .Some { value: v } => f.resources_list_changed = v.as_bool() ?? false,
+                .None => (),
+            }
+            match filter_node.get("resourceUris") {
+                .Some { value: arr } => {
+                    if arr.is_array() {
+                        for i in 0..arr.len() {
+                            match arr.at(i) {
+                                .Some { value: item } => match item.as_str() {
+                                    .Some { value: u } => f.resource_uris.push(u),
+                                    .None => (),
+                                },
+                                .None => (),
+                            }
+                        }
+                    }
+                },
+                .None => (),
+            }
+            f
+        },
+        .Err { .. } => bexec.proto.SubFilter.all(),
+    }
+}
+
+priv fn handle_single_mcp_message(
+    raw_msg: str,
+    mut conn: ConnState,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+) -> Option<str> needs { std.sys.Clock } {
+    let b: [u8] = raw_msg
+    let scan_res: Result<bexec.proto.FrameMeta, bexec.proto.ScanError> = try {
+        Result.Ok { value: bexec.proto.scan_frame(b)? }
+    } catch { e => Result.Err { error: e } }
+    let meta: bexec.proto.FrameMeta = match scan_res {
+        .Ok { value: m } => m,
+        .Err { error: se } => {
+            let code: i64 = if se is bexec.proto.ScanError.BadJson {
+                bexec.proto.ERR_PARSE_ERROR
+            } else {
+                bexec.proto.ERR_INVALID_REQUEST
+            }
+            return Option.Some {
+                value: bexec.proto.build_error_json("null", code, "invalid JSON-RPC frame: ${se}", Option.None {}),
+            }
+        },
+    }
+
+    let id_raw: str = if meta.has_id {
+        let ib: [u8] = bexec.proto.span_bytes(b, meta.id_span)
+        std.text.from_utf8_slice(ib) ?? "null"
+    } else {
+        "null"
+    }
+
+    if meta.has_meta_protocol && meta.protocol_version_span.end > meta.protocol_version_span.start {
+        let ver_res: Result<str, bexec.proto.ScanError> = try {
+            Result.Ok { value: bexec.proto.decode_str_span(b, meta.protocol_version_span)? }
+        } catch { e => Result.Err { error: e } }
+        match ver_res {
+            .Ok { value: ver_str } => match bexec.proto.ProtoVersion.parse(ver_str.clone()) {
+                .Some { value: pv } => {
+                    conn.version = pv
+                    conn.era = pv.era()
+                    if conn.era is bexec.proto.Era.Modern {
+                        conn.has_modern_seen = true
+                    }
+                },
+                .None => {
+                    if meta.kind is bexec.proto.MsgKind.Request {
+                        return Option.Some {
+                            value: bexec.proto.build_error_json(
+                                id_raw,
+                                bexec.proto.ERR_UNSUPPORTED_PROTOCOL_VERSION,
+                                "unsupported protocol version: ${ver_str}",
+                                Option.Some { value: "{\"supportedVersions\":${bexec.proto.SUPPORTED_VERSIONS_JSON}}" },
+                            ),
+                        }
+                    }
+                },
+            },
+            .Err { .. } => (),
+        }
+    }
+
+    let method: str = if meta.method_span.end > meta.method_span.start {
+        let mres: Result<str, bexec.proto.ScanError> = try {
+            Result.Ok { value: bexec.proto.decode_str_span(b, meta.method_span)? }
+        } catch { e => Result.Err { error: e } }
+        match mres {
+            .Ok { value: s } => s,
+            .Err { .. } => "",
+        }
+    } else {
+        ""
+    }
+
+    let params_raw: str = if meta.params_span.end > meta.params_span.start {
+        let pb: [u8] = bexec.proto.span_bytes(b, meta.params_span)
+        std.text.from_utf8_slice(pb) ?? "{}"
+    } else {
+        "{}"
+    }
+
+    if meta.kind is bexec.proto.MsgKind.Notification {
+        if method == "notifications/initialized" {
+            conn.initialized = true
+        } else if method == "notifications/cancelled" {
+            broadcast_cancel_notification(core, raw_msg, slot_chs)
+        }
+        return Option.None {}
+    }
+
+    if !(meta.kind is bexec.proto.MsgKind.Request) {
+        return Option.None {}
+    }
+
+    if method == "ping" {
+        return Option.Some { value: bexec.proto.build_result_json(id_raw, "{}") }
+    }
+
+    if method == "logging/setLevel" {
+        return Option.Some { value: bexec.proto.build_result_json(id_raw, "{}") }
+    }
+
+    if method == "initialize" {
+        let negotiated: bexec.proto.ProtoVersion = match rt_get_str_field(params_raw.clone(), "protocolVersion") {
+            .Some { value: req_ver } => match bexec.proto.ProtoVersion.parse(req_ver) {
+                .Some { value: pv } => pv,
+                .None => bexec.proto.ProtoVersion.latest_legacy(),
+            },
+            .None => bexec.proto.ProtoVersion.latest_legacy(),
+        }
+        conn.version = negotiated
+        conn.era = negotiated.era()
+        conn.initialized = true
+        conn.legacy_strict = true
+        let (has_sk, instructions, _ttl, _priv) = core_has_skills_and_instructions(core)
+        let res_body: str = bexec.proto.build_initialize_result(
+            conn.version,
+            "bexecutor",
+            BUILD_ID,
+            instructions,
+            has_sk,
+        )
+        return Option.Some { value: bexec.proto.build_result_json(id_raw, res_body) }
+    }
+
+    if method == "server/discover" {
+        conn.version = bexec.proto.ProtoVersion.latest()
+        conn.era = bexec.proto.Era.Modern
+        conn.initialized = true
+        conn.has_modern_seen = true
+        let (has_sk, instructions, ttl_ms, is_priv) = core_has_skills_and_instructions(core)
+        let res_body: str = bexec.proto.build_discover_result(
+            "bexecutor",
+            BUILD_ID,
+            instructions,
+            ttl_ms,
+            is_priv,
+            has_sk,
+        )
+        return Option.Some { value: bexec.proto.build_result_json(id_raw, res_body) }
+    }
+
+    if method == "tools/list"
+        || method == "prompts/list"
+        || method == "resources/list"
+        || method == "resources/templates/list"
+        || method == "skills/list"
+    {
+        wait_for_initial_settle(core)
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        let cursor: Option<str> = rt_get_str_field(params_raw, "cursor")
+        let encoded: str = if method == "tools/list" {
+            snap.encode_tools_list(conn.era, cursor, DEFAULT_LIST_PAGE_SIZE)
+        } else if method == "prompts/list" {
+            snap.encode_prompts_list(conn.era, cursor, DEFAULT_LIST_PAGE_SIZE)
+        } else if method == "resources/list" {
+            snap.encode_resources_list(conn.era, cursor, DEFAULT_LIST_PAGE_SIZE)
+        } else if method == "resources/templates/list" {
+            snap.encode_templates_list(conn.era, cursor, DEFAULT_LIST_PAGE_SIZE)
+        } else {
+            snap.encode_skills_list(conn.era, cursor, DEFAULT_LIST_PAGE_SIZE)
+        }
+        return Option.Some { value: bexec.proto.build_result_json(id_raw, encoded) }
+    }
+
+    if method == "subscriptions/listen" {
+        let sub_id: str = match rt_get_str_field(params_raw.clone(), "subscriptionId") {
+            .Some { value: s } => if s.len > 0u64 { s } else { "sub-${conn.conn_id}-${core_next_req_id(core)}" },
+            .None => "sub-${conn.conn_id}-${core_next_req_id(core)}",
+        }
+        let filter: bexec.proto.SubFilter = parse_sub_filter(params_raw)
+        core_sub_subscribe(core, conn.conn_id, sub_id.clone(), filter)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sub_id.len + 32u64)
+        out.push_str("{\"subscriptionId\":")
+        std.json.push_str(mut out, sub_id)
+        out.push_byte('}')
+        return Option.Some { value: bexec.proto.build_result_json(id_raw, out.into_str_lossy()) }
+    }
+
+    if method == "subscriptions/cancel" || method == "subscriptions/unsubscribe" {
+        let sub_id: str = rt_get_str_field(params_raw, "subscriptionId") ?? ""
+        if sub_id.len == 0u64 {
+            return Option.Some {
+                value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing subscriptionId", Option.None {}),
+            }
+        }
+        let _ = core_sub_unsubscribe(core, conn.conn_id, sub_id)
+        return Option.Some { value: bexec.proto.build_result_json(id_raw, "{}") }
+    }
+
+    if method == "resources/subscribe" || method == "resources/unsubscribe" {
+        let uri: str = rt_get_str_field(params_raw.clone(), "uri") ?? ""
+        if uri.len == 0u64 {
+            return Option.Some {
+                value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing uri", Option.None {}),
+            }
+        }
+        if method == "resources/subscribe" {
+            core_sub_legacy_subscribe(core, conn.conn_id, "legacy-res", uri.clone())
+        } else {
+            core_sub_legacy_unsubscribe(core, conn.conn_id, "legacy-res", uri.clone())
+        }
+        match bexec.proto.unprefix_resource_uri(uri.clone()) {
+            .Some { value: pair } => {
+                let (srv_slug, raw_uri) = pair
+                let rewritten_params: str = rt_rewrite_str_field(params_raw, "uri", raw_uri.clone())
+                let _ = dispatch_call_to_slot(
+                    core,
+                    conn.worker_idx,
+                    srv_slug,
+                    method,
+                    raw_uri,
+                    rewritten_params,
+                    slot_chs,
+                    worker_chs,
+                )
+            },
+            .None => (),
+        }
+        return Option.Some { value: bexec.proto.build_result_json(id_raw, "{}") }
+    }
+
+    if method == "tasks/get" || method == "tasks/update" || method == "tasks/cancel" {
+        let task_id: str = rt_get_str_field(params_raw.clone(), "taskId") ?? ""
+        if task_id.len == 0u64 {
+            return Option.Some {
+                value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing taskId", Option.None {}),
+            }
+        }
+        match bexec.proto.unnamespace_task_id(task_id.clone()) {
+            .Some { value: pair } => {
+                let (srv_slug, raw_tid) = pair
+                let rewritten: str = rt_rewrite_str_field(params_raw, "taskId", raw_tid.clone())
+                let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
+                    core,
+                    conn.worker_idx,
+                    srv_slug.clone(),
+                    method.clone(),
+                    raw_tid,
+                    rewritten,
+                    slot_chs,
+                    worker_chs,
+                )
+                let fixed_payload: str = if ok {
+                    match rt_get_str_field(payload.clone(), "taskId") {
+                        .Some { value: up_tid } => rt_rewrite_str_field(
+                            payload,
+                            "taskId",
+                            bexec.proto.namespace_task_id(srv_slug.clone(), up_tid),
+                        ),
+                        .None => payload,
+                    }
+                } else {
+                    payload
+                }
+                return Option.Some {
+                    value: finalize_routed_result(id_raw, conn, core, srv_slug, method, task_id, ok, fixed_payload, ec, em, ed, gen),
+                }
+            },
+            .None => {
+                return Option.Some {
+                    value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "invalid taskId: ${task_id}", Option.None {}),
+                }
+            },
+        }
+    }
+
+    // MRTR sealed requestState continuation
+    if meta.request_state_span.end > meta.request_state_span.start {
+        let tok_res: Result<str, bexec.proto.ScanError> = try {
+            Result.Ok { value: bexec.proto.decode_str_span(b, meta.request_state_span)? }
+        } catch { e => Result.Err { error: e } }
+        let token: str = match tok_res {
+            .Ok { value: t } => t,
+            .Err { .. } => {
+                return Option.Some {
+                    value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "malformed requestState", Option.None {}),
+                }
+            },
+        }
+        let hmac_key: Vec<u8> = core_get_hmac_key(core)
+        match bexec.proto.unseal_request_state(hmac_key.view_of(), token, now_wall_s(), conn.conn_id) {
+            .Some { value: sealed } => {
+                let info: SlotDispatchInfo = core_find_dispatch_slot(core, sealed.server.clone())
+                if !info.found || info.generation != sealed.upstream_gen {
+                    return Option.Some {
+                        value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "stale requestState", Option.None {}),
+                    }
+                }
+                let rewritten: str = rt_rewrite_str_field(params_raw, "requestState", sealed.upstream_state)
+                let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
+                    core,
+                    conn.worker_idx,
+                    sealed.server.clone(),
+                    sealed.method.clone(),
+                    sealed.public_name.clone(),
+                    rewritten,
+                    slot_chs,
+                    worker_chs,
+                )
+                return Option.Some {
+                    value: finalize_routed_result(id_raw, conn, core, sealed.server, sealed.method, sealed.public_name, ok, payload, ec, em, ed, gen),
+                }
+            },
+            .None => {
+                return Option.Some {
+                    value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "invalid or expired requestState", Option.None {}),
+                }
+            },
+        }
+    }
+
+    if method == "tools/call" {
+        let pub_name: str = rt_get_str_field(params_raw.clone(), "name") ?? ""
+        if pub_name.len == 0u64 {
+            return Option.Some {
+                value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing tool name", Option.None {}),
+            }
+        }
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        match snap.resolve_tool(pub_name.clone()) {
+            .Some { value: route } => {
+                let rewritten: str = rt_rewrite_str_field(params_raw, "name", route.raw_name.clone())
+                let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
+                    core,
+                    conn.worker_idx,
+                    route.server.clone(),
+                    method.clone(),
+                    route.raw_name.clone(),
+                    rewritten,
+                    slot_chs,
+                    worker_chs,
+                )
+                return Option.Some {
+                    value: finalize_routed_result(id_raw, conn, core, route.server, method, pub_name, ok, payload, ec, em, ed, gen),
+                }
+            },
+            .None => {
+                return Option.Some {
+                    value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "unknown tool: ${pub_name}", Option.None {}),
+                }
+            },
+        }
+    }
+
+    if method == "prompts/get" {
+        let pub_name: str = rt_get_str_field(params_raw.clone(), "name") ?? ""
+        if pub_name.len == 0u64 {
+            return Option.Some {
+                value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing prompt name", Option.None {}),
+            }
+        }
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        match snap.resolve_prompt(pub_name.clone()) {
+            .Some { value: route } => {
+                let rewritten: str = rt_rewrite_str_field(params_raw, "name", route.raw_name.clone())
+                let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
+                    core,
+                    conn.worker_idx,
+                    route.server.clone(),
+                    method.clone(),
+                    route.raw_name.clone(),
+                    rewritten,
+                    slot_chs,
+                    worker_chs,
+                )
+                return Option.Some {
+                    value: finalize_routed_result(id_raw, conn, core, route.server, method, pub_name, ok, payload, ec, em, ed, gen),
+                }
+            },
+            .None => {
+                return Option.Some {
+                    value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "unknown prompt: ${pub_name}", Option.None {}),
+                }
+            },
+        }
+    }
+
+    if method == "resources/read" || method == "resources/directory/read" {
+        let pub_uri: str = rt_get_str_field(params_raw.clone(), "uri") ?? ""
+        if pub_uri.len == 0u64 {
+            return Option.Some {
+                value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing resource uri", Option.None {}),
+            }
+        }
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        let target_opt: Option<(str, str)> = match snap.resolve_resource(pub_uri.clone()) {
+            .Some { value: route } => Option.Some { value: (route.server.clone(), route.raw_name.clone()) },
+            .None => match bexec.proto.unprefix_resource_uri(pub_uri.clone()) {
+                .Some { value: pair } => {
+                    let info: SlotDispatchInfo = core_find_dispatch_slot(core, pair.0.clone())
+                    if info.found && info.state is ServerState.Ready {
+                        Option.Some { value: pair }
+                    } else {
+                        Option.None {}
+                    }
+                },
+                .None => Option.None {},
+            },
+        }
+        match target_opt {
+            .Some { value: pair } => {
+                let (srv_slug, raw_uri) = pair
+                let rewritten: str = rt_rewrite_str_field(params_raw, "uri", raw_uri.clone())
+                let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
+                    core,
+                    conn.worker_idx,
+                    srv_slug.clone(),
+                    method.clone(),
+                    raw_uri,
+                    rewritten,
+                    slot_chs,
+                    worker_chs,
+                )
+                return Option.Some {
+                    value: finalize_routed_result(id_raw, conn, core, srv_slug, method, pub_uri, ok, payload, ec, em, ed, gen),
+                }
+            },
+            .None => {
+                let code: i64 = bexec.proto.translate_error_code(method, bexec.proto.ERR_RESOURCE_NOT_FOUND, conn.era)
+                return Option.Some {
+                    value: bexec.proto.build_error_json(id_raw, code, "unknown resource: ${pub_uri}", Option.None {}),
+                }
+            },
+        }
+    }
+
+    if method == "skills/get" {
+        let pub_uri: str = rt_get_str_field(params_raw.clone(), "uri")
+            ?? (rt_get_str_field(params_raw.clone(), "name") ?? "")
+        if pub_uri.len == 0u64 {
+            return Option.Some {
+                value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing skill uri", Option.None {}),
+            }
+        }
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        let target_opt: Option<(str, str)> = match snap.resolve_skill(pub_uri.clone()) {
+            .Some { value: route } => Option.Some { value: (route.server.clone(), route.raw_name.clone()) },
+            .None => bexec.proto.unprefix_resource_uri(pub_uri.clone()),
+        }
+        match target_opt {
+            .Some { value: pair } => {
+                let (srv_slug, raw_uri) = pair
+                let rewritten: str = rt_rewrite_str_field(params_raw, "uri", raw_uri.clone())
+                let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
+                    core,
+                    conn.worker_idx,
+                    srv_slug.clone(),
+                    method.clone(),
+                    raw_uri,
+                    rewritten,
+                    slot_chs,
+                    worker_chs,
+                )
+                return Option.Some {
+                    value: finalize_routed_result(id_raw, conn, core, srv_slug, method, pub_uri, ok, payload, ec, em, ed, gen),
+                }
+            },
+            .None => {
+                let code: i64 = bexec.proto.translate_error_code(method, bexec.proto.ERR_RESOURCE_NOT_FOUND, conn.era)
+                return Option.Some {
+                    value: bexec.proto.build_error_json(id_raw, code, "unknown skill: ${pub_uri}", Option.None {}),
+                }
+            },
+        }
+    }
+
+    if method == "completion/complete" {
+        let obj: std.json.Value = rt_parse_obj(params_raw.clone())
+        match rt_get_field(obj.clone(), "ref") {
+            .Some { value: ref_val } => {
+                let ref_json: str = std.json.Value.encode(ref_val.clone())
+                let ref_type: str = rt_get_str_field(ref_json.clone(), "type") ?? ""
+                let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+                if ref_type == "ref/prompt" {
+                    let pname: str = rt_get_str_field(ref_json, "name") ?? ""
+                    match snap.resolve_prompt(pname.clone()) {
+                        .Some { value: route } => {
+                            let new_ref: std.json.Value = rt_set_field(ref_val, "name", .Str { value: route.raw_name.clone() })
+                            let new_params: str = std.json.Value.encode(rt_set_field(obj, "ref", new_ref))
+                            let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
+                                core,
+                                conn.worker_idx,
+                                route.server.clone(),
+                                method.clone(),
+                                route.raw_name.clone(),
+                                new_params,
+                                slot_chs,
+                                worker_chs,
+                            )
+                            return Option.Some {
+                                value: finalize_routed_result(id_raw, conn, core, route.server, method, pname, ok, payload, ec, em, ed, gen),
+                            }
+                        },
+                        .None => (),
+                    }
+                } else if ref_type == "ref/resource" {
+                    let ruri: str = rt_get_str_field(ref_json, "uri") ?? ""
+                    let target_opt: Option<(str, str)> = match snap.resolve_template(ruri.clone()) {
+                        .Some { value: route } => Option.Some { value: (route.server.clone(), route.raw_name.clone()) },
+                        .None => bexec.proto.unprefix_resource_uri(ruri.clone()),
+                    }
+                    match target_opt {
+                        .Some { value: pair } => {
+                            let (srv_slug, raw_uri) = pair
+                            let new_ref: std.json.Value = rt_set_field(ref_val, "uri", .Str { value: raw_uri.clone() })
+                            let new_params: str = std.json.Value.encode(rt_set_field(obj, "ref", new_ref))
+                            let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
+                                core,
+                                conn.worker_idx,
+                                srv_slug.clone(),
+                                method.clone(),
+                                raw_uri,
+                                new_params,
+                                slot_chs,
+                                worker_chs,
+                            )
+                            return Option.Some {
+                                value: finalize_routed_result(id_raw, conn, core, srv_slug, method, ruri, ok, payload, ec, em, ed, gen),
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+                return Option.Some {
+                    value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "unknown completion ref", Option.None {}),
+                }
+            },
+            .None => {
+                return Option.Some {
+                    value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing ref in completion/complete", Option.None {}),
+                }
+            },
+        }
+    }
+
+    Option.Some {
+        value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_METHOD_NOT_FOUND, "method not found: ${method}", Option.None {}),
+    }
+}
+
+pub fn handle_mcp_message(
+    raw_msg: str,
+    mut conn: ConnState,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+) -> Vec<str> needs { std.sys.Clock } {
+    let out: Vec<str> = Vec.new<str>()
+    let trimmed: str = std.text.trim(raw_msg)
+    if trimmed.len == 0u64 {
+        return out
+    }
+    let tb: [u8] = trimmed
+    if tb[0u64] == '[' {
+        if conn.era is bexec.proto.Era.Modern {
+            out.push(bexec.proto.build_error_json(
+                "null",
+                bexec.proto.ERR_INVALID_REQUEST,
+                "JSON-RPC batch is not allowed in MCP 2026-07-28",
+                Option.None {},
+            ))
+            return out
+        }
+        let batch_res: Result<Vec<str>, bexec.proto.ScanError> = try {
+            Result.Ok { value: bexec.proto.unpack_legacy_batch(tb, MAX_BATCH_ITEMS)? }
+        } catch { e => Result.Err { error: e } }
+        match batch_res {
+            .Ok { value: items } => {
+                let replies: Vec<str> = Vec.new<str>()
+                for i in 0..items.len() {
+                    match handle_single_mcp_message(items[i].clone(), mut conn, core, slot_chs, worker_chs) {
+                        .Some { value: r } => replies.push(r),
+                        .None => (),
+                    }
+                }
+                if replies.len() > 0u64 {
+                    let arr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                    arr.push_byte('[')
+                    for i in 0..replies.len() {
+                        if i > 0u64 { arr.push_byte(',') }
+                        arr.push_str(replies[i].clone())
+                    }
+                    arr.push_byte(']')
+                    out.push(arr.into_str_lossy())
+                }
+                return out
+            },
+            .Err { error: se } => {
+                let code: i64 = if se is bexec.proto.ScanError.BadJson {
+                    bexec.proto.ERR_PARSE_ERROR
+                } else {
+                    bexec.proto.ERR_INVALID_REQUEST
+                }
+                out.push(bexec.proto.build_error_json("null", code, "invalid batch: ${se}", Option.None {}))
+                return out
+            },
+        }
+    }
+
+    match handle_single_mcp_message(trimmed, mut conn, core, slot_chs, worker_chs) {
+        .Some { value: reply } => out.push(reply),
+        .None => (),
+    }
+    out
+}
+
+// --- 19 Control RPC Actions ---
+
+priv fn ctrl_ok(data_json: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data_json.len + 24u64)
+    out.push_str("{\"ok\":true,\"data\":")
+    out.push_str(data_json)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn ctrl_err(reason: str, message: str, exit_code: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(reason.len + message.len + 64u64)
+    out.push_str("{\"ok\":false,\"reason\":")
+    std.json.push_str(mut out, reason)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str(",\"exit_code\":")
+    out.push_u64(exit_code)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn transport_to_str(t: bexec.config.TransportKind) -> str {
+    match t {
+        bexec.config.TransportKind.Stdio => "stdio",
+        bexec.config.TransportKind.Http => "http",
+        bexec.config.TransportKind.Sse => "sse",
+    }
+}
+
+priv fn route_description(raw_json: str) -> str {
+    rt_get_str_field(raw_json, "description") ?? ""
+}
+
+priv fn ctrl_set_shutdown_flag(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    shutdown_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> () {
+        c.shutdown_requested = true
+    })
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(shutdown_flag, |a: std.sync.Atomic<bool>| -> () {
+        std.sync.Atomic.store(a, true, .Release)
+    })
+}
+
+priv fn ctrl_action_status(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> str needs { std.sys.Clock } {
+    let now_ms: u64 = now_mono_ms()
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> str {
+        let srv_count: u64 = 0u64
+        let ready_count: u64 = 0u64
+        let quar_count: u64 = 0u64
+        let dis_count: u64 = 0u64
+        for i in 0..c.slots.len() {
+            let sl: SlotStatus = c.slots[i]
+            if !sl.assigned { continue }
+            srv_count += 1u64
+            if sl.breaker.state is ServerState.Ready {
+                ready_count += 1u64
+            } else if sl.breaker.state is ServerState.Quarantined {
+                quar_count += 1u64
+            } else if sl.breaker.state is ServerState.Disabled {
+                dis_count += 1u64
+            }
+        }
+        let uptime: u64 = if now_ms >= c.started_at_ms { now_ms - c.started_at_ms } else { 0u64 }
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"pid\":")
+        out.push_u64(c.pid.to_u64())
+        out.push_str(",\"build_id\":")
+        std.json.push_str(mut out, BUILD_ID)
+        out.push_str(",\"uptime_ms\":")
+        out.push_u64(uptime)
+        out.push_str(",\"config_path\":")
+        std.json.push_str(mut out, c.paths.config_file.clone())
+        out.push_str(",\"socket_path\":")
+        std.json.push_str(mut out, c.socket_path.clone())
+        out.push_str(",\"catalog_generation\":")
+        out.push_u64(c.snapshot.generation)
+        out.push_str(",\"server_count\":")
+        out.push_u64(srv_count)
+        out.push_str(",\"ready_count\":")
+        out.push_u64(ready_count)
+        out.push_str(",\"quarantined_count\":")
+        out.push_u64(quar_count)
+        out.push_str(",\"disabled_count\":")
+        out.push_u64(dis_count)
+        out.push_str(",\"tool_count\":")
+        out.push_u64(c.snapshot.tools.len())
+        out.push_str(",\"resource_count\":")
+        out.push_u64(c.snapshot.resources.len())
+        out.push_str(",\"prompt_count\":")
+        out.push_u64(c.snapshot.prompts.len())
+        out.push_str(",\"skill_count\":")
+        out.push_u64(c.snapshot.skills.len())
+        out.push_str(",\"duplicates_collapsed\":")
+        out.push_u64(c.duplicates_collapsed)
+        out.push_byte('}')
+        ctrl_ok(out.into_str_lossy())
+    })
+}
+
+priv fn ctrl_action_servers_list(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> str {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> str {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        out.push_str("{\"servers\":[")
+        let emitted: u64 = 0u64
+        for i in 0..c.slots.len() {
+            let sl: SlotStatus = c.slots[i]
+            if !sl.assigned { continue }
+            if emitted > 0u64 { out.push_byte(',') }
+            emitted += 1u64
+            let (tr_str, disabled) = match sl.config {
+                .Some { value: cfg } => (transport_to_str(cfg.transport), cfg.disabled),
+                .None => ("stdio", false),
+            }
+            out.push_str("{\"slug\":")
+            std.json.push_str(mut out, sl.slug.clone())
+            out.push_str(",\"aliases\":[")
+            for ai in 0..sl.aliases.len() {
+                if ai > 0u64 { out.push_byte(',') }
+                std.json.push_str(mut out, sl.aliases[ai].clone())
+            }
+            out.push_str("],\"transport\":")
+            std.json.push_str(mut out, tr_str)
+            out.push_str(",\"state\":")
+            std.json.push_str(mut out, sl.breaker.state.to_str())
+            out.push_str(",\"era\":")
+            std.json.push_str(mut out, sl.catalog.era.to_str())
+            out.push_str(",\"version\":")
+            std.json.push_str(mut out, sl.catalog.version.to_str())
+            out.push_str(",\"tool_count\":")
+            out.push_u64(sl.catalog.tools.len())
+            out.push_str(",\"resource_count\":")
+            out.push_u64(sl.catalog.resources.len())
+            out.push_str(",\"prompt_count\":")
+            out.push_u64(sl.catalog.prompts.len())
+            out.push_str(",\"skill_count\":")
+            out.push_u64(sl.catalog.skills.len())
+            out.push_str(",\"crash_count\":")
+            out.push_u64(sl.breaker.crashes.len())
+            out.push_str(",\"last_error\":")
+            std.json.push_str(mut out, sl.last_error.clone())
+            out.push_str(",\"fingerprint\":")
+            std.json.push_str(mut out, sl.fingerprint.clone())
+            out.push_str(",\"disabled\":")
+            out.push_str(if disabled { "true" } else { "false" })
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        ctrl_ok(out.into_str_lossy())
+    })
+}
+
+priv fn ctrl_action_servers_inspect(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>, server_name: str) -> str {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> str {
+        let idx_opt: Option<u64> = core_find_slot_by_slug_or_alias_locked(c, server_name.clone())
+        let si: u64 = match idx_opt {
+            .Some { value: idx } => idx,
+            .None => return ctrl_err("server_not_found", "server '${server_name}' not found", 4u64),
+        }
+        let sl: SlotStatus = c.slots[si]
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+        out.push_str("{\"slug\":")
+        std.json.push_str(mut out, sl.slug.clone())
+        out.push_str(",\"aliases\":[")
+        for ai in 0..sl.aliases.len() {
+            if ai > 0u64 { out.push_byte(',') }
+            std.json.push_str(mut out, sl.aliases[ai].clone())
+        }
+        out.push_str("],\"state\":")
+        std.json.push_str(mut out, sl.breaker.state.to_str())
+        out.push_str(",\"era\":")
+        std.json.push_str(mut out, sl.catalog.era.to_str())
+        out.push_str(",\"version\":")
+        std.json.push_str(mut out, sl.catalog.version.to_str())
+        out.push_str(",\"fingerprint\":")
+        std.json.push_str(mut out, sl.fingerprint.clone())
+        out.push_str(",\"generation\":")
+        out.push_u64(sl.generation)
+        out.push_str(",\"crash_count\":")
+        out.push_u64(sl.breaker.crashes.len())
+        out.push_str(",\"consecutive_init_failures\":")
+        out.push_u64(sl.breaker.consecutive_init_failures)
+        out.push_str(",\"backoff_level\":")
+        out.push_u64(sl.breaker.backoff_level)
+        out.push_str(",\"next_retry_ms\":")
+        out.push_u64(sl.breaker.next_retry_ms)
+        out.push_str(",\"last_exit\":")
+        push_i64(mut out, sl.last_exit)
+        out.push_str(",\"last_error\":")
+        std.json.push_str(mut out, sl.last_error.clone())
+        out.push_str(",\"stderr_tail\":")
+        std.json.push_str(mut out, bexec.config.sanitize_terminal_text(sl.stderr_tail.clone()))
+        out.push_str(",\"schema_pin_mismatch\":")
+        out.push_str(if sl.schema_pin_mismatch { "true" } else { "false" })
+        match sl.config {
+            .Some { value: cfg } => {
+                out.push_str(",\"config\":{\"transport\":")
+                std.json.push_str(mut out, transport_to_str(cfg.transport))
+                out.push_str(",\"command\":")
+                std.json.push_str(mut out, cfg.command.clone())
+                out.push_str(",\"url\":")
+                std.json.push_str(mut out, cfg.url.clone())
+                out.push_str(",\"cwd\":")
+                std.json.push_str(mut out, cfg.cwd.clone())
+                out.push_str(",\"disabled\":")
+                out.push_str(if cfg.disabled { "true" } else { "false" })
+                out.push_str(",\"pin_schemas\":")
+                out.push_str(if cfg.pin_schemas { "true" } else { "false" })
+                out.push_str(",\"env_keys\":[")
+                for ei in 0..cfg.env.len() {
+                    if ei > 0u64 { out.push_byte(',') }
+                    std.json.push_str(mut out, cfg.env[ei].0.clone())
+                }
+                out.push_str("],\"header_keys\":[")
+                for hi in 0..cfg.headers.len() {
+                    if hi > 0u64 { out.push_byte(',') }
+                    std.json.push_str(mut out, cfg.headers[hi].0.clone())
+                }
+                out.push_str("]}")
+            },
+            .None => out.push_str(",\"config\":null"),
+        }
+        match sl.breaker.quarantine {
+            .Some { value: q } => {
+                out.push_str(",\"quarantine\":{\"reason\":")
+                std.json.push_str(mut out, q.reason.clone())
+                out.push_str(",\"last_exit\":")
+                push_i64(mut out, q.last_exit)
+                out.push_str(",\"quarantined_at_ms\":")
+                out.push_u64(q.quarantined_at_ms)
+                out.push_str(",\"fingerprint\":")
+                std.json.push_str(mut out, q.fingerprint.clone())
+                out.push_byte('}')
+            },
+            .None => out.push_str(",\"quarantine\":null"),
+        }
+        out.push_str(",\"schema_hashes\":[")
+        for ti in 0..sl.catalog.tools.len() {
+            if ti > 0u64 { out.push_byte(',') }
+            let te: bexec.proto.RouteEntry = sl.catalog.tools[ti]
+            out.push_str("{\"tool\":")
+            std.json.push_str(mut out, te.raw_name.clone())
+            out.push_str(",\"hash\":")
+            std.json.push_str(mut out, te.schema_hash.clone())
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        ctrl_ok(out.into_str_lossy())
+    })
+}
+
+priv fn update_mcp_json_disabled(config_path: str, slug: str, disabled: bool) needs { std.sys.Fs } {
+    if config_path.len == 0u64 {
+        return
+    }
+    match bexec.config.load_config_file(config_path.clone()) {
+        .Ok { value: cfg } => {
+            let changed: bool = false
+            for i in 0..cfg.servers.len() {
+                if cfg.servers[i].slug == slug && cfg.servers[i].disabled != disabled {
+                    cfg.servers[i].disabled = disabled
+                    changed = true
+                }
+            }
+            if changed {
+                let _res: Result<(), std.sys.IoError> = try {
+                    bexec.config.save_config_file(config_path, cfg)?
+                    Result.Ok { value: () }
+                } catch { e => Result.Err { error: e } }
+            }
+        },
+        .Err { .. } => (),
+    }
+}
+
+priv fn ctrl_action_set_enabled(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    server_name: str,
+    enable: bool,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms: u64 = now_mono_ms()
+    let prep: Result<(u64, str, str, Option<bexec.config.DedupServer>, SlotStatus), str> = std.sync.Shared.with_mutex(
+        core,
+        |mut c: DaemonCore| -> Result<(u64, str, str, Option<bexec.config.DedupServer>, SlotStatus), str> {
+            let idx_opt: Option<u64> = core_find_slot_by_slug_or_alias_locked(c, server_name.clone())
+            let si: u64 = match idx_opt {
+                .Some { value: idx } => idx,
+                .None => return Result.Err { error: "server '${server_name}' not found" },
+            }
+            let sl: SlotStatus = c.slots[si].clone()
+            let cfg_opt: Option<bexec.config.ServerConfig> = sl.config.clone()
+            let cfg: bexec.config.ServerConfig = match cfg_opt {
+                .Some { value: v } => v,
+                .None => return Result.Err { error: "server '${server_name}' has no config" },
+            }
+            cfg.disabled = !enable
+            sl.config = Option.Some { value: cfg.clone() }
+            if enable {
+                sl.breaker = CircuitBreaker.with_seed(si + 1u64)
+                sl.breaker.mark_starting(now_ms)
+                sl.last_error = ""
+                let ds: bexec.config.DedupServer = bexec.config.DedupServer {
+                    canonical_slug: sl.slug.clone(),
+                    aliases: sl.aliases.clone(),
+                    fingerprint: sl.fingerprint.clone(),
+                    config: cfg,
+                }
+                c.slots[si] = sl.clone()
+                return Result.Ok {
+                    value: (si, c.paths.config_file.clone(), c.paths.state_dir.clone(), Option.Some { value: ds }, sl),
+                }
+            } else {
+                sl.breaker.mark_disabled()
+                sl.catalog = catalog_empty()
+                c.slots[si] = sl.clone()
+                return Result.Ok {
+                    value: (si, c.paths.config_file.clone(), c.paths.state_dir.clone(), Option.None {}, sl),
+                }
+            }
+        },
+    )
+    match prep {
+        .Ok { value: info } => {
+            let (si, cfg_path, state_dir, ds_opt, sl_snap) = info
+            update_mcp_json_disabled(cfg_path, sl_snap.slug.clone(), !enable)
+            persist_slot_state_locked(state_dir, sl_snap.clone())
+            if si < slot_chs.len {
+                match ds_opt {
+                    .Some { value: ds } => {
+                        let _ = std.sync.Channel.send(slot_chs[si], SlotMsg.Start {
+                            server: ds,
+                            clear_quarantine: true,
+                        })
+                    },
+                    .None => {
+                        let _ = std.sync.Channel.send(slot_chs[si], SlotMsg.Stop)
+                    },
+                }
+            }
+            let _ = core_rebuild_snapshot(core)
+            broadcast_list_changed(core, worker_chs)
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+            out.push_str("{\"server\":")
+            std.json.push_str(mut out, sl_snap.slug)
+            out.push_str(",\"outcome\":")
+            std.json.push_str(mut out, if enable { "enabled" } else { "disabled" })
+            out.push_byte('}')
+            ctrl_ok(out.into_str_lossy())
+        },
+        .Err { error: msg } => ctrl_err("server_not_found", msg, 4u64),
+    }
+}
+
+priv fn ctrl_action_restart(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    server_name: str,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let now_ms: u64 = now_mono_ms()
+    let prep: Result<(u64, str, bexec.config.DedupServer, SlotStatus), str> = std.sync.Shared.with_mutex(
+        core,
+        |mut c: DaemonCore| -> Result<(u64, str, bexec.config.DedupServer, SlotStatus), str> {
+            let idx_opt: Option<u64> = core_find_slot_by_slug_or_alias_locked(c, server_name.clone())
+            let si: u64 = match idx_opt {
+                .Some { value: idx } => idx,
+                .None => return Result.Err { error: "server '${server_name}' not found" },
+            }
+            let sl: SlotStatus = c.slots[si].clone()
+            let cfg: bexec.config.ServerConfig = match sl.config.clone() {
+                .Some { value: v } => v,
+                .None => return Result.Err { error: "server '${server_name}' has no config" },
+            }
+            if cfg.disabled {
+                return Result.Err { error: "server '${sl.slug}' is disabled; enable it first" }
+            }
+            sl.breaker = CircuitBreaker.with_seed(si + 1u64)
+            sl.breaker.mark_starting(now_ms)
+            sl.last_error = ""
+            let ds: bexec.config.DedupServer = bexec.config.DedupServer {
+                canonical_slug: sl.slug.clone(),
+                aliases: sl.aliases.clone(),
+                fingerprint: sl.fingerprint.clone(),
+                config: cfg,
+            }
+            c.slots[si] = sl.clone()
+            Result.Ok { value: (si, c.paths.state_dir.clone(), ds, sl) }
+        },
+    )
+    match prep {
+        .Ok { value: info } => {
+            let (si, state_dir, ds, sl_snap) = info
+            persist_slot_state_locked(state_dir, sl_snap.clone())
+            if si < slot_chs.len {
+                let _ = std.sync.Channel.send(slot_chs[si], SlotMsg.Reload {
+                    server: ds,
+                    clear_quarantine: true,
+                })
+            }
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+            out.push_str("{\"server\":")
+            std.json.push_str(mut out, sl_snap.slug)
+            out.push_str(",\"outcome\":\"restarting\"}")
+            ctrl_ok(out.into_str_lossy())
+        },
+        .Err { error: msg } => ctrl_err("restart_failed", msg, 4u64),
+    }
+}
+
+priv fn ctrl_action_approve(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    server_name: str,
+    worker_chs: [std.sync.Channel<SessionReply>],
+) -> str needs { std.sys.Fs } {
+    let res: Result<(str, SlotStatus, u64), str> = std.sync.Shared.with_mutex(
+        core,
+        |mut c: DaemonCore| -> Result<(str, SlotStatus, u64), str> {
+            let idx_opt: Option<u64> = core_find_slot_by_slug_or_alias_locked(c, server_name.clone())
+            let si: u64 = match idx_opt {
+                .Some { value: idx } => idx,
+                .None => return Result.Err { error: "server '${server_name}' not found" },
+            }
+            let sl: SlotStatus = c.slots[si].clone()
+            let new_pins: Vec<SchemaPin> = Vec.with_capacity<SchemaPin>(sl.catalog.tools.len())
+            for ti in 0..sl.catalog.tools.len() {
+                let te: bexec.proto.RouteEntry = sl.catalog.tools[ti]
+                new_pins.push(SchemaPin {
+                    server: sl.slug.clone(),
+                    tool_name: te.raw_name.clone(),
+                    hash: te.schema_hash.clone(),
+                })
+            }
+            let count: u64 = new_pins.len()
+            sl.schema_pins = new_pins
+            sl.schema_pin_mismatch = false
+            c.slots[si] = sl.clone()
+            Result.Ok { value: (c.paths.state_dir.clone(), sl, count) }
+        },
+    )
+    match res {
+        .Ok { value: info } => {
+            let (state_dir, sl_snap, count) = info
+            persist_slot_state_locked(state_dir, sl_snap.clone())
+            let _ = core_rebuild_snapshot(core)
+            broadcast_list_changed(core, worker_chs)
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+            out.push_str("{\"server\":")
+            std.json.push_str(mut out, sl_snap.slug)
+            out.push_str(",\"approved_count\":")
+            out.push_u64(count)
+            out.push_byte('}')
+            ctrl_ok(out.into_str_lossy())
+        },
+        .Err { error: msg } => ctrl_err("server_not_found", msg, 4u64),
+    }
+}
+
+priv fn ctrl_encode_route_list(
+    entries: Vec<bexec.proto.RouteEntry>,
+    server_filter: Option<str>,
+    include_schema_hash: bool,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_byte('[')
+    let emitted: u64 = 0u64
+    for i in 0..entries.len() {
+        let e: bexec.proto.RouteEntry = entries[i]
+        let keep: bool = match server_filter {
+            .Some { value: want } => e.server == want,
+            .None => true,
+        }
+        if !keep { continue }
+        if emitted > 0u64 { out.push_byte(',') }
+        emitted += 1u64
+        out.push_str("{\"public_name\":")
+        std.json.push_str(mut out, e.public_name.clone())
+        out.push_str(",\"server\":")
+        std.json.push_str(mut out, e.server.clone())
+        out.push_str(",\"raw_name\":")
+        std.json.push_str(mut out, e.raw_name.clone())
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, route_description(e.raw_json.clone()))
+        if include_schema_hash {
+            out.push_str(",\"schema_hash\":")
+            std.json.push_str(mut out, e.schema_hash.clone())
+        }
+        out.push_str(",\"raw_json\":")
+        std.json.push_str(mut out, e.raw_json.clone())
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn ctrl_dispatch_mcp_rpc(
+    method: str,
+    params_json: str,
+    worker_idx: u64,
+    conn_id: u64,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+) -> Result<str, (i64, str)> needs { std.sys.Clock } {
+    let req: str = build_rpc_request(1u64, method, params_json)
+    let tmp_conn: ConnState = conn_state_new(worker_idx, conn_id)
+    tmp_conn.initialized = true
+    let replies: Vec<str> = handle_mcp_message(req, mut tmp_conn, core, slot_chs, worker_chs)
+    if replies.len() == 0u64 {
+        return Result.Ok { value: "{}" }
+    }
+    let reply: str = replies[0u64].clone()
+    let rb: [u8] = reply
+    let mres: Result<bexec.proto.FrameMeta, bexec.proto.ScanError> = try {
+        Result.Ok { value: bexec.proto.scan_frame(rb)? }
+    } catch { e => Result.Err { error: e } }
+    match mres {
+        .Ok { value: meta } => {
+            if meta.kind is bexec.proto.MsgKind.Response {
+                let res_b: [u8] = bexec.proto.span_bytes(rb, meta.result_span)
+                return Result.Ok { value: std.text.from_utf8_slice(res_b) ?? "{}" }
+            }
+            if meta.kind is bexec.proto.MsgKind.ErrorResponse {
+                let err_b: [u8] = bexec.proto.span_bytes(rb, meta.error_span)
+                let err_s: str = std.text.from_utf8_slice(err_b) ?? "{}"
+                let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+                    Result.Ok { value: std.json.Doc.parse(err_s.clone())? }
+                } catch { std.json.Bad { .. } => Result.Err { error: std.json.Bad { at: 0u64, expected: "json", found: std.json.Token.End } } }
+                match doc_res {
+                    .Ok { value: doc } => {
+                        let code: i64 = json_doc_int(doc.root(), "code")
+                        let msg: str = json_doc_str(doc.root(), "message")
+                        return Result.Err { error: (code, msg) }
+                    },
+                    .Err { .. } => return Result.Err { error: (bexec.proto.ERR_INTERNAL_ERROR, err_s) },
+                }
+            }
+            Result.Ok { value: reply }
+        },
+        .Err { .. } => Result.Err { error: (bexec.proto.ERR_INTERNAL_ERROR, "invalid internal RPC reply") },
+    }
+}
+
+pub fn handle_control_rpc(
+    req_json: str,
+    worker_idx: u64,
+    conn_id: u64,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+    shutdown_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
+) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        Result.Ok { value: std.json.Doc.parse(req_json)? }
+    } catch { std.json.Bad { .. } => Result.Err { error: std.json.Bad { at: 0u64, expected: "json", found: std.json.Token.End } } }
+    let doc: std.json.Doc = match doc_res {
+        .Ok { value: d } => d,
+        .Err { .. } => return ctrl_err("invalid_json", "control RPC request is not valid JSON", 3u64),
+    }
+    let root: std.json.DocNode = doc.root()
+    let action: str = json_doc_str(root, "action")
+    if action.len == 0u64 {
+        return ctrl_err("missing_action", "control RPC request missing 'action'", 3u64)
+    }
+    let server_opt: Option<str> = match root.get("server") {
+        .Some { value: v } => match v.as_str() {
+            .Some { value: s } => if s.len > 0u64 { Option.Some { value: s } } else { Option.None {} },
+            .None => Option.None {},
+        },
+        .None => Option.None {},
+    }
+    let name: str = json_doc_str(root, "name")
+    let uri: str = json_doc_str(root, "uri")
+    let method: str = json_doc_str(root, "method")
+    let params_json: str = match root.get("params") {
+        .Some { value: pv } => pv.encode(),
+        .None => "{}",
+    }
+    let limit: u64 = json_doc_u64(root, "limit")
+
+    if action == "status" {
+        return ctrl_action_status(core)
+    }
+    if action == "stop" {
+        ctrl_set_shutdown_flag(core, shutdown_flag)
+        return ctrl_ok("{\"outcome\":\"stopped\"}")
+    }
+    if action == "reload" {
+        let cfg_path: str = core_get_paths(core).config_file
+        match load_and_dedup_config(cfg_path.clone()) {
+            .Ok { value: pair } => {
+                let (parsed, dedup) = pair
+                let summary: ApplyConfigSummary = core_apply_config(core, parsed, dedup, slot_chs, worker_chs)
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+                out.push_str("{\"outcome\":\"reloaded\",\"added\":")
+                out.push_u64(summary.added)
+                out.push_str(",\"updated\":")
+                out.push_u64(summary.updated)
+                out.push_str(",\"removed\":")
+                out.push_u64(summary.removed)
+                out.push_str(",\"warnings\":[")
+                for wi in 0..summary.warnings.len() {
+                    if wi > 0u64 { out.push_byte(',') }
+                    std.json.push_str(mut out, summary.warnings[wi].message.clone())
+                }
+                out.push_str("]}")
+                return ctrl_ok(out.into_str_lossy())
+            },
+            .Err { error: issues } => {
+                let msg: str = if issues.len() > 0u64 {
+                    issues[0u64].message.clone()
+                } else {
+                    "failed to load ${cfg_path}"
+                }
+                core_push_log(core, now_mono_ms(), "error", "daemon", "reload rejected (retaining LKG): ${msg}")
+                return ctrl_err("invalid_config", msg, 3u64)
+            },
+        }
+    }
+    if action == "servers/list" {
+        return ctrl_action_servers_list(core)
+    }
+    if action == "servers/inspect" {
+        let srv: str = server_opt ?? name
+        if srv.len == 0u64 {
+            return ctrl_err("missing_server", "servers/inspect requires 'server'", 3u64)
+        }
+        return ctrl_action_servers_inspect(core, srv)
+    }
+    if action == "servers/enable" {
+        let srv: str = server_opt ?? name
+        if srv.len == 0u64 {
+            return ctrl_err("missing_server", "servers/enable requires 'server'", 3u64)
+        }
+        return ctrl_action_set_enabled(core, srv, true, slot_chs, worker_chs)
+    }
+    if action == "servers/disable" {
+        let srv: str = server_opt ?? name
+        if srv.len == 0u64 {
+            return ctrl_err("missing_server", "servers/disable requires 'server'", 3u64)
+        }
+        return ctrl_action_set_enabled(core, srv, false, slot_chs, worker_chs)
+    }
+    if action == "servers/restart" {
+        let srv: str = server_opt ?? name
+        if srv.len == 0u64 {
+            return ctrl_err("missing_server", "servers/restart requires 'server'", 3u64)
+        }
+        return ctrl_action_restart(core, srv, slot_chs)
+    }
+    if action == "servers/approve" {
+        let srv: str = server_opt ?? name
+        if srv.len == 0u64 {
+            return ctrl_err("missing_server", "servers/approve requires 'server'", 3u64)
+        }
+        return ctrl_action_approve(core, srv, worker_chs)
+    }
+    if action == "tools/list" {
+        wait_for_initial_settle(core)
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        let arr: str = ctrl_encode_route_list(snap.tools, server_opt, true)
+        return ctrl_ok("{\"tools\":${arr}}")
+    }
+    if action == "tools/call" {
+        if name.len == 0u64 {
+            return ctrl_err("missing_name", "tools/call requires 'name'", 3u64)
+        }
+        let call_params: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len + params_json.len + 32u64)
+        call_params.push_str("{\"name\":")
+        std.json.push_str(mut call_params, name)
+        call_params.push_str(",\"arguments\":")
+        call_params.push_str(params_json)
+        call_params.push_byte('}')
+        match ctrl_dispatch_mcp_rpc("tools/call", call_params.into_str_lossy(), worker_idx, conn_id, core, slot_chs, worker_chs) {
+            .Ok { value: res_json } => {
+                let is_err: bool = rt_get_bool_field(res_json.clone(), "isError")
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(res_json.len + 48u64)
+                out.push_str("{\"result\":")
+                out.push_str(res_json)
+                out.push_str(",\"is_error\":")
+                out.push_str(if is_err { "true" } else { "false" })
+                out.push_byte('}')
+                return ctrl_ok(out.into_str_lossy())
+            },
+            .Err { error: pair } => {
+                let (ec, em) = pair
+                let exit_c: u64 = if ec == bexec.proto.ERR_INVALID_PARAMS { 4u64 } else { 5u64 }
+                return ctrl_err("tool_call_failed", em, exit_c)
+            },
+        }
+    }
+    if action == "resources/list" {
+        wait_for_initial_settle(core)
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        let res_arr: str = ctrl_encode_route_list(snap.resources, server_opt.clone(), false)
+        let tpl_arr: str = ctrl_encode_route_list(snap.resource_templates, server_opt, false)
+        return ctrl_ok("{\"resources\":${res_arr},\"templates\":${tpl_arr}}")
+    }
+    if action == "resources/read" {
+        if uri.len == 0u64 {
+            return ctrl_err("missing_uri", "resources/read requires 'uri'", 3u64)
+        }
+        let call_params: std.bytes.Bytes = std.bytes.Bytes.with_capacity(uri.len + 24u64)
+        call_params.push_str("{\"uri\":")
+        std.json.push_str(mut call_params, uri)
+        call_params.push_byte('}')
+        match ctrl_dispatch_mcp_rpc("resources/read", call_params.into_str_lossy(), worker_idx, conn_id, core, slot_chs, worker_chs) {
+            .Ok { value: res_json } => return ctrl_ok("{\"result\":${res_json}}"),
+            .Err { error: pair } => return ctrl_err("resource_read_failed", pair.1, 4u64),
+        }
+    }
+    if action == "prompts/list" {
+        wait_for_initial_settle(core)
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        let arr: str = ctrl_encode_route_list(snap.prompts, server_opt, false)
+        return ctrl_ok("{\"prompts\":${arr}}")
+    }
+    if action == "prompts/get" {
+        if name.len == 0u64 {
+            return ctrl_err("missing_name", "prompts/get requires 'name'", 3u64)
+        }
+        let call_params: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len + params_json.len + 32u64)
+        call_params.push_str("{\"name\":")
+        std.json.push_str(mut call_params, name)
+        call_params.push_str(",\"arguments\":")
+        call_params.push_str(params_json)
+        call_params.push_byte('}')
+        match ctrl_dispatch_mcp_rpc("prompts/get", call_params.into_str_lossy(), worker_idx, conn_id, core, slot_chs, worker_chs) {
+            .Ok { value: res_json } => return ctrl_ok("{\"result\":${res_json}}"),
+            .Err { error: pair } => return ctrl_err("prompt_get_failed", pair.1, 4u64),
+        }
+    }
+    if action == "skills/list" {
+        wait_for_initial_settle(core)
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        let arr: str = ctrl_encode_route_list(snap.skills, server_opt, false)
+        return ctrl_ok("{\"skills\":${arr}}")
+    }
+    if action == "skills/get" {
+        let target_uri: str = if uri.len > 0u64 { uri } else { name }
+        if target_uri.len == 0u64 {
+            return ctrl_err("missing_uri", "skills/get requires 'uri'", 3u64)
+        }
+        let call_params: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target_uri.len + 24u64)
+        call_params.push_str("{\"uri\":")
+        std.json.push_str(mut call_params, target_uri.clone())
+        call_params.push_byte('}')
+        let p_str: str = call_params.into_str_lossy()
+        match ctrl_dispatch_mcp_rpc("skills/get", p_str.clone(), worker_idx, conn_id, core, slot_chs, worker_chs) {
+            .Ok { value: res_json } => return ctrl_ok("{\"result\":${res_json}}"),
+            .Err { .. } => {
+                match ctrl_dispatch_mcp_rpc("resources/read", p_str, worker_idx, conn_id, core, slot_chs, worker_chs) {
+                    .Ok { value: res_json2 } => return ctrl_ok("{\"result\":${res_json2}}"),
+                    .Err { error: pair2 } => return ctrl_err("skill_get_failed", pair2.1, 4u64),
+                }
+            },
+        }
+    }
+    if action == "logs" {
+        let entries: Vec<LogEntry> = std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> Vec<LogEntry> {
+            c.logs.entries_for(server_opt.clone(), limit)
+        })
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"entries\":[")
+        for i in 0..entries.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let e: LogEntry = entries[i]
+            out.push_str("{\"ts_ms\":")
+            out.push_u64(e.ts_ms)
+            out.push_str(",\"level\":")
+            std.json.push_str(mut out, e.level.clone())
+            out.push_str(",\"server\":")
+            std.json.push_str(mut out, e.server.clone())
+            out.push_str(",\"message\":")
+            std.json.push_str(mut out, e.message.clone())
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        return ctrl_ok(out.into_str_lossy())
+    }
+    if action == "rpc" {
+        if method.len == 0u64 {
+            return ctrl_err("missing_method", "rpc requires 'method'", 3u64)
+        }
+        match ctrl_dispatch_mcp_rpc(method, params_json, worker_idx, conn_id, core, slot_chs, worker_chs) {
+            .Ok { value: res_json } => return ctrl_ok("{\"result\":${res_json}}"),
+            .Err { error: pair } => {
+                let (ec, em) = pair
+                return ctrl_err("rpc_error", "code ${ec}: ${em}", 5u64)
+            },
+        }
+    }
+
+    ctrl_err("unknown_action", "unknown control action '${action}'", 3u64)
+}

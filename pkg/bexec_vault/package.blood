@@ -1,0 +1,5 @@
+Package {
+    name: "bexec_vault"
+    version: "0.1.0"
+    caps: [.Fs, .Random, .Env, .Process]
+}

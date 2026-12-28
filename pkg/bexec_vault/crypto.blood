@@ -1,0 +1,385 @@
+namespace bexec.vault
+
+pub const VAULT_VERSION: u8 = 1u8
+
+priv const BXVT_HEADER_LEN: u64 = 54u64
+priv const ENVELOPE_MODE_RAW_MK: u8 = 0u8
+priv const ENVELOPE_MODE_PASSPHRASE: u8 = 1u8
+priv const SALT_LEN: u64 = 16u64
+priv const NONCE_LEN: u64 = 12u64
+priv const TAG_LEN: u64 = 16u64
+
+priv const ARGON2_MAX_M_KIB: u32 = 262144u32
+priv const ARGON2_MAX_T: u32 = 16u32
+priv const ARGON2_MAX_P: u32 = 8u32
+priv const ARGON2_MIN_M_KIB: u32 = 8u32
+
+priv struct EnvelopeHeader {
+    mode: u8,
+    generation: u64,
+    salt: Vec<u8>,
+    nonce: Vec<u8>,
+    m_kib: u32,
+    t: u32,
+    p: u32,
+    header: Vec<u8>,
+    ciphertext: Vec<u8>,
+}
+
+priv fn header_magic_bytes() -> [u8; 4] {
+    [66u8, 88u8, 86u8, 84u8]
+}
+
+priv fn is_header_magic(raw: [u8]) -> bool {
+    let magic: [u8; 4] = header_magic_bytes()
+    if raw.len() < 4u64 { return false }
+    for i in 0..4u64 {
+        if raw[i] != magic[i] { return false }
+    }
+    true
+}
+
+priv fn validate_kdf_caps(mode: u8, m_kib: u32, t: u32, p: u32) -> bool {
+    if m_kib > ARGON2_MAX_M_KIB || t > ARGON2_MAX_T || p > ARGON2_MAX_P {
+        return false
+    }
+    if mode == ENVELOPE_MODE_PASSPHRASE {
+        if m_kib < ARGON2_MIN_M_KIB || t < 1u32 || p < 1u32 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn map_aead_error(e: std.crypto.AeadError) -> VaultError {
+    match e {
+        std.crypto.AeadError.BadTag => VaultError.BadTag,
+        _ => VaultError.Crypto("ae-gcm operation failed"),
+    }
+}
+
+priv fn derive_subkey(master_key: [u8], salt: [u8], aad: [u8]) -> Vec<u8> fails { VaultError } {
+    if salt.len() != SALT_LEN {
+        fail VaultError.InvalidFormat
+    }
+    let prk: [u8; 32] = std.crypto.hkdf_sha256_extract(salt, master_key)
+    defer std.mem.volatile_zero(mut prk)
+    let sk: Vec<u8> = try {
+        std.crypto.hkdf_sha256_expand(prk, aad, 32u64)?
+    } catch {
+        _ => fail VaultError.Crypto("hkdf expand failed"),
+    }
+    if sk.len() != 32u64 {
+        fail VaultError.Crypto("hkdf output length mismatch")
+    }
+    sk
+}
+
+priv fn derive_passphrase_key(
+    passphrase: str,
+    salt: [u8],
+    m_kib: u32,
+    t: u32,
+    p: u32,
+) -> std.crypto.Secret<Vec<u8>> fails { VaultError } {
+    if salt.len() != SALT_LEN {
+        fail VaultError.InvalidFormat
+    }
+    if !validate_kdf_caps(ENVELOPE_MODE_PASSPHRASE, m_kib, t, p) {
+        fail VaultError.InvalidFormat
+    }
+    let pass_bytes: [u8] = passphrase
+    let derived: Vec<u8> = try {
+        std.crypto.argon2id(pass_bytes, salt, m_kib, t, p, 32u64)?
+    } catch {
+        _ => fail VaultError.Crypto("argon2id derivation failed"),
+    }
+    if derived.len() != 32u64 {
+        fail VaultError.Crypto("argon2id output length mismatch")
+    }
+    std.crypto.Secret.from_mut<Vec<u8>>(mut derived)
+}
+
+priv fn build_header(
+    mode: u8,
+    generation: u64,
+    salt: [u8],
+    nonce: [u8],
+    m_kib: u32,
+    t: u32,
+    p: u32,
+) -> std.bytes.Bytes fails { VaultError } {
+    if salt.len() != SALT_LEN || nonce.len() != NONCE_LEN {
+        fail VaultError.Crypto("invalid nonce or salt length")
+    }
+    let hb: std.bytes.Bytes = std.bytes.Bytes.new()
+    hb.push_bytes(header_magic_bytes())
+    hb.push_byte(VAULT_VERSION)
+    hb.push_byte(mode)
+    hb.push_u64_le(generation)
+    hb.push_bytes(salt)
+    hb.push_bytes(nonce)
+    hb.push_u32_le(m_kib)
+    hb.push_u32_le(t)
+    hb.push_u32_le(p)
+    if hb.len() != BXVT_HEADER_LEN {
+        fail VaultError.Crypto("canonical header length mismatch")
+    }
+    hb
+}
+
+priv fn seal_envelope(
+    base_key: [u8],
+    mode: u8,
+    salt: [u8],
+    m_kib: u32,
+    t: u32,
+    p: u32,
+    generation: u64,
+    plaintext: str,
+) -> Vec<u8> needs { std.sys.Random } fails { VaultError } {
+    if base_key.len() != 32u64 {
+        fail VaultError.Crypto("master key length mismatch")
+    }
+    let nonce_raw: Vec<u8> = try {
+        std.sys.Random.bytes(NONCE_LEN)?
+    } catch {
+        _ => fail VaultError.Crypto("random source failed"),
+    }
+    defer std.mem.volatile_zero(mut nonce_raw)
+    let hb: std.bytes.Bytes = build_header(mode, generation, salt, nonce_raw.view_of(), m_kib, t, p)?
+    let aad: [u8] = hb.view_of()
+    let sk_raw: Vec<u8> = derive_subkey(base_key, salt, aad)?
+    let subkey: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.from_mut<Vec<u8>>(mut sk_raw)
+    defer std.crypto.Secret.wipe(move subkey)
+    let ak: std.crypto.AesGcmKey = try {
+        std.crypto.AesGcmKey.new(subkey.expose_bytes())?
+    } catch {
+        e => fail map_aead_error(e),
+    }
+    defer ak.wipe()
+    let plain_bytes: [u8] = plaintext
+    let sealed: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        ak.seal(nonce_raw.view_of(), aad, plain_bytes, mut sealed)?
+    } catch {
+        e => fail map_aead_error(e),
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(aad.len() + sealed.len())
+    out.push_bytes(aad)
+    out.push_bytes(sealed.view_of())
+    out
+}
+
+priv fn parse_envelope(raw: [u8]) -> EnvelopeHeader fails { VaultError } {
+    if raw.len() < BXVT_HEADER_LEN + TAG_LEN {
+        fail VaultError.InvalidFormat
+    }
+    if !is_header_magic(raw) {
+        fail VaultError.InvalidFormat
+    }
+    if raw[4u64] != VAULT_VERSION {
+        fail VaultError.InvalidFormat
+    }
+    let mode: u8 = raw[5u64]
+    if mode != ENVELOPE_MODE_RAW_MK && mode != ENVELOPE_MODE_PASSPHRASE {
+        fail VaultError.InvalidFormat
+    }
+    let generation: u64 = std.bytes.load_u64_le(raw, 6u64)
+    let salt: Vec<u8> = Vec.with_capacity<u8>(SALT_LEN)
+    for i in 0..SALT_LEN {
+        salt.push(raw[14u64 + i])
+    }
+    let nonce: Vec<u8> = Vec.with_capacity<u8>(NONCE_LEN)
+    for i in 0..NONCE_LEN {
+        nonce.push(raw[30u64 + i])
+    }
+    let m_kib: u32 = std.bytes.load_u32_le(raw, 42u64)
+    let t: u32 = std.bytes.load_u32_le(raw, 46u64)
+    let p: u32 = std.bytes.load_u32_le(raw, 50u64)
+    if !validate_kdf_caps(mode, m_kib, t, p) {
+        fail VaultError.InvalidFormat
+    }
+    let header: Vec<u8> = Vec.with_capacity<u8>(BXVT_HEADER_LEN)
+    for i in 0..BXVT_HEADER_LEN {
+        header.push(raw[i])
+    }
+    let ct_len: u64 = raw.len() - BXVT_HEADER_LEN
+    let ciphertext: Vec<u8> = Vec.with_capacity<u8>(ct_len)
+    for i in 0..ct_len {
+        ciphertext.push(raw[BXVT_HEADER_LEN + i])
+    }
+    EnvelopeHeader {
+        mode,
+        generation,
+        salt,
+        nonce,
+        m_kib,
+        t,
+        p,
+        header,
+        ciphertext,
+    }
+}
+
+priv fn decrypt_envelope(h: EnvelopeHeader, base_key: [u8]) -> str fails { VaultError } {
+    if base_key.len() != 32u64 {
+        fail VaultError.Crypto("master key length mismatch")
+    }
+    let sk_raw: Vec<u8> = derive_subkey(base_key, h.salt.view_of(), h.header.view_of())?
+    let subkey: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.from_mut<Vec<u8>>(mut sk_raw)
+    defer std.crypto.Secret.wipe(move subkey)
+    let ak: std.crypto.AesGcmKey = try {
+        std.crypto.AesGcmKey.new(subkey.expose_bytes())?
+    } catch {
+        e => fail map_aead_error(e),
+    }
+    defer ak.wipe()
+    let opened: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        ak.open(h.nonce.view_of(), h.header.view_of(), h.ciphertext.view_of(), mut opened)?
+    } catch {
+        e => fail map_aead_error(e),
+    }
+    try {
+        std.text.from_utf8_slice(opened.view_of())?
+    } catch {
+        _ => fail VaultError.InvalidFormat,
+    }
+}
+
+priv fn ascii_ci_match_at(bytes: [u8], at: u64, lower_needle: str) -> bool {
+    let nb: [u8] = lower_needle
+    if at > bytes.len() || bytes.len() - at < nb.len() {
+        return false
+    }
+    for i in 0..nb.len() {
+        let b: u8 = bytes[at + i]
+        let lower: u8 = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lower != nb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn scrub_header_line(line: str) -> str {
+    let bytes: [u8] = line
+    let lead: u64 = 0u64
+    while lead < bytes.len() && (bytes[lead] == 32u8 || bytes[lead] == 9u8) {
+        lead += 1u64
+    }
+    let matched: u64 = if ascii_ci_match_at(bytes, lead, "authorization:") {
+        14u64
+    } else if ascii_ci_match_at(bytes, lead, "proxy-authorization:") {
+        20u64
+    } else if ascii_ci_match_at(bytes, lead, "cookie:") {
+        7u64
+    } else {
+        0u64
+    }
+    if matched == 0u64 {
+        return line.clone()
+    }
+    let end_name: u64 = lead + matched
+    let out: str = ""
+    out.push(line[0u64..end_name])
+    out.push(" [REDACTED]")
+    out
+}
+
+priv fn query_key_len(bytes: [u8], ks: u64) -> u64 {
+    if ascii_ci_match_at(bytes, ks, "access_token=") { return 13u64 }
+    if ascii_ci_match_at(bytes, ks, "client_secret=") { return 14u64 }
+    if ascii_ci_match_at(bytes, ks, "code_verifier=") { return 14u64 }
+    if ascii_ci_match_at(bytes, ks, "token=") { return 6u64 }
+    if ascii_ci_match_at(bytes, ks, "code=") { return 5u64 }
+    0u64
+}
+
+priv fn is_query_value_term(b: u8) -> bool {
+    if b <= 32u8 { return true }
+    b == 38u8
+        || b == 35u8
+        || b == 34u8
+        || b == 39u8
+        || b == 41u8
+        || b == 60u8
+        || b == 62u8
+        || b == 44u8
+}
+
+priv fn is_param_start_boundary(bytes: [u8], at: u64) -> bool {
+    if at == 0u64 {
+        return true
+    }
+    let p: u8 = bytes[at - 1u64]
+    p == 63u8
+        || p == 38u8
+        || p <= 32u8
+        || p == 34u8
+        || p == 39u8
+        || p == 40u8
+        || p == 60u8
+        || p == 91u8
+        || p == 123u8
+}
+
+priv fn scrub_query_params(text: str) -> str {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let last: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if is_param_start_boundary(bytes, i) {
+            let klen: u64 = query_key_len(bytes, i)
+            if klen > 0u64 {
+                out.push_bytes(bytes[last..i])
+                out.push_bytes(bytes[i..i + klen])
+                out.push_str("[REDACTED]")
+                let ve: u64 = i + klen
+                while ve < n && !is_query_value_term(bytes[ve]) {
+                    ve += 1u64
+                }
+                last = ve
+                i = ve
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out.push_bytes(bytes[last..n])
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+pub fn redact_secrets_in_text(text: str, secrets: [str]) -> str {
+    let filtered: Vec<str> = Vec.new()
+    for s in secrets {
+        if s.len() > 0u64 {
+            filtered.push(s.clone())
+        }
+    }
+    filtered.sort_by(|a: str, b: str| -> std.Ordering {
+        if a.len() > b.len() {
+            std.Ordering.Greater
+        } else if a.len() < b.len() {
+            std.Ordering.Less
+        } else {
+            std.Ordering.Equal
+        }
+    })
+    let current: str = text.clone()
+    for s in filtered {
+        current = std.text.replace(current, s, "[REDACTED]")
+    }
+    let lines: Vec<str> = std.text.split(current, "\n")
+    let rebuilt: str = ""
+    for i in 0..lines.len() {
+        if i > 0u64 {
+            rebuilt.push("\n")
+        }
+        rebuilt.push(scrub_header_line(lines[i]))
+    }
+    scrub_query_params(rebuilt)
+}

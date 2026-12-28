@@ -1,0 +1,286 @@
+/// Read-only `bexecutor doctor` diagnostics: config syntax with code frames,
+/// PATH/executable checks, runtime dir & daemon status (never auto-starts!),
+/// and read-only vault/OAuth status.
+namespace bexec.cli
+
+priv struct DoctorFinding {
+    check: str
+    status: str
+    message: str
+    detail: str
+    fix: str
+}
+
+priv fn find_in_path(cmd: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if cmd.is_empty() { return .None }
+    if cmd.contains("/") {
+        let ok: bool = std.sys.Fs.exists(cmd) ?? false
+        return if ok { .Some(cmd.clone()) } else { .None }
+    }
+    let path_env: str = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let dirs: Vec<str> = path_env.split(":")
+    for i in 0u64..dirs.len() {
+        let d: str = dirs[i].trim()
+        if d.is_empty() { continue }
+        let cand: str = std.path.join(d, cmd)
+        if std.sys.Fs.exists(cand) ?? false {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+pub fn cmd_doctor(inv: ParsedInvocation, modes: CliModes, paths: bexec.config.AppPaths, ep: bexec.ipc.EndpointPaths) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Random, std.sys.Process, std.os.Libc }
+{
+    if inv.list_checks {
+        let names: Vec<str> = ["config_syntax", "dedup_check", "server_commands", "runtime_dir", "daemon_health", "vault_status"]
+        if modes.json {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str("{\"checks\":[")
+            for i in 0u64..names.len() {
+                if i > 0u64 { out.push_byte(',') }
+                std.json.push_str(mut out, names[i])
+            }
+            out.push_str("]}")
+            return emit_json_result(modes, out.to_str() ?? "{}", inv.fields)
+        }
+        let rows: Vec<Vec<str>> = []
+        for i in 0u64..names.len() { rows.push([names[i].clone()]) }
+        emit_table(modes, ["Check"], rows)
+        return EXIT_OK
+    }
+
+    let findings: Vec<DoctorFinding> = []
+    let has_error: bool = false
+
+    // 1. Config syntax & schema
+    let cfg_exists: bool = std.sys.Fs.exists(paths.config_file) ?? false
+    let parsed_opt: Option<bexec.config.ParsedConfig> = .None
+    if !cfg_exists {
+        findings.push(DoctorFinding {
+            check: "config_syntax",
+            status: "warn",
+            message: "Global config file does not exist yet: ${paths.config_file}",
+            detail: "",
+            fix: "bexecutor setup",
+        })
+    } else {
+        match bexec.config.load_config_file(paths.config_file) {
+            .Ok(cfg) => {
+                findings.push(DoctorFinding {
+                    check: "config_syntax",
+                    status: "ok",
+                    message: "Valid mcp.json (${cfg.servers.len()} server entries)",
+                    detail: "",
+                    fix: "",
+                })
+                // 2. Dedup & warnings check
+                let dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(cfg.servers.clone())
+                if dedup.duplicates_collapsed > 0u64 {
+                    findings.push(DoctorFinding {
+                        check: "dedup_check",
+                        status: "warn",
+                        message: "${dedup.duplicates_collapsed} duplicate server definition(s) will be collapsed automatically",
+                        detail: "",
+                        fix: "bexecutor config inspect",
+                    })
+                } else {
+                    findings.push(DoctorFinding {
+                        check: "dedup_check",
+                        status: "ok",
+                        message: "No duplicate server definitions",
+                        detail: "",
+                        fix: "",
+                    })
+                }
+                // 3. Executable PATH & npx -y checks for STDIO servers
+                let missing_cmds: u64 = 0u64
+                for i in 0u64..cfg.servers.len() {
+                    let s: view bexec.config.ServerConfig = cfg.servers.get_view(i) ?? continue
+                    if s.disabled { continue }
+                    if s.transport is .Stdio {
+                        if find_in_path(s.command).is_none() {
+                            missing_cmds += 1u64
+                            has_error = true
+                            findings.push(DoctorFinding {
+                                check: "server_commands",
+                                status: "error",
+                                message: "Server '${s.slug}' command not found in PATH: ${s.command}",
+                                detail: "",
+                                fix: "Install '${s.command}' or update mcp.json with its absolute path",
+                            })
+                        } else if s.command == "npx" && !s.args.contains("-y") && !s.args.contains("--yes") {
+                            findings.push(DoctorFinding {
+                                check: "server_commands",
+                                status: "warn",
+                                message: "Server '${s.slug}' runs 'npx' without '-y' (may hang waiting for interactive install prompt)",
+                                detail: "",
+                                fix: "Add \"-y\" as the first arg for '${s.slug}' in ${paths.config_file}",
+                            })
+                        }
+                    }
+                }
+                if missing_cmds == 0u64 {
+                    findings.push(DoctorFinding {
+                        check: "server_commands",
+                        status: "ok",
+                        message: "All enabled STDIO server executables found in PATH",
+                        detail: "",
+                        fix: "",
+                    })
+                }
+                parsed_opt = .Some(cfg)
+            },
+            .Err(issues) => {
+                has_error = true
+                let detail_b: std.bytes.Bytes = std.bytes.Bytes.new()
+                for i in 0u64..issues.len() {
+                    if i >= 5u64 { break }
+                    let iss: view bexec.config.ConfigIssue = issues.get_view(i) ?? continue
+                    detail_b.push_str("${paths.config_file}:${iss.line}:${iss.col} ${iss.message}\n")
+                    if !iss.code_frame.is_empty() {
+                        detail_b.push_str(iss.code_frame)
+                        detail_b.push_byte('\n')
+                    }
+                }
+                findings.push(DoctorFinding {
+                    check: "config_syntax",
+                    status: "error",
+                    message: "Invalid mcp.json (${issues.len()} issue(s))",
+                    detail: detail_b.to_str() ?? "",
+                    fix: "bexecutor config validate",
+                })
+            },
+        }
+    }
+
+    // 4. Runtime dir permissions check (read-only)
+    if (try std.sys.Fs.stat(ep.runtime_dir)) is .Ok(st) {
+        let mode: u16 = st.mode & 511u16
+        if mode == 448u16 {
+            findings.push(DoctorFinding {
+                check: "runtime_dir",
+                status: "ok",
+                message: "Runtime directory ${ep.runtime_dir} has 0700 permissions",
+                detail: "",
+                fix: "",
+            })
+        } else {
+            has_error = true
+            findings.push(DoctorFinding {
+                check: "runtime_dir",
+                status: "error",
+                message: "Runtime directory ${ep.runtime_dir} has unsafe mode (expected 0700)",
+                detail: "",
+                fix: "chmod 0700 ${ep.runtime_dir}",
+            })
+        }
+    } else {
+        findings.push(DoctorFinding {
+            check: "runtime_dir",
+            status: "ok",
+            message: "Runtime directory ${ep.runtime_dir} not created yet (will be created 0700 on daemon start)",
+            detail: "",
+            fix: "",
+        })
+    }
+
+    // 5. Daemon health (read-only — NEVER auto-spawns!)
+    match bexec.ipc.try_connect(ep) {
+        .Some(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            let pid_str: str = match bexec.ipc.read_daemon_pid(ep) {
+                .Some(p) => "PID $p",
+                .None => "live",
+            }
+            findings.push(DoctorFinding {
+                check: "daemon_health",
+                status: "ok",
+                message: "Single-instance daemon running ($pid_str, peer UID verified)",
+                detail: "",
+                fix: "",
+            })
+        },
+        .None => {
+            findings.push(DoctorFinding {
+                check: "daemon_health",
+                status: "warn",
+                message: "Daemon is not currently running (will auto-start on first `bexecutor serve`)",
+                detail: "",
+                fix: "bexecutor daemon start",
+            })
+        },
+    }
+
+    // 6. Vault status (read-only check; never triggers token refresh)
+    match try bexec.vault.Vault.open(paths.state_dir) {
+        .Ok(v) => {
+            let meta: bexec.vault.VaultMeta = v.meta()
+            bexec.vault.Vault.close(move v)
+            let status_txt: str = if meta.locked { "warn" } else { "ok" }
+            findings.push(DoctorFinding {
+                check: "vault_status",
+                status: status_txt,
+                message: "Encrypted vault ready (${meta.secret_count} secrets, ${meta.oauth_count} OAuth grants, key=${meta.key_source})",
+                detail: "",
+                fix: if meta.locked { "bexecutor auth unlock" } else { "" },
+            })
+        },
+        .Err(ve) => {
+            findings.push(DoctorFinding {
+                check: "vault_status",
+                status: "warn",
+                message: "Vault check reported: $ve",
+                detail: "",
+                fix: "",
+            })
+        },
+    }
+
+    let _ = parsed_opt
+
+    if modes.json {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        out.push_str("{\"ok\":")
+        out.push_str(if has_error { "false" } else { "true" })
+        out.push_str(",\"checks\":[")
+        for i in 0u64..findings.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let f: view DoctorFinding = findings.get_view(i) ?? continue
+            out.push_str("{\"check\":")
+            std.json.push_str(mut out, f.check)
+            out.push_str(",\"status\":")
+            std.json.push_str(mut out, f.status)
+            out.push_str(",\"message\":")
+            std.json.push_str(mut out, f.message)
+            if !f.detail.is_empty() {
+                out.push_str(",\"detail\":")
+                std.json.push_str(mut out, f.detail)
+            }
+            if !f.fix.is_empty() {
+                out.push_str(",\"fix\":")
+                std.json.push_str(mut out, f.fix)
+            }
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        let _ = emit_json_result(modes, out.to_str() ?? "{}", inv.fields)
+        return if has_error { EXIT_ERR } else { EXIT_OK }
+    }
+
+    let rows: Vec<Vec<str>> = []
+    for i in 0u64..findings.len() {
+        let f: view DoctorFinding = findings.get_view(i) ?? continue
+        rows.push([f.status.clone(), f.check.clone(), f.message.clone()])
+    }
+    emit_table(modes, ["Status", "Check", "Detail"], rows)
+    for i in 0u64..findings.len() {
+        let f: view DoctorFinding = findings.get_view(i) ?? continue
+        if !f.detail.is_empty() { write_stderr_line(f.detail) }
+        if !f.fix.is_empty() && f.status != "ok" {
+            write_stderr_line("  Fix (${f.check}): ${f.fix}")
+        }
+    }
+    if has_error { EXIT_ERR } else { EXIT_OK }
+}

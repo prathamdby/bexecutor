@@ -1,0 +1,10 @@
+Package {
+    name: "bexec_config"
+    version: "0.1.0"
+    caps: [.Fs, .Env]
+    deps: [
+        Dep { name: "bexec_proto" }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "ansi", source: .Blood }
+    ]
+}

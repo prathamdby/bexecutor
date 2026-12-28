@@ -1,0 +1,1181 @@
+/// Command dispatcher implementing the complete bexecutor CLI surface.
+namespace bexec.cli
+
+priv fn read_stdin_payload() -> Result<str, str> needs { std.sys.Stdio } {
+    let raw: std.bytes.Bytes = match try std.sys.Stdio.read_all_bytes(2_097_152u64) {
+        .Ok(b) => b,
+        .Err(e) => return .Err("Failed to read stdin: $e"),
+    }
+    let s: str = match try raw.to_str() {
+        .Ok(t) => t,
+        .Err(_) => return .Err("stdin is not valid UTF-8"),
+    }
+    // Drop exactly one trailing \r\n or \n per Vercel CLI guidelines
+    if s.ends_with("\r\n") {
+        let trimmed: view str = s[0u64..(s.len() - 2u64)]
+        return .Ok(trimmed.to_owned())
+    }
+    if s.ends_with("\n") {
+        let trimmed: view str = s[0u64..(s.len() - 1u64)]
+        return .Ok(trimmed.to_owned())
+    }
+    .Ok(s)
+}
+
+priv fn read_json_input(inline_opt: Option<str>, file_opt: Option<str>, fallback: str) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    if inline_opt.is_some() && file_opt.is_some() {
+        return .Err("Can't specify both inline JSON and --file.")
+    }
+    if file_opt is .Some(fp) {
+        if fp == "-" { return read_stdin_payload() }
+        return try {
+            .Ok(std.sys.Fs.read_text(fp)?)
+        } catch {
+            std.sys.IoError { .. } => .Err("Couldn't read $fp."),
+            std.Malformed { .. } => .Err("File $fp is not valid UTF-8."),
+        }
+    }
+    if inline_opt is .Some(raw) {
+        return .Ok(raw.clone())
+    }
+    .Ok(fallback.clone())
+}
+
+priv fn require_destructive_consent(modes: CliModes, action_desc: str, rerun_cmd: str, rerun_argv: Vec<str>) -> Result<(), CliError>
+    needs { std.sys.Stdio }
+{
+    if modes.yes { return .Ok(()) }
+    if !modes.interactive {
+        let data_j: std.bytes.Bytes = std.bytes.Bytes.new()
+        data_j.push_str("{\"effects\":[")
+        std.json.push_str(mut data_j, action_desc)
+        data_j.push_str("]}")
+        return .Err(err_action_required(
+            "confirmation_required",
+            "Can't complete destructive operation without --yes in non-interactive mode.",
+            true,
+            data_j.to_str() ?? "{}",
+            [next_step(rerun_cmd, rerun_argv, "Only after a human approves: $action_desc")],
+        ))
+    }
+    let prompt: str = if modes.stderr_rich { "? $action_desc (y/N): " } else { "$action_desc (y/N): " }
+    let _ = std.sys.Stdio.write_err_bytes(prompt) ?? ()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let n: u64 = std.sys.Stdio.read_in_max(mut buf, 64u64) ?? 0u64
+    if n == 0u64 {
+        return .Err(err_op(EXIT_CANCEL, "canceled", "Canceled.", "", false, []))
+    }
+    let ans: str = (buf.to_str() ?? "").trim()
+    if ans == "y" || ans == "Y" || ans == "yes" || ans == "YES" {
+        return .Ok(())
+    }
+    .Err(err_op(EXIT_CANCEL, "canceled", "Canceled.", "", false, []))
+}
+
+priv fn resolve_ep(inv: ParsedInvocation) -> bexec.ipc.EndpointPaths needs { std.sys.Env, std.os.Libc } {
+    match inv.runtime_dir {
+        .Some(d) => bexec.ipc.endpoint_paths_in(d),
+        .None => bexec.ipc.resolve_endpoint_paths(),
+    }
+}
+
+priv fn send_daemon_control(
+    ep: bexec.ipc.EndpointPaths,
+    req_json: str,
+    auto_start: bool,
+    config_path: Option<str>,
+) -> Result<str, CliError>
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Env, std.os.Libc }
+{
+    match try bexec.ipc.control_rpc(ep, req_json, auto_start, config_path, bexec.daemon.BUILD_ID) {
+        .Ok(resp) => .Ok(resp),
+        .Err(ioe) => {
+            if !auto_start {
+                return .Err(err_op(
+                    EXIT_ERR,
+                    "daemon_not_running",
+                    "The bexecutor daemon is not running.",
+                    "$ioe",
+                    false,
+                    [next_step("bexecutor daemon start", ["bexecutor", "daemon", "start"], "Start the single-instance daemon")],
+                ))
+            }
+            .Err(err_op(EXIT_UPSTREAM, "daemon_unreachable", "Couldn't reach the bexecutor daemon.", "$ioe", true, []))
+        },
+    }
+}
+
+priv fn unwrap_control_data(raw_resp: str) -> Result<str, CliError> {
+    let val: std.json.Value = match try std.json.Value.parse(raw_resp) {
+        .Ok(v) => v,
+        .Err(_) => return .Err(err_op(EXIT_ERR, "invalid_daemon_response", "Daemon returned invalid JSON.", raw_resp, false, [])),
+    }
+    let ok: bool = match val.get_view("ok") {
+        .Some(v) => match v { .Bool { value } => value, _ => false },
+        .None => false,
+    }
+    if ok {
+        let data_str: str = match val.get_view("data") {
+            .Some(dv) => std.json.Value.encode(dv.to_owned()),
+            .None => "{}",
+        }
+        return .Ok(data_str)
+    }
+    let reason: str = match val.get_view("reason") {
+        .Some(v) => match v { .Str { value } => value.clone(), _ => "daemon_error" },
+        .None => "daemon_error",
+    }
+    let msg: str = match val.get_view("message") {
+        .Some(v) => match v { .Str { value } => value.clone(), _ => "Daemon request failed." },
+        .None => "Daemon request failed.",
+    }
+    let code: u8 = match val.get_view("exit_code") {
+        .Some(v) => match v {
+            .Number { value } => (std.num.parse_u64(value.text) ?? 1u64).to_u8(),
+            _ => EXIT_ERR,
+        },
+        .None => EXIT_ERR,
+    }
+    .Err(err_op(code, reason, msg, "", false, []))
+}
+
+priv fn build_control_req(action: str, extras: Vec<(str, str)>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"action\":")
+    std.json.push_str(mut out, action)
+    for i in 0u64..extras.len() {
+        let (k, raw_json_val) = extras[i].clone()
+        out.push_byte(',')
+        std.json.push_str(mut out, k)
+        out.push_byte(':')
+        out.push_str(raw_json_val)
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn json_q(s: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    std.json.push_str(mut b, s)
+    b.to_str() ?? "\"\""
+}
+
+priv fn transport_str(t: bexec.config.TransportKind) -> str {
+    match t {
+        .Stdio => "stdio",
+        .Http => "http",
+        .Sse => "sse",
+    }
+}
+
+priv fn load_or_empty_cfg(path: str) -> Result<bexec.config.ParsedConfig, Vec<bexec.config.ConfigIssue>> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return .Ok(bexec.config.ParsedConfig {
+            defaults: bexec.config.GatewayDefaults {
+                startup_timeout_ms: bexec.config.DEFAULT_STARTUP_TIMEOUT_MS,
+                tool_timeout_ms: bexec.config.DEFAULT_TOOL_TIMEOUT_MS,
+                initial_settle_ms: bexec.config.DEFAULT_INITIAL_SETTLE_MS,
+                max_public_name_len: bexec.config.DEFAULT_MAX_PUBLIC_NAME_LEN,
+            },
+            servers: [],
+            warnings: [],
+            raw_sha256_hex: "",
+        })
+    }
+    bexec.config.load_config_file(path)
+}
+
+priv fn cmd_config(action: str, inv: ParsedInvocation, modes: CliModes, paths: bexec.config.AppPaths) -> u8
+    needs { std.sys.Fs, std.sys.Stdio }
+{
+    if action == "path" {
+        if modes.json {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str("{\"configPath\":")
+            std.json.push_str(mut out, paths.config_file)
+            out.push_str(",\"stateDir\":")
+            std.json.push_str(mut out, paths.state_dir)
+            out.push_str(",\"cacheDir\":")
+            std.json.push_str(mut out, paths.cache_dir)
+            out.push_byte('}')
+            return emit_json_result(modes, out.to_str() ?? "{}", inv.fields)
+        }
+        write_stdout_line(paths.config_file)
+        return EXIT_OK
+    }
+
+    if action == "validate" || action == "inspect" {
+        match bexec.config.load_config_file(paths.config_file) {
+            .Ok(cfg) => {
+                let dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(cfg.servers.clone())
+                if modes.json {
+                    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                    out.push_str("{\"valid\":true,\"configPath\":")
+                    std.json.push_str(mut out, paths.config_file)
+                    out.push_str(",\"serverCount\":")
+                    out.push_u64(cfg.servers.len())
+                    out.push_str(",\"uniqueServers\":")
+                    out.push_u64(dedup.servers.len())
+                    out.push_str(",\"duplicatesCollapsed\":")
+                    out.push_u64(dedup.duplicates_collapsed)
+                    out.push_str(",\"servers\":[")
+                    for i in 0u64..dedup.servers.len() {
+                        if i > 0u64 { out.push_byte(',') }
+                        let ds: view bexec.config.DedupServer = dedup.servers.get_view(i) ?? continue
+                        out.push_str("{\"slug\":")
+                        std.json.push_str(mut out, ds.canonical_slug)
+                        out.push_str(",\"transport\":")
+                        std.json.push_str(mut out, transport_str(ds.config.transport))
+                        out.push_str(",\"disabled\":")
+                        out.push_str(if ds.config.disabled { "true" } else { "false" })
+                        out.push_str(",\"fingerprint\":")
+                        std.json.push_str(mut out, ds.fingerprint)
+                        out.push_byte('}')
+                    }
+                    out.push_str("]}")
+                    return emit_json_result(modes, out.to_str() ?? "{}", inv.fields)
+                }
+                emit_receipt(modes, "Validated", paths.config_file, [
+                    ("Servers", "${dedup.servers.len()} unique (${dedup.duplicates_collapsed} duplicates collapsed)"),
+                ])
+                return EXIT_OK
+            },
+            .Err(issues) => {
+                let det: std.bytes.Bytes = std.bytes.Bytes.new()
+                for i in 0u64..issues.len() {
+                    if i >= 5u64 { break }
+                    let iss: view bexec.config.ConfigIssue = issues.get_view(i) ?? continue
+                    det.push_str("${paths.config_file}:${iss.line}:${iss.col} ${iss.message}\n")
+                    if !iss.code_frame.is_empty() {
+                        det.push_str(iss.code_frame)
+                        det.push_byte('\n')
+                    }
+                }
+                emit_error(modes, err_op(EXIT_ERR, "invalid_config", "${paths.config_file} has ${issues.len()} validation issue(s).", det.to_str() ?? "", false, []))
+                return EXIT_ERR
+            },
+        }
+    }
+
+    emit_error(modes, err_usage("unknown_command", "Unknown command '$action' for bexecutor config.", [next_step("bexecutor config --help", ["bexecutor", "config", "--help"], "See config commands")]))
+    EXIT_USAGE
+}
+
+priv fn cmd_secrets(action: str, inv: ParsedInvocation, modes: CliModes, paths: bexec.config.AppPaths) -> u8
+    needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio }
+{
+    let v: bexec.vault.Vault = match try bexec.vault.Vault.open(paths.state_dir) {
+        .Ok(vault) => vault,
+        .Err(ve) => {
+            emit_error(modes, err_op(EXIT_AUTH, "vault_error", "Couldn't open encrypted vault.", "$ve", false, [next_step("bexecutor auth unlock", ["bexecutor", "auth", "unlock"], "Unlock passphrase-protected vault")]))
+            return EXIT_AUTH
+        },
+    }
+
+    if action == "list" {
+        let names: Vec<str> = v.list_secret_names()
+        let meta: bexec.vault.VaultMeta = v.meta()
+        bexec.vault.Vault.close(move v)
+        if modes.json {
+            let out: std.bytes.Bytes = std.bytes.Bytes.new()
+            out.push_str("{\"secrets\":[")
+            for i in 0u64..names.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_str("{\"name\":")
+                std.json.push_str(mut out, names[i])
+                out.push_byte('}')
+            }
+            out.push_str("],\"vaultPath\":")
+            std.json.push_str(mut out, meta.vault_path)
+            out.push_byte('}')
+            return emit_json_result(modes, out.to_str() ?? "{}", inv.fields)
+        }
+        if names.is_empty() {
+            write_stderr_line("  No secrets stored in vault.")
+            if !modes.stdout_tty { write_stdout_line("Name") }
+            return EXIT_OK
+        }
+        let rows: Vec<Vec<str>> = []
+        for i in 0u64..names.len() { rows.push([names[i].clone()]) }
+        emit_table(modes, ["Name"], rows)
+        return EXIT_OK
+    }
+
+    if action == "set" || action == "rotate" {
+        if inv.positionals.is_empty() {
+            bexec.vault.Vault.close(move v)
+            emit_error(modes, err_usage("missing_name", "Missing secret <name>.", [next_step("bexecutor secrets set --help", ["bexecutor", "secrets", "set", "--help"], "See usage")]))
+            return EXIT_USAGE
+        }
+        let name: str = inv.positionals[0].clone()
+        if !inv.stdin_flag {
+            bexec.vault.Vault.close(move v)
+            emit_error(modes, err_usage(
+                "missing_value",
+                "Pass --stdin to pipe the secret value (secrets are never accepted in argv).",
+                [next_step("printf '%s' \"$$SECRET\" | bexecutor secrets set $name --stdin", ["bexecutor", "secrets", "set", name, "--stdin"], "Pipe secret via stdin")],
+            ))
+            return EXIT_USAGE
+        }
+        if modes.stdin_tty {
+            bexec.vault.Vault.close(move v)
+            emit_error(modes, err_usage("invalid_arguments", "--stdin requires piped input, not an interactive terminal.", []))
+            return EXIT_USAGE
+        }
+        let secret_val: str = match read_stdin_payload() {
+            .Ok(s) => s,
+            .Err(m) => {
+                bexec.vault.Vault.close(move v)
+                emit_error(modes, err_op(EXIT_ERR, "stdin_error", m, "", false, []))
+                return EXIT_ERR
+            },
+        }
+        let set_res: Result<(), bexec.vault.VaultError> = try {
+            v.set_secret(name, secret_val)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        bexec.vault.Vault.close(move v)
+        if set_res is .Err(ve) {
+            emit_error(modes, err_op(EXIT_AUTH, "vault_write_failed", "Failed to store secret '$name'.", "$ve", false, []))
+            return EXIT_AUTH
+        }
+        let verb: str = if action == "rotate" { "rotated" } else { "saved" }
+        if modes.json {
+            return emit_json_result(modes, "{\"secret\":{\"name\":${json_q(name)}},\"outcome\":${json_q(verb)}}", inv.fields)
+        }
+        emit_receipt(modes, if action == "rotate" { "Rotated" } else { "Saved" }, name, [("Reference", "$${secret:$name}")])
+        return EXIT_OK
+    }
+
+    if action == "remove" {
+        if inv.positionals.is_empty() {
+            bexec.vault.Vault.close(move v)
+            emit_error(modes, err_usage("missing_name", "Missing secret <name>.", []))
+            return EXIT_USAGE
+        }
+        let name: str = inv.positionals[0].clone()
+        if require_destructive_consent(modes, "Delete secret '$name' from encrypted vault? This cannot be undone.", "bexecutor secrets remove $name --yes", ["bexecutor", "secrets", "remove", name.clone(), "--yes"]) is .Err(ce) {
+            bexec.vault.Vault.close(move v)
+            emit_error(modes, ce)
+            return ce.exit_code
+        }
+        let rm_res: Result<bool, bexec.vault.VaultError> = try {
+            .Ok(v.remove_secret(name)?)
+        } catch {
+            e => .Err(e),
+        }
+        bexec.vault.Vault.close(move v)
+        match rm_res {
+            .Ok(removed) => {
+                let outcome: str = if removed { "removed" } else { "unchanged" }
+                if modes.json {
+                    return emit_json_result(modes, "{\"secret\":{\"name\":${json_q(name)}},\"outcome\":${json_q(outcome)}}", inv.fields)
+                }
+                emit_receipt(modes, if removed { "Removed" } else { "Unchanged" }, name, [])
+                return EXIT_OK
+            },
+            .Err(ve) => {
+                emit_error(modes, err_op(EXIT_AUTH, "vault_write_failed", "Failed to remove secret '$name'.", "$ve", false, []))
+                return EXIT_AUTH
+            },
+        }
+    }
+
+    bexec.vault.Vault.close(move v)
+    emit_error(modes, err_usage("unknown_command", "Unknown command '$action' for bexecutor secrets.", []))
+    EXIT_USAGE
+}
+
+priv fn cmd_servers(action: str, inv: ParsedInvocation, modes: CliModes, paths: bexec.config.AppPaths, ep: bexec.ipc.EndpointPaths) -> u8
+    needs { std.os.Libc, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Poll, std.sys.TlsRoots, std.sys.Dns }
+{
+    if action == "list" {
+        match send_daemon_control(ep, build_control_req("servers/list", []), false, inv.config_path) {
+            .Ok(raw) => {
+                match unwrap_control_data(raw) {
+                    .Ok(data) => {
+                        if modes.json { return emit_json_result(modes, data, inv.fields) }
+                        // Parse servers array for clean human table
+                        let val: std.json.Value = std.json.Value.parse(data) ?? std.json.Value.Null
+                        let rows: Vec<Vec<str>> = []
+                        if val.get_view("servers") is .Some(sv) {
+                            if sv is .List { items } {
+                                for i in 0u64..items.len() {
+                                    let it: view std.json.Value = items[i]
+                                    let slug: str = match it.get_view("slug") { .Some(.Str { value }) => value.clone(), _ => "" }
+                                    let tr: str = match it.get_view("transport") { .Some(.Str { value }) => value.clone(), _ => "" }
+                                    let st: str = match it.get_view("state") { .Some(.Str { value }) => value.clone(), _ => "" }
+                                    let era: str = match it.get_view("era") { .Some(.Str { value }) => value.clone(), _ => "" }
+                                    let tc: str = match it.get_view("tool_count") { .Some(.Number { value }) => value.text.clone(), _ => "0" }
+                                    rows.push([slug, tr, st, era, tc])
+                                }
+                            }
+                        }
+                        if rows.is_empty() {
+                            write_stderr_line("  No servers configured.")
+                            if !modes.stdout_tty { write_stdout_line("Slug\tTransport\tState\tEra\tTools") }
+                            return EXIT_OK
+                        }
+                        emit_table(modes, ["Slug", "Transport", "State", "Era", "Tools"], rows)
+                        return EXIT_OK
+                    },
+                    .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+                }
+            },
+            .Err(_) => {
+                // Offline fallback: show configured servers from global mcp.json
+                let cfg: bexec.config.ParsedConfig = match load_or_empty_cfg(paths.config_file) {
+                    .Ok(c) => c,
+                    .Err(_) => {
+                        emit_error(modes, err_op(EXIT_ERR, "invalid_config", "Couldn't read ${paths.config_file}.", "", false, []))
+                        return EXIT_ERR
+                    },
+                }
+                if modes.json {
+                    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                    out.push_str("{\"daemonRunning\":false,\"servers\":[")
+                    for i in 0u64..cfg.servers.len() {
+                        if i > 0u64 { out.push_byte(',') }
+                        let s: view bexec.config.ServerConfig = cfg.servers.get_view(i) ?? continue
+                        out.push_str("{\"slug\":")
+                        std.json.push_str(mut out, s.slug)
+                        out.push_str(",\"transport\":")
+                        std.json.push_str(mut out, transport_str(s.transport))
+                        out.push_str(",\"state\":")
+                        std.json.push_str(mut out, if s.disabled { "disabled" } else { "stopped" })
+                        out.push_byte('}')
+                    }
+                    out.push_str("]}")
+                    return emit_json_result(modes, out.to_str() ?? "{}", inv.fields)
+                }
+                if cfg.servers.is_empty() {
+                    write_stderr_line("  No servers in ${paths.config_file}.")
+                    if !modes.stdout_tty { write_stdout_line("Slug\tTransport\tState") }
+                    return EXIT_OK
+                }
+                let rows: Vec<Vec<str>> = []
+                for i in 0u64..cfg.servers.len() {
+                    let s: view bexec.config.ServerConfig = cfg.servers.get_view(i) ?? continue
+                    rows.push([s.slug.clone(), transport_str(s.transport), if s.disabled { "disabled" } else { "stopped" }])
+                }
+                emit_table(modes, ["Slug", "Transport", "State"], rows)
+                return EXIT_OK
+            },
+        }
+    }
+
+    if action == "add" {
+        if inv.positionals.is_empty() {
+            emit_error(modes, err_usage("missing_name", "Missing server <slug>.", [next_step("bexecutor servers add --help", ["bexecutor", "servers", "add", "--help"], "See usage")]))
+            return EXIT_USAGE
+        }
+        let slug: str = inv.positionals[0].clone()
+        if !bexec.proto.is_valid_slug(slug) {
+            emit_error(modes, err_usage("invalid_arguments", "Invalid server slug '$slug'. Slugs use lowercase letters, digits, and hyphens (1-16 chars, no '__').", []))
+            return EXIT_USAGE
+        }
+        let is_stdio: bool = inv.cmd_opt.is_some()
+        let is_remote: bool = inv.url_opt.is_some()
+        if is_stdio == is_remote {
+            emit_error(modes, err_usage("invalid_arguments", "Specify exactly one of --command <PATH> or --url <URL>.", [next_step("bexecutor servers add --help", ["bexecutor", "servers", "add", "--help"], "See examples")]))
+            return EXIT_USAGE
+        }
+        let tr: bexec.config.TransportKind = if is_stdio {
+            .Stdio
+        } else if inv.type_opt == .Some("sse") {
+            .Sse
+        } else {
+            .Http
+        }
+        let env_pairs: Vec<(str, str)> = []
+        for i in 0u64..inv.env_opts.len() {
+            let item: str = inv.env_opts[i].clone()
+            if (try item.find("=")) is .Ok(p) {
+                let k: str = item[0u64..p].clone()
+                let v: str = item[(p + 1u64)..].clone()
+                env_pairs.push((k, v))
+            } else {
+                emit_error(modes, err_usage("invalid_arguments", "Invalid --env '$item'. Expected KEY=VALUE.", []))
+                return EXIT_USAGE
+            }
+        }
+        let hdr_pairs: Vec<(str, str)> = []
+        for i in 0u64..inv.header_opts.len() {
+            let item: str = inv.header_opts[i].clone()
+            if (try item.find(":")) is .Ok(p) {
+                let k: str = item[0u64..p].clone().trim()
+                let v: str = item[(p + 1u64)..].clone().trim()
+                hdr_pairs.push((k, v))
+            } else {
+                emit_error(modes, err_usage("invalid_arguments", "Invalid --header '$item'. Expected KEY:VALUE.", []))
+                return EXIT_USAGE
+            }
+        }
+        let cfg: bexec.config.ParsedConfig = match load_or_empty_cfg(paths.config_file) {
+            .Ok(c) => c,
+            .Err(_) => {
+                emit_error(modes, err_op(EXIT_ERR, "invalid_config", "Couldn't parse existing ${paths.config_file}.", "", false, []))
+                return EXIT_ERR
+            },
+        }
+        let replaced: bool = false
+        let next_servers: Vec<bexec.config.ServerConfig> = []
+        for i in 0u64..cfg.servers.len() {
+            if cfg.servers[i].slug == slug {
+                if !modes.force {
+                    emit_error(modes, err_op(EXIT_ERR, "conflict", "Server '$slug' already exists in ${paths.config_file}.", "", false, [
+                        next_step("bexecutor servers add $slug --force ...", ["bexecutor", "servers", "add", slug, "--force"], "Pass --force to replace it"),
+                    ]))
+                    return EXIT_ERR
+                }
+                replaced = true
+            } else {
+                next_servers.push(cfg.servers[i].clone())
+            }
+        }
+        let new_srv: bexec.config.ServerConfig = bexec.config.ServerConfig {
+            slug: slug.clone(),
+            transport: tr,
+            command: inv.cmd_opt.clone() ?? "",
+            args: inv.passthrough.clone(),
+            cwd: inv.cwd_opt.clone() ?? "",
+            env: env_pairs,
+            url: inv.url_opt.clone() ?? "",
+            headers: hdr_pairs,
+            oauth: .None,
+            disabled: false,
+            timeout_ms: cfg.defaults.tool_timeout_ms,
+            startup_timeout_ms: cfg.defaults.startup_timeout_ms,
+            protocol: .Auto,
+            allow_http: inv.allow_http,
+            allow_private_ips: inv.allow_private_ips,
+            pin_schemas: false,
+            enabled_tools: [],
+            disabled_tools: [],
+        }
+        next_servers.push(new_srv)
+        let updated: bexec.config.ParsedConfig = bexec.config.ParsedConfig {
+            defaults: cfg.defaults,
+            servers: next_servers,
+            warnings: [],
+            raw_sha256_hex: "",
+        }
+        let save_add_res: Result<(), std.sys.IoError> = try { bexec.config.save_config_file(paths.config_file, updated)?; .Ok(()) } catch { e => .Err(e) }
+        if save_add_res is .Err(ioe) {
+            emit_error(modes, err_op(EXIT_ERR, "config_write_failed", "Failed to save ${paths.config_file}.", "$ioe", false, []))
+            return EXIT_ERR
+        }
+        // Best-effort hot reload if daemon is running
+        let _ = send_daemon_control(ep, build_control_req("reload", []), false, inv.config_path)
+        let outcome: str = if replaced { "updated" } else { "added" }
+        if modes.json {
+            return emit_json_result(modes, "{\"server\":{\"slug\":${json_q(slug)},\"transport\":${json_q(transport_str(tr))}},\"outcome\":${json_q(outcome)}}", inv.fields)
+        }
+        emit_receipt(modes, if replaced { "Replaced" } else { "Added" }, slug, [("Config", paths.config_file.clone())])
+        return EXIT_OK
+    }
+
+    if action == "remove" {
+        if inv.positionals.is_empty() {
+            emit_error(modes, err_usage("missing_name", "Missing server <slug>.", []))
+            return EXIT_USAGE
+        }
+        let slug: str = inv.positionals[0].clone()
+        if modes.dry_run {
+            if modes.json {
+                return emit_json_result(modes, "{\"server\":{\"slug\":${json_q(slug)}},\"outcome\":\"planned\"}", inv.fields)
+            }
+            emit_receipt(modes, "Planned", "remove $slug", [])
+            return EXIT_OK
+        }
+        if require_destructive_consent(modes, "Remove server '$slug' from ${paths.config_file}?", "bexecutor servers remove $slug --yes", ["bexecutor", "servers", "remove", slug.clone(), "--yes"]) is .Err(ce) {
+            emit_error(modes, ce)
+            return ce.exit_code
+        }
+        let cfg: bexec.config.ParsedConfig = match load_or_empty_cfg(paths.config_file) {
+            .Ok(c) => c,
+            .Err(_) => {
+                emit_error(modes, err_op(EXIT_ERR, "invalid_config", "Couldn't parse ${paths.config_file}.", "", false, []))
+                return EXIT_ERR
+            },
+        }
+        let found: bool = false
+        let next_servers: Vec<bexec.config.ServerConfig> = []
+        for i in 0u64..cfg.servers.len() {
+            if cfg.servers[i].slug == slug { found = true }
+            else { next_servers.push(cfg.servers[i].clone()) }
+        }
+        if !found {
+            emit_error(modes, err_op(EXIT_ERR, "not_found", "Couldn't find server '$slug' in ${paths.config_file}.", "", false, []))
+            return EXIT_ERR
+        }
+        let updated: bexec.config.ParsedConfig = bexec.config.ParsedConfig { defaults: cfg.defaults, servers: next_servers, warnings: [], raw_sha256_hex: "" }
+        let save_rm_res: Result<(), std.sys.IoError> = try { bexec.config.save_config_file(paths.config_file, updated)?; .Ok(()) } catch { e => .Err(e) }
+        if save_rm_res is .Err(ioe) {
+            emit_error(modes, err_op(EXIT_ERR, "config_write_failed", "Failed to save ${paths.config_file}.", "$ioe", false, []))
+            return EXIT_ERR
+        }
+        let _ = send_daemon_control(ep, build_control_req("reload", []), false, inv.config_path)
+        if modes.json {
+            return emit_json_result(modes, "{\"server\":{\"slug\":${json_q(slug)}},\"outcome\":\"removed\"}", inv.fields)
+        }
+        emit_receipt(modes, "Removed", slug, [("Config", paths.config_file.clone())])
+        return EXIT_OK
+    }
+
+    if action == "login" {
+        if inv.positionals.is_empty() {
+            emit_error(modes, err_usage("missing_name", "Missing server <slug>.", []))
+            return EXIT_USAGE
+        }
+        let slug: str = inv.positionals[0].clone()
+        let cfg: bexec.config.ParsedConfig = match load_or_empty_cfg(paths.config_file) {
+            .Ok(c) => c,
+            .Err(_) => { emit_error(modes, err_op(EXIT_ERR, "invalid_config", "Couldn't parse ${paths.config_file}.", "", false, [])); return EXIT_ERR },
+        }
+        let target_opt: Option<bexec.config.ServerConfig> = .None
+        for i in 0u64..cfg.servers.len() {
+            if cfg.servers[i].slug == slug { target_opt = .Some(cfg.servers[i].clone()); break }
+        }
+        let srv: bexec.config.ServerConfig = match target_opt {
+            .Some(s) => s,
+            .None => { emit_error(modes, err_op(EXIT_ERR, "not_found", "Couldn't find server '$slug'.", "", false, [])); return EXIT_ERR },
+        }
+        if srv.transport is .Stdio {
+            emit_error(modes, err_usage("invalid_arguments", "Server '$slug' uses STDIO transport. Configure credentials via `bexecutor secrets set`.", []))
+            return EXIT_USAGE
+        }
+        let v: bexec.vault.Vault = match try bexec.vault.Vault.open(paths.state_dir) {
+            .Ok(vault) => vault,
+            .Err(ve) => { emit_error(modes, err_op(EXIT_AUTH, "vault_error", "Couldn't open vault.", "$ve", false, [])); return EXIT_AUTH },
+        }
+        let oauth_opts: Option<bexec.http.OAuthClientOptions> = match srv.oauth {
+            .Some(o) => .Some(bexec.http.OAuthClientOptions {
+                client_id: o.client_id.clone(),
+                client_secret: o.client_secret.clone(),
+                scopes: o.scopes.clone(),
+                redirect_host: o.redirect_host.clone(),
+                callback_port: if inv.port > 0u16 { inv.port } else { o.callback_port },
+                auth_server_metadata_url: o.auth_server_metadata_url.clone(),
+            }),
+            .None => .None,
+        }
+        let redir_host: str = match srv.oauth {
+            .Some(o) => if !o.redirect_host.is_empty() { o.redirect_host.clone() } else { "127.0.0.1" },
+            .None => "127.0.0.1",
+        }
+        let open_br: bool = modes.interactive && !inv.no_open
+        let login_res: Result<bexec.vault.OAuthGrant, std.sys.IoError> = try {
+            .Ok(bexec.http.run_interactive_login(slug, srv.url, oauth_opts, mut v, redir_host, inv.port, open_br, srv.allow_http, srv.allow_private_ips)?)
+        } catch {
+            e => .Err(e),
+        }
+        bexec.vault.Vault.close(move v)
+        match login_res {
+            .Ok(grant) => {
+                let _ = send_daemon_control(ep, build_control_req("servers/restart", [("server", json_q(slug))]), false, inv.config_path)
+                if modes.json {
+                    return emit_json_result(modes, "{\"server\":{\"slug\":${json_q(slug)},\"issuer\":${json_q(grant.issuer)}},\"outcome\":\"authenticated\"}", inv.fields)
+                }
+                emit_receipt(modes, "Authenticated", slug, [("Issuer", grant.issuer)])
+                return EXIT_OK
+            },
+            .Err(ioe) => {
+                emit_error(modes, err_op(EXIT_AUTH, "oauth_failed", "OAuth login failed for '$slug'.", "$ioe", false, []))
+                return EXIT_AUTH
+            },
+        }
+    }
+
+    if action == "logout" {
+        if inv.positionals.is_empty() {
+            emit_error(modes, err_usage("missing_name", "Missing server <slug>.", []))
+            return EXIT_USAGE
+        }
+        let slug: str = inv.positionals[0].clone()
+        if require_destructive_consent(modes, "Remove stored OAuth tokens for '$slug'?", "bexecutor servers logout $slug --yes", ["bexecutor", "servers", "logout", slug.clone(), "--yes"]) is .Err(ce) {
+            emit_error(modes, ce)
+            return ce.exit_code
+        }
+        let v: bexec.vault.Vault = match try bexec.vault.Vault.open(paths.state_dir) {
+            .Ok(vault) => vault,
+            .Err(ve) => { emit_error(modes, err_op(EXIT_AUTH, "vault_error", "Couldn't open vault.", "$ve", false, [])); return EXIT_AUTH },
+        }
+        let rm_res: Result<bool, bexec.vault.VaultError> = try { .Ok(v.remove_oauth_grants(slug)?) } catch { e => .Err(e) }
+        bexec.vault.Vault.close(move v)
+        match rm_res {
+            .Ok(removed) => {
+                let outcome: str = if removed { "revoked" } else { "unchanged" }
+                if modes.json {
+                    return emit_json_result(modes, "{\"server\":{\"slug\":${json_q(slug)}},\"outcome\":${json_q(outcome)}}", inv.fields)
+                }
+                emit_receipt(modes, if removed { "Logged out" } else { "Unchanged" }, slug, [])
+                return EXIT_OK
+            },
+            .Err(ve) => { emit_error(modes, err_op(EXIT_AUTH, "vault_error", "Failed to clear tokens.", "$ve", false, [])); return EXIT_AUTH },
+        }
+    }
+
+    if action == "inspect" || action == "enable" || action == "disable" || action == "restart" || action == "approve" {
+        if inv.positionals.is_empty() {
+            emit_error(modes, err_usage("missing_name", "Missing server <slug>.", []))
+            return EXIT_USAGE
+        }
+        let slug: str = inv.positionals[0].clone()
+        let rpc_action: str = "servers/$action"
+        let raw: str = match send_daemon_control(ep, build_control_req(rpc_action, [("server", json_q(slug))]), true, inv.config_path) {
+            .Ok(r) => r,
+            .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+        }
+        match unwrap_control_data(raw) {
+            .Ok(data) => {
+                if modes.json { return emit_json_result(modes, data, inv.fields) }
+                if action == "inspect" {
+                    let pretty: str = std.json.format_pretty(data) ?? data
+                    write_stdout_line(pretty)
+                } else {
+                    emit_receipt(modes, "Updated", "$slug ($action)", [])
+                }
+                return EXIT_OK
+            },
+            .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+        }
+    }
+
+    emit_error(modes, err_usage("unknown_command", "Unknown command '$action' for bexecutor servers.", [next_step("bexecutor servers --help", ["bexecutor", "servers", "--help"], "See servers commands")]))
+    EXIT_USAGE
+}
+
+priv fn cmd_daemon(action: str, inv: ParsedInvocation, modes: CliModes, ep: bexec.ipc.EndpointPaths) -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Poll, std.sys.Signals, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+{
+    if action == "start" {
+        if inv.foreground {
+            return bexec.daemon.run_daemon(inv.runtime_dir, inv.config_path, true)
+        }
+        match try bexec.ipc.ensure_daemon_and_connect(ep, inv.config_path, bexec.daemon.BUILD_ID) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                let pid: u32 = bexec.ipc.read_daemon_pid(ep) ?? 0u32
+                if modes.json {
+                    return emit_json_result(modes, "{\"daemon\":{\"pid\":$pid,\"socket\":${json_q(ep.socket_path)}},\"outcome\":\"started\"}", inv.fields)
+                }
+                emit_receipt(modes, "Started", "bexecutor daemon (PID $pid)", [("Socket", ep.socket_path.clone())])
+                return EXIT_OK
+            },
+            .Err(ioe) => {
+                emit_error(modes, err_op(EXIT_ERR, "daemon_start_failed", "Failed to start bexecutor daemon.", "$ioe", false, []))
+                return EXIT_ERR
+            },
+        }
+    }
+
+    if action == "stop" {
+        let req: str = build_control_req("stop", [("force", if modes.force { "true" } else { "false" })])
+        match send_daemon_control(ep, req, false, inv.config_path) {
+            .Ok(raw) => {
+                match unwrap_control_data(raw) {
+                    .Ok(data) => {
+                        if modes.json { return emit_json_result(modes, data, inv.fields) }
+                        emit_receipt(modes, "Stopped", "bexecutor daemon", [])
+                        return EXIT_OK
+                    },
+                    .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+                }
+            },
+            .Err(_) => {
+                if modes.json {
+                    return emit_json_result(modes, "{\"outcome\":\"unchanged\",\"running\":false}", inv.fields)
+                }
+                emit_receipt(modes, "Unchanged", "daemon was not running", [])
+                return EXIT_OK
+            },
+        }
+    }
+
+    if action == "restart" {
+        let _ = send_daemon_control(ep, build_control_req("stop", []), false, inv.config_path)
+        std.sys.Clock.sleep(std.time.millis(250i64))
+        match try bexec.ipc.ensure_daemon_and_connect(ep, inv.config_path, bexec.daemon.BUILD_ID) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                let pid: u32 = bexec.ipc.read_daemon_pid(ep) ?? 0u32
+                if modes.json {
+                    return emit_json_result(modes, "{\"daemon\":{\"pid\":$pid,\"socket\":${json_q(ep.socket_path)}},\"outcome\":\"restarted\"}", inv.fields)
+                }
+                emit_receipt(modes, "Restarted", "bexecutor daemon (PID $pid)", [("Socket", ep.socket_path.clone())])
+                return EXIT_OK
+            },
+            .Err(ioe) => {
+                emit_error(modes, err_op(EXIT_ERR, "daemon_restart_failed", "Failed to restart daemon.", "$ioe", false, []))
+                return EXIT_ERR
+            },
+        }
+    }
+
+    if action == "status" {
+        match send_daemon_control(ep, build_control_req("status", []), false, inv.config_path) {
+            .Ok(raw) => {
+                match unwrap_control_data(raw) {
+                    .Ok(data) => {
+                        if modes.json { return emit_json_result(modes, "{\"daemon\":$data,\"running\":true}", inv.fields) }
+                        let pretty: str = std.json.format_pretty(data) ?? data
+                        write_stdout_line(pretty)
+                        return EXIT_OK
+                    },
+                    .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+                }
+            },
+            .Err(_) => {
+                if modes.json {
+                    return emit_json_result(modes, "{\"running\":false,\"socket\":${json_q(ep.socket_path)}}", inv.fields)
+                }
+                write_stdout_line("Daemon is not running.")
+                return EXIT_OK
+            },
+        }
+    }
+
+    if action == "reload" {
+        let raw: str = match send_daemon_control(ep, build_control_req("reload", []), false, inv.config_path) {
+            .Ok(r) => r,
+            .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+        }
+        match unwrap_control_data(raw) {
+            .Ok(data) => {
+                if modes.json { return emit_json_result(modes, data, inv.fields) }
+                emit_receipt(modes, "Reloaded", "mcp.json", [])
+                return EXIT_OK
+            },
+            .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+        }
+    }
+
+    emit_error(modes, err_usage("unknown_command", "Unknown command '$action' for bexecutor daemon.", [next_step("bexecutor daemon --help", ["bexecutor", "daemon", "--help"], "See daemon commands")]))
+    EXIT_USAGE
+}
+
+/// Top-level CLI entry point (`argv` = `std.os.args()`).
+pub fn run_cli(argv: Vec<str>) -> u8
+    needs { std.os.Libc, std.sys.ProcSys, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Random, std.sys.Poll, std.sys.Signals, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+{
+    let inv: ParsedInvocation = match parse_argv(argv) {
+        .Ok(v) => v,
+        .Err(ce) => {
+            let modes: CliModes = resolve_modes(ModeFlags {})
+            emit_error(modes, ce)
+            return ce.exit_code
+        },
+    }
+
+    // Internal detached daemon launch
+    if inv.is_internal_daemon {
+        return bexec.daemon.run_daemon(inv.runtime_dir, inv.config_path, true)
+    }
+
+    // Fast-path agent STDIO shim (never touch TTY/help/colors!)
+    if inv.path.len() == 1u64 && inv.path[0] == "serve" && !inv.want_help && !inv.want_version {
+        return bexec.daemon.run_serve_shim(inv.runtime_dir, inv.config_path)
+    }
+
+    let modes: CliModes = resolve_modes(inv.flags)
+
+    // --help wins over --version and works offline without config/network
+    if inv.want_help || (inv.path.len() == 1u64 && inv.path[0] == "help") {
+        // `bexecutor help search <query>`
+        if inv.path.len() == 1u64 && inv.path[0] == "help" && inv.positionals.len() >= 1u64 && inv.positionals[0] == "search" {
+            let q: str = if inv.positionals.len() >= 2u64 { inv.positionals[1].clone() } else { "" }
+            let hits: Vec<CmdMeta> = search_commands(q)
+            if modes.json {
+                let out: std.bytes.Bytes = std.bytes.Bytes.new()
+                out.push_str("{\"commands\":[")
+                for i in 0u64..hits.len() {
+                    if i > 0u64 { out.push_byte(',') }
+                    out.push_str("{\"path\":")
+                    std.json.push_str(mut out, hits[i].path)
+                    out.push_str(",\"summary\":")
+                    std.json.push_str(mut out, hits[i].summary)
+                    out.push_byte('}')
+                }
+                out.push_str("]}")
+                return emit_json_result(modes, out.to_str() ?? "{}", inv.fields)
+            }
+            if hits.is_empty() {
+                write_stdout_line("No commands match \"$q\".")
+                return EXIT_OK
+            }
+            let rows: Vec<Vec<str>> = []
+            for i in 0u64..hits.len() { rows.push([hits[i].path.clone(), hits[i].summary.clone()]) }
+            emit_table(modes, ["Command", "Summary"], rows)
+            return EXIT_OK
+        }
+
+        let target_path: str = if inv.path.len() == 1u64 && inv.path[0] == "help" {
+            if inv.positionals.is_empty() { "" } else { std.text.join(inv.positionals, " ") }
+        } else {
+            std.text.join(inv.path, " ")
+        }
+        let target_meta: Option<CmdMeta> = if target_path.is_empty() { .None } else { find_command_meta(target_path) }
+        if modes.json {
+            return emit_json_result(modes, render_help_json(target_meta, inv.all_flag), inv.fields)
+        }
+        match target_meta {
+            .Some(m) => write_stdout_line(render_command_help(m, modes.stdout_color)),
+            .None => write_stdout_line(render_root_help(modes.stdout_color)),
+        }
+        return EXIT_OK
+    }
+
+    if inv.want_version {
+        if modes.json {
+            return emit_json_result(modes, "{\"version\":${json_q(CLI_VERSION)}}", inv.fields)
+        }
+        write_stdout_line(CLI_VERSION)
+        return EXIT_OK
+    }
+
+    if inv.path.is_empty() {
+        if modes.json {
+            return emit_json_result(modes, render_help_json(.None, false), inv.fields)
+        }
+        write_stdout_line(render_root_help(modes.stdout_color))
+        return EXIT_OK
+    }
+
+    let paths: bexec.config.AppPaths = bexec.config.resolve_paths(inv.config_path)
+    let ep: bexec.ipc.EndpointPaths = resolve_ep(inv)
+    let top: str = inv.path[0].clone()
+
+    // Group invoked without an action -> show group help & exit 0
+    if inv.path.len() == 1u64 {
+        if find_command_meta(top) is .Some(gm) && gm.is_group {
+            if modes.json { return emit_json_result(modes, render_help_json(.Some(gm), false), inv.fields) }
+            write_stdout_line(render_command_help(gm, modes.stdout_color))
+            return EXIT_OK
+        }
+    }
+
+    if top == "completions" {
+        let sh_name: str = if inv.positionals.is_empty() { "" } else { inv.positionals[0].clone() }
+        match render_completions(sh_name) {
+            .Some(script) => { write_stdout_line(script); return EXIT_OK },
+            .None => {
+                emit_error(modes, err_usage("invalid_arguments", "Unsupported shell '$sh_name'. Expected bash, zsh, or fish.", []))
+                return EXIT_USAGE
+            },
+        }
+    }
+
+    if top == "setup" { return cmd_setup(inv, modes, paths) }
+    if top == "doctor" { return cmd_doctor(inv, modes, paths, ep) }
+    if top == "daemon" { return cmd_daemon(inv.path[1], inv, modes, ep) }
+    if top == "config" { return cmd_config(inv.path[1], inv, modes, paths) }
+    if top == "secrets" { return cmd_secrets(inv.path[1], inv, modes, paths) }
+    if top == "servers" { return cmd_servers(inv.path[1], inv, modes, paths, ep) }
+
+    if top == "auth" && inv.path.len() >= 2u64 && inv.path[1] == "unlock" {
+        if !inv.password_stdin {
+            emit_error(modes, err_usage("missing_value", "Pass --password-stdin to provide the vault passphrase.", []))
+            return EXIT_USAGE
+        }
+        let pass: str = match read_stdin_payload() {
+            .Ok(s) => s,
+            .Err(m) => { emit_error(modes, err_op(EXIT_ERR, "stdin_error", m, "", false, [])); return EXIT_ERR },
+        }
+        match try bexec.vault.Vault.open_with_passphrase(paths.state_dir, pass) {
+            .Ok(v) => {
+                bexec.vault.Vault.close(move v)
+                if modes.json { return emit_json_result(modes, "{\"outcome\":\"unlocked\"}", inv.fields) }
+                emit_receipt(modes, "Unlocked", "encrypted vault", [])
+                return EXIT_OK
+            },
+            .Err(ve) => {
+                emit_error(modes, err_op(EXIT_AUTH, "unlock_failed", "Failed to unlock vault.", "$ve", false, []))
+                return EXIT_AUTH
+            },
+        }
+    }
+
+    if top == "logs" {
+        if inv.follow && modes.in_ci && inv.timeout_ms.is_none() {
+            emit_error(modes, err_action_required("missing_timeout", "Can't run --follow in CI without --timeout.", false, "{}", [
+                next_step("bexecutor logs --follow --timeout 30000", ["bexecutor", "logs", "--follow", "--timeout", "30000"], "Pass --timeout in CI"),
+            ]))
+            return EXIT_USAGE
+        }
+        let lim: u64 = inv.limit ?? 50u64
+        let extras: Vec<(str, str)> = [("limit", "$lim")]
+        if !inv.positionals.is_empty() {
+            extras.push(("server", json_q(inv.positionals[0])))
+        } else if inv.server_filter is .Some(sf) {
+            extras.push(("server", json_q(sf)))
+        }
+        let raw: str = match send_daemon_control(ep, build_control_req("logs", extras), false, inv.config_path) {
+            .Ok(r) => r,
+            .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+        }
+        match unwrap_control_data(raw) {
+            .Ok(data) => {
+                if modes.json { return emit_json_result(modes, data, inv.fields) }
+                let pretty: str = std.json.format_pretty(data) ?? data
+                write_stdout_line(pretty)
+                return EXIT_OK
+            },
+            .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+        }
+    }
+
+    if top == "tools" || top == "resources" || top == "prompts" || top == "skills" {
+        let act: str = inv.path[1].clone()
+        if act == "list" {
+            let extras: Vec<(str, str)> = []
+            if inv.server_filter is .Some(sf) { extras.push(("server", json_q(sf))) }
+            let raw: str = match send_daemon_control(ep, build_control_req("$top/list", extras), true, inv.config_path) {
+                .Ok(r) => r,
+                .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+            }
+            match unwrap_control_data(raw) {
+                .Ok(data) => {
+                    if modes.json { return emit_json_result(modes, data, inv.fields) }
+                    let pretty: str = std.json.format_pretty(data) ?? data
+                    write_stdout_line(pretty)
+                    return EXIT_OK
+                },
+                .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+            }
+        }
+        if top == "tools" && (act == "call" || act == "inspect") {
+            if inv.positionals.is_empty() {
+                emit_error(modes, err_usage("missing_name", "Missing tool <name>.", []))
+                return EXIT_USAGE
+            }
+            let tname: str = inv.positionals[0].clone()
+            if act == "inspect" {
+                let raw: str = match send_daemon_control(ep, build_control_req("tools/list", []), true, inv.config_path) {
+                    .Ok(r) => r,
+                    .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+                }
+                match unwrap_control_data(raw) {
+                    .Ok(data) => {
+                        let val: std.json.Value = std.json.Value.parse(data) ?? std.json.Value.Null
+                        if val.get_view("tools") is .Some(.List { items }) {
+                            for i in 0u64..items.len() {
+                                let it: view std.json.Value = items[i]
+                                if it.get_view("public_name") is .Some(.Str { value }) && value == tname {
+                                    let doc: str = "{\"tool\":${std.json.Value.encode(it.to_owned())}}"
+                                    if modes.json { return emit_json_result(modes, doc, inv.fields) }
+                                    write_stdout_line(std.json.format_pretty(doc) ?? doc)
+                                    return EXIT_OK
+                                }
+                            }
+                        }
+                        emit_error(modes, err_op(EXIT_ERR, "not_found", "Couldn't find tool '$tname'.", "", false, []))
+                        return EXIT_ERR
+                    },
+                    .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+                }
+            }
+            let args_j: str = match read_json_input(inv.args_json, inv.file_path, "{}") {
+                .Ok(s) => s,
+                .Err(m) => { emit_error(modes, err_usage("invalid_arguments", m, [])); return EXIT_USAGE },
+            }
+            let raw: str = match send_daemon_control(ep, build_control_req("tools/call", [("name", json_q(tname)), ("params", args_j)]), true, inv.config_path) {
+                .Ok(r) => r,
+                .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+            }
+            match unwrap_control_data(raw) {
+                .Ok(data) => {
+                    let is_err: bool = match (try std.json.Value.parse(data)) {
+                        .Ok(v) => match v.get_view("is_error") { .Some(.Bool { value }) => value, _ => false },
+                        .Err(_) => false,
+                    }
+                    if modes.json {
+                        let _ = emit_json_result(modes, data, inv.fields)
+                    } else {
+                        write_stdout_line(std.json.format_pretty(data) ?? data)
+                    }
+                    return if is_err { EXIT_MCP } else { EXIT_OK }
+                },
+                .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+            }
+        }
+        if (top == "resources" && act == "read") || (top == "skills" && act == "read") {
+            if inv.positionals.is_empty() {
+                emit_error(modes, err_usage("missing_name", "Missing <uri>.", []))
+                return EXIT_USAGE
+            }
+            let uri: str = inv.positionals[0].clone()
+            let rpc_act: str = if top == "skills" { "skills/get" } else { "resources/read" }
+            let raw: str = match send_daemon_control(ep, build_control_req(rpc_act, [("uri", json_q(uri))]), true, inv.config_path) {
+                .Ok(r) => r,
+                .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+            }
+            match unwrap_control_data(raw) {
+                .Ok(data) => {
+                    if modes.json { return emit_json_result(modes, data, inv.fields) }
+                    write_stdout_line(std.json.format_pretty(data) ?? data)
+                    return EXIT_OK
+                },
+                .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+            }
+        }
+        if top == "prompts" && act == "get" {
+            if inv.positionals.is_empty() {
+                emit_error(modes, err_usage("missing_name", "Missing prompt <name>.", []))
+                return EXIT_USAGE
+            }
+            let pname: str = inv.positionals[0].clone()
+            let args_j: str = match read_json_input(inv.args_json, inv.file_path, "{}") {
+                .Ok(s) => s,
+                .Err(m) => { emit_error(modes, err_usage("invalid_arguments", m, [])); return EXIT_USAGE },
+            }
+            let raw: str = match send_daemon_control(ep, build_control_req("prompts/get", [("name", json_q(pname)), ("params", args_j)]), true, inv.config_path) {
+                .Ok(r) => r,
+                .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+            }
+            match unwrap_control_data(raw) {
+                .Ok(data) => {
+                    if modes.json { return emit_json_result(modes, data, inv.fields) }
+                    write_stdout_line(std.json.format_pretty(data) ?? data)
+                    return EXIT_OK
+                },
+                .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+            }
+        }
+    }
+
+    if top == "rpc" {
+        if inv.positionals.is_empty() {
+            emit_error(modes, err_usage("missing_name", "Missing MCP <method>.", []))
+            return EXIT_USAGE
+        }
+        let meth: str = inv.positionals[0].clone()
+        let p_j: str = match read_json_input(inv.params_json, inv.file_path, "{}") {
+            .Ok(s) => s,
+            .Err(m) => { emit_error(modes, err_usage("invalid_arguments", m, [])); return EXIT_USAGE },
+        }
+        let raw: str = match send_daemon_control(ep, build_control_req("rpc", [("method", json_q(meth)), ("params", p_j)]), true, inv.config_path) {
+            .Ok(r) => r,
+            .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+        }
+        match unwrap_control_data(raw) {
+            .Ok(data) => {
+                if modes.json { return emit_json_result(modes, data, inv.fields) }
+                write_stdout_line(std.json.format_pretty(data) ?? data)
+                return EXIT_OK
+            },
+            .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+        }
+    }
+
+    emit_error(modes, err_usage(
+        "unknown_command",
+        "Unknown command '${std.text.join(inv.path, " ")}'.",
+        [next_step("bexecutor --help", ["bexecutor", "--help"], "See all available commands")],
+    ))
+    EXIT_USAGE
+}

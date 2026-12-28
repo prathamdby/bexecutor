@@ -1,0 +1,181 @@
+// Protocol versions, eras, MCP wire metadata, catalog records, and error codes.
+namespace bexec.proto
+
+pub const VERSION: str = "0.1.0"
+
+/// Supported MCP protocol revisions from oldest to newest.
+@derive(Copy, Eq, Show)
+pub enum ProtoVersion {
+    V2024_11_05
+    V2025_03_26
+    V2025_06_18
+    V2025_11_25
+    V2026_07_28
+}
+
+/// Lifecycle era of a protocol revision.
+@derive(Copy, Eq, Show)
+pub enum Era {
+    Legacy
+    Modern
+}
+
+priv const VERSION_TABLE: [(ProtoVersion, str, Era); 5] = [
+    (.V2024_11_05, "2024-11-05", .Legacy),
+    (.V2025_03_26, "2025-03-26", .Legacy),
+    (.V2025_06_18, "2025-06-18", .Legacy),
+    (.V2025_11_25, "2025-11-25", .Legacy),
+    (.V2026_07_28, "2026-07-28", .Modern),
+]
+
+/// JSON array of supported protocol revisions ordered newest to oldest.
+pub const SUPPORTED_VERSIONS_JSON: str = "[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\",\"2024-11-05\"]"
+
+/// Returns the wire date string for `v`.
+pub fn ProtoVersion.to_str(v: ProtoVersion) -> str {
+    for i in 0..VERSION_TABLE.len() {
+        let (ver, name, _era) = VERSION_TABLE[i]
+        if ver == v {
+            return name.clone()
+        }
+    }
+    "2026-07-28"
+}
+
+/// Parses a wire date string into a supported `ProtoVersion`, or `.None` when unknown.
+pub fn ProtoVersion.parse(s: str) -> Option<ProtoVersion> {
+    for i in 0..VERSION_TABLE.len() {
+        let (ver, name, _era) = VERSION_TABLE[i]
+        if name == s {
+            return .Some(ver)
+        }
+    }
+    .None
+}
+
+/// Returns the lifecycle era of `v`.
+pub fn ProtoVersion.era(v: ProtoVersion) -> Era {
+    for i in 0..VERSION_TABLE.len() {
+        let (ver, _name, era) = VERSION_TABLE[i]
+        if ver == v {
+            return era
+        }
+    }
+    .Modern
+}
+
+/// Returns the newest supported protocol revision (`2026-07-28`).
+pub fn ProtoVersion.latest() -> ProtoVersion {
+    .V2026_07_28
+}
+
+/// Returns the newest legacy (handshake-era) protocol revision (`2025-11-25`).
+pub fn ProtoVersion.latest_legacy() -> ProtoVersion {
+    .V2025_11_25
+}
+
+/// Returns the wire era label.
+pub fn Era.to_str(e: Era) -> str {
+    match e {
+        .Legacy => "legacy",
+        .Modern => "modern",
+    }
+}
+
+/// JSON-RPC 2.0 standard error codes used across MCP.
+pub const ERR_PARSE_ERROR: i64 = -32700
+pub const ERR_INVALID_REQUEST: i64 = -32600
+pub const ERR_METHOD_NOT_FOUND: i64 = -32601
+pub const ERR_INVALID_PARAMS: i64 = -32602
+pub const ERR_INTERNAL_ERROR: i64 = -32603
+
+/// MCP protocol-specific error codes.
+pub const ERR_RESOURCE_NOT_FOUND: i64 = -32002
+pub const ERR_HEADER_MISMATCH: i64 = -32020
+pub const ERR_MISSING_REQUIRED_CLIENT_CAPABILITY: i64 = -32021
+pub const ERR_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022
+
+/// Reserved `_meta` keys defined by MCP 2026-07-28 and earlier revisions.
+pub const META_KEY_PROTOCOL_VERSION: str = "io.modelcontextprotocol/protocolVersion"
+pub const META_KEY_CLIENT_INFO: str = "io.modelcontextprotocol/clientInfo"
+pub const META_KEY_CLIENT_CAPABILITIES: str = "io.modelcontextprotocol/clientCapabilities"
+pub const META_KEY_SERVER_INFO: str = "io.modelcontextprotocol/serverInfo"
+pub const META_KEY_SUBSCRIPTION_ID: str = "io.modelcontextprotocol/subscriptionId"
+
+/// Official extension identifiers.
+pub const SKILLS_EXTENSION_ID: str = "io.modelcontextprotocol/skills"
+pub const TASKS_EXTENSION_ID: str = "io.modelcontextprotocol/tasks"
+
+/// Metadata extracted from an upstream tool definition.
+@derive(Eq, Show)
+pub struct ToolMeta {
+    pub name: str
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub input_schema_json: str = "{}"
+    pub output_schema_json: Option<str> = .None
+    pub raw_json: str = ""
+}
+
+/// Metadata extracted from an upstream resource definition.
+@derive(Eq, Show)
+pub struct ResourceMeta {
+    pub uri: str
+    pub name: str
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub mime_type: Option<str> = .None
+    pub size: Option<u64> = .None
+    pub raw_json: str = ""
+}
+
+/// Metadata extracted from an upstream resource template definition.
+@derive(Eq, Show)
+pub struct TemplateMeta {
+    pub uri_template: str
+    pub name: str
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub mime_type: Option<str> = .None
+    pub raw_json: str = ""
+}
+
+/// Metadata extracted from an upstream prompt definition.
+@derive(Eq, Show)
+pub struct PromptMeta {
+    pub name: str
+    pub title: Option<str> = .None
+    pub description: Option<str> = .None
+    pub raw_json: str = ""
+}
+
+/// Metadata extracted from an upstream skill listing entry.
+@derive(Eq, Show)
+pub struct SkillMeta {
+    pub uri: str
+    pub name: str = ""
+    pub description: Option<str> = .None
+    pub frontmatter_json: str = "{}"
+    pub resources_json: str = "[]"
+    pub raw_json: str = ""
+}
+
+/// One catalog entry supplied by an upstream server before route resolution.
+@derive(Eq, Show)
+pub struct CatalogItem {
+    pub server: str
+    pub raw_name: str
+    pub public_name: str
+    pub raw_json: str
+    pub schema_hash: str
+}
+
+/// Resolved route from a public tool/prompt/resource/skill identity back to its upstream.
+@derive(Eq, Show)
+pub struct RouteEntry {
+    pub server: str
+    pub raw_name: str
+    pub public_name: str
+    pub raw_json: str
+    pub schema_hash: str
+}

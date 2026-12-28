@@ -1,0 +1,3 @@
+{
+  "allow": ["lex_stutter_type", "lex_stutter_error", "bool_param_flag"]
+}
