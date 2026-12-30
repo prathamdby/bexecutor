@@ -48,6 +48,7 @@ priv fn t_make_server(slug: str, cmd: str, args: Vec<str>) -> ServerConfig {
         allow_http: false,
         allow_private_ips: false,
         pin_schemas: false,
+        scope: .Shared,
         enabled_tools: Vec.new<str>(),
         disabled_tools: Vec.new<str>(),
     }
@@ -692,5 +693,38 @@ test "wire_agent_config emits verified non-deferral keys per agent" {
         assert !cursor_preview.contains("\"deferTools\"")
         assert !cursor_preview.contains("\"alwaysLoad\"")
         assert !cursor_preview.contains("\"codemode\"")
+    }
+}
+
+test "server scope parses shared/session, rejects invalid values, round-trips, and alters dedup fingerprint" {
+    let raw: str = "{\n  \"mcpServers\": {\n    \"def\": { \"command\": \"npx\", \"args\": [\"-y\", \"demo\"] },\n    \"sh\": { \"command\": \"npx\", \"args\": [\"-y\", \"demo\"], \"scope\": \"shared\" },\n    \"ses\": { \"command\": \"npx\", \"args\": [\"-y\", \"demo\"], \"scope\": \"session\" }\n  }\n}"
+    let cfg: ParsedConfig = t_summary_json(raw)
+    assert cfg.servers.len() == 3u64
+    assert cfg.servers[0u64].scope is .Shared
+    assert cfg.servers[1u64].scope is .Shared
+    assert cfg.servers[2u64].scope is .Session
+
+    // Render and re-parse preserves scope.
+    let rendered: str = render_mcp_json(cfg.clone())
+    assert rendered.contains("\"scope\": \"session\"")
+    assert rendered.contains("\"scope\": \"shared\"")
+    let reparsed: ParsedConfig = t_summary_json(rendered)
+    assert reparsed.servers[0u64].scope is .Shared
+    assert reparsed.servers[2u64].scope is .Session
+
+    // Dedup collapses def+sh (both shared) while keeping ses distinct (different fingerprint).
+    let dedup: DedupResult = deduplicate_servers(cfg.servers)
+    assert dedup.servers.len() == 2u64
+    assert dedup.duplicates_collapsed == 1u64
+    assert dedup.servers[0u64].fingerprint != dedup.servers[1u64].fingerprint
+
+    // Invalid scope value is rejected with E_INVALID_SCOPE.
+    let bad: str = "{\"mcpServers\": {\"bad\": {\"command\": \"echo\", \"scope\": \"workspace\"}}}"
+    match parse_mcp_json(bad, "bad-scope.json") {
+        .Ok { .. } => assert false,
+        .Err { error } => {
+            assert error.len() >= 1u64
+            assert error[0u64].code_frame.contains("E_INVALID_SCOPE")
+        },
     }
 }

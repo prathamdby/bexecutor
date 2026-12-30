@@ -478,6 +478,12 @@ priv fn dedup_canonical_json(s: ServerConfig, canon_url: str) -> str {
             out.push_byte('}')
         },
     }
+    out.push_str(",\"scope\":")
+    let scstr: str = match s.scope {
+        .Shared => "shared",
+        .Session => "session",
+    }
+    std.json.push_str(mut out, scstr)
     out.push_str(",\"transport\":")
     let tstr: str = match s.transport {
         .Stdio => "stdio",

@@ -184,7 +184,10 @@ priv fn handle_client_session(
     slot_chs: [std.sync.Channel<SlotMsg>],
     worker_chs: [std.sync.Channel<SessionReply>],
     shutdown_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs {
+    std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys
+} {
     defer std.sys.Net.close_quiet(move fd)
 
     // Handshake: expect KIND_HELLO and reply with KIND_HELLO_ACK
@@ -201,11 +204,11 @@ priv fn handle_client_session(
     if hello_frame.kind != bexec.ipc.KIND_HELLO {
         return
     }
-    let major_ok: bool = match bexec.ipc.decode_hello(hello_frame.payload.view_of()) {
-        .Some { value: h } => h.major == bexec.ipc.IPC_MAJOR,
+    let (major_ok, client_cwd): (bool, str) = match bexec.ipc.decode_hello(hello_frame.payload.view_of()) {
+        .Some { value: h } => (h.major == bexec.ipc.IPC_MAJOR, h.client_cwd),
         .None => match bexec.ipc.decode_hello_major(hello_frame.payload.view_of()) {
-            .Some { value: m } => m == bexec.ipc.IPC_MAJOR,
-            .None => false,
+            .Some { value: m } => (m == bexec.ipc.IPC_MAJOR, ""),
+            .None => (false, ""),
         },
     }
     let (daemon_pid, instance_id) = core_get_identity(core)
@@ -221,6 +224,9 @@ priv fn handle_client_session(
     if !major_ok {
         return
     }
+
+    let session_pool: SessionPool = session_pool_new(client_cwd)
+    defer session_pool_close(move session_pool)
 
     drain_stale_worker_channel(worker_chs[worker_idx])
     let conn_id: u64 = core_register_conn(core, worker_idx)
@@ -259,6 +265,7 @@ priv fn handle_client_session(
                     match wait_res {
                         .Ok { value: n } => {
                             if n == 0u64 {
+                                let _ = session_pool_poll_idle(mut session_pool, core, worker_chs, conn_id)
                                 continue
                             }
                             let frame_res: Result<Option<bexec.ipc.Frame>, std.sys.IoError> = try {
@@ -285,7 +292,7 @@ priv fn handle_client_session(
                             }
                             if frame.kind == bexec.ipc.KIND_CONTROL_REQ {
                                 let req_str: str = std.text.from_utf8_slice(frame.payload.view_of()) ?? ""
-                                let resp_str: str = handle_control_rpc(
+                                let resp_str: str = handle_control_rpc_in_session(
                                     req_str,
                                     worker_idx,
                                     conn_id,
@@ -293,6 +300,7 @@ priv fn handle_client_session(
                                     slot_chs,
                                     worker_chs,
                                     shutdown_flag,
+                                    mut session_pool,
                                 )
                                 let resp_bytes: Vec<u8> = std.bytes.of_str(resp_str)
                                 let wr_ok: bool = try {
@@ -304,12 +312,13 @@ priv fn handle_client_session(
                             }
                             if frame.kind == bexec.ipc.KIND_MCP_MSG {
                                 let msg_str: str = std.text.from_utf8_slice(frame.payload.view_of()) ?? ""
-                                let replies: Vec<str> = handle_mcp_message(
+                                let replies: Vec<str> = handle_mcp_message_in_session(
                                     msg_str,
                                     mut conn,
                                     core,
                                     slot_chs,
                                     worker_chs,
+                                    mut session_pool,
                                 )
                                 let write_failed: bool = false
                                 for ri in 0..replies.len() {
@@ -348,7 +357,10 @@ priv fn client_worker_loop(
     slot_chs: [std.sync.Channel<SlotMsg>],
     worker_chs: [std.sync.Channel<SessionReply>],
     shutdown_flag: view std.sync.Shared<std.sync.Atomic<bool>>,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+) needs {
+    std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys
+} {
     loop {
         if srv_atomic_load_bool(shutdown_flag) {
             break

@@ -23,6 +23,7 @@ pub struct HelloMsg {
     pub major: u8,
     pub build_id: str,
     pub client_role: str,
+    pub client_cwd: str,
 }
 
 @derive(std.Json)
@@ -81,20 +82,72 @@ pub fn read_frame(fd: std.os.Fd, max_bytes: u64) -> Option<Frame>
     }
 }
 
-pub fn encode_hello(build_id: str, client_role: str) -> Vec<u8> {
+pub fn encode_hello(build_id: str, client_role: str, client_cwd: str) -> Vec<u8> {
     let msg: HelloMsg = HelloMsg {
         major: IPC_MAJOR,
         build_id: build_id.clone(),
         client_role: client_role.clone(),
+        client_cwd: client_cwd.clone(),
     }
     std.bytes.of_str(std.json.encode<HelloMsg>(msg))
 }
 
 pub fn decode_hello(payload: [u8]) -> Option<HelloMsg> {
-    try {
-        Option.Some { value: std.json.decode_bytes<HelloMsg>(payload)? }
+    let raw: str = try {
+        std.text.from_utf8_slice(payload)?
     } catch {
-        std.json.Bad { .. } => Option.None,
+        std.Malformed { .. } => return Option.None,
+    }
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return Option.None,
+    }
+    let root: std.json.DocNode = doc.root()
+    if !root.is_object() {
+        return Option.None
+    }
+    let major: u8 = match root.get("major") {
+        .Some(mv) => match mv.as_i64() {
+            .Some(n) => if n >= 0i64 && n <= 255i64 { n.to_u8() } else { return Option.None },
+            .None => return Option.None,
+        },
+        .None => return Option.None,
+    }
+    let build_id: str = match root.get("build_id") {
+        .Some(bv) => match bv.as_str() {
+            .Some(s) => s,
+            .None => return Option.None,
+        },
+        .None => return Option.None,
+    }
+    let client_role: str = match root.get("client_role") {
+        .Some(rv) => match rv.as_str() {
+            .Some(s) => s,
+            .None => return Option.None,
+        },
+        .None => return Option.None,
+    }
+    let client_cwd: str = match root.get("client_cwd") {
+        .Some(cv) => {
+            if cv.is_null() {
+                ""
+            } else {
+                match cv.as_str() {
+                    .Some(s) => s,
+                    .None => return Option.None,
+                }
+            }
+        },
+        .None => "",
+    }
+    Option.Some {
+        value: HelloMsg {
+            major: major,
+            build_id: build_id,
+            client_role: client_role,
+            client_cwd: client_cwd,
+        },
     }
 }
 

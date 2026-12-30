@@ -56,8 +56,9 @@ priv fn oauth_secret_of(cfg: bexec.config.ServerConfig) -> str {
     }
 }
 
-priv fn server_needs_slot_restart(old_cfg: bexec.config.ServerConfig, new_cfg: bexec.config.ServerConfig) -> bool {
+pub fn server_needs_slot_restart(old_cfg: bexec.config.ServerConfig, new_cfg: bexec.config.ServerConfig) -> bool {
     old_cfg.disabled != new_cfg.disabled
+        || old_cfg.scope != new_cfg.scope
         || old_cfg.protocol != new_cfg.protocol
         || old_cfg.allow_http != new_cfg.allow_http
         || old_cfg.allow_private_ips != new_cfg.allow_private_ips
