@@ -317,8 +317,11 @@ pub fn DaemonLocks.retire(move l: DaemonLocks, paths: EndpointPaths) -> ()
     }
 }
 
-priv fn handshake(fd: std.os.Fd, build_id: str) -> () needs { std.sys.Net } fails { std.sys.IoError } {
-    let hello: Vec<u8> = encode_hello(build_id, "client")
+priv fn handshake(fd: std.os.Fd, build_id: str) -> () needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let cwd: str = try {
+        std.sys.Fs.resolve(".")?
+    } catch { std.sys.IoError { .. } => "" }
+    let hello: Vec<u8> = encode_hello(build_id, "client", cwd)
     write_frame(fd, KIND_HELLO, hello.view_of())?
     let reply_opt: Option<Frame> = read_frame(fd, MAX_FRAME_BYTES)?
     let frame: Frame = match reply_opt {
@@ -342,7 +345,7 @@ priv fn handshake(fd: std.os.Fd, build_id: str) -> () needs { std.sys.Net } fail
 }
 
 priv fn try_hello_connect(paths: EndpointPaths, build_id: str) -> Option<std.os.Fd>
-    needs { std.sys.Unix, std.sys.Net, std.os.Libc }
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc }
 {
     let fd_opt: Option<std.os.Fd> = try_connect(paths)
     match fd_opt {
@@ -420,7 +423,7 @@ priv fn spawn_daemon(paths: EndpointPaths, config_path: Option<str>)
 }
 
 priv fn wait_for_daemon(paths: EndpointPaths, build_id: str, timeout_ms: u64) -> std.os.Fd
-    needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.os.Libc } fails { std.sys.IoError }
 {
     let start: u64 = std.sys.Clock.now()
     let budget: u64 = timeout_ms * 1_000_000u64

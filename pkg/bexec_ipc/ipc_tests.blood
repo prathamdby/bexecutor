@@ -124,7 +124,7 @@ test "read_frame returns None on clean EOF before header" {
 }
 
 test "Hello and HelloAck codecs round-trip and reject malformed JSON" {
-    let hello: Vec<u8> = encode_hello("build-7", "cli")
+    let hello: Vec<u8> = encode_hello("build-7", "cli", "/tmp/work-a")
     let decoded: Option<HelloMsg> = decode_hello(hello.view_of())
     let msg: HelloMsg = match decoded {
         .Some(m) => m,
@@ -133,7 +133,24 @@ test "Hello and HelloAck codecs round-trip and reject malformed JSON" {
     assert msg.major == IPC_MAJOR
     assert msg.build_id == "build-7"
     assert msg.client_role == "cli"
+    assert msg.client_cwd == "/tmp/work-a"
     assert decode_hello_major(hello.view_of()) == Option.Some(IPC_MAJOR)
+
+    // Backward compatibility: legacy HelloMsg without client_cwd decodes cleanly with empty cwd.
+    let legacy_raw: Vec<u8> = std.bytes.of_str("{\"major\":1,\"build_id\":\"build-6\",\"client_role\":\"client\"}")
+    let legacy_msg: HelloMsg = match decode_hello(legacy_raw.view_of()) {
+        .Some(m) => m,
+        .None => fail std.json.Bad { at: 0u64, expected: "legacy-hello", found: std.json.Token.Other },
+    }
+    assert legacy_msg.major == IPC_MAJOR
+    assert legacy_msg.build_id == "build-6"
+    assert legacy_msg.client_role == "client"
+    assert legacy_msg.client_cwd == ""
+
+    // Non-string client_cwd is rejected.
+    let bad_cwd: Vec<u8> = std.bytes.of_str("{\"major\":1,\"build_id\":\"b\",\"client_role\":\"c\",\"client_cwd\":123}")
+    assert decode_hello(bad_cwd.view_of()) is .None
+
     assert decode_hello(std.bytes.of_str("not-json").view_of()) is .None
     assert decode_hello(std.bytes.of_str("").view_of()) is .None
     assert decode_hello_major(std.bytes.of_str("{\"major\":1}").view_of()) is .None

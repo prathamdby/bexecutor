@@ -19,6 +19,7 @@ priv fn dt_make_stdio_cfg(slug: str, command: str, args: Vec<str>) -> bexec.conf
         allow_http: false,
         allow_private_ips: false,
         pin_schemas: false,
+        scope: bexec.config.ServerScope.Shared,
         enabled_tools: Vec.new<str>(),
         disabled_tools: Vec.new<str>(),
     }
@@ -42,6 +43,7 @@ priv fn dt_make_http_cfg(slug: str, url: str) -> bexec.config.ServerConfig {
         allow_http: true,
         allow_private_ips: true,
         pin_schemas: false,
+        scope: bexec.config.ServerScope.Shared,
         enabled_tools: Vec.new<str>(),
         disabled_tools: Vec.new<str>(),
     }
@@ -1736,6 +1738,320 @@ test "preflight short-circuits bad args, -32602 appends schema hint, list_change
                 mode_file,
                 idle_file,
                 fail_once_file,
+            )
+
+            Vec.drain_with(move slot_chs, |move ch: std.sync.Channel<SlotMsg>| {
+                std.sync.Channel.release(move ch)
+            })
+            Vec.drain_with(move worker_chs, |move ch: std.sync.Channel<SessionReply>| {
+                std.sync.Channel.release(move ch)
+            })
+            std.sync.Shared.release_atomic(move shutdown_flag)
+            std.sync.Shared.release_mutex(move core)
+        }
+    }
+}
+
+priv fn dt_write_session_mock_script(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines: Vec<str> = [
+        "import json, os, sys",
+        "count = 0",
+        "for raw in sys.stdin:",
+        "    raw = raw.strip()",
+        "    if not raw:",
+        "        continue",
+        "    msg = json.loads(raw)",
+        "    mid = msg.get('id')",
+        "    method = msg.get('method', '')",
+        "    if mid is None:",
+        "        continue",
+        "    if method == 'server/discover' or method == 'initialize':",
+        "        res = {'protocolVersion': '2026-07-28', 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'sess-mock', 'version': '1.0'}}",
+        "    elif method == 'tools/list':",
+        "        res = {'tools': [{'name': 'state', 'description': 'Report cwd, pid, and per-process counter', 'inputSchema': {'type': 'object', 'properties': {}}}]}",
+        "    elif method == 'tools/call':",
+        "        count += 1",
+        "        payload = json.dumps({'cwd': os.getcwd(), 'pid': os.getpid(), 'count': count})",
+        "        res = {'content': [{'type': 'text', 'text': payload}]}",
+        "    else:",
+        "        res = {}",
+        "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': res}) + '\\n')",
+        "    sys.stdout.flush()",
+    ].to_vec()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    for i in 0..lines.len() {
+        buf.push_str(lines[i].clone())
+        buf.push_byte('\n')
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
+}
+
+priv fn dt_parse_state_reply(reply: str) -> (str, i64, i64) {
+    let inner_text: str = dt_extract_result_text(reply)
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        .Ok(std.json.Doc.parse(inner_text)?)
+    } catch { e => .Err(e) }
+    match doc_res {
+        .Ok(doc) => {
+            let root: std.json.DocNode = doc.root()
+            let cwd: str = json_doc_str(root, "cwd")
+            let pid: i64 = json_doc_int(root, "pid")
+            let cnt: i64 = json_doc_int(root, "count")
+            (cwd, pid, cnt)
+        },
+        .Err(_) => ("", 0i64, 0i64),
+    }
+}
+
+priv fn dt_pid_is_alive(pid: i32) -> bool needs { std.sys.ProcSys } {
+    try {
+        std.sys.ProcSys.send_signal(pid, 0i32)?
+        true
+    } catch { std.os.Errno { .. } => false }
+}
+
+priv fn dt_apply_session_servers(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    servers: Vec<bexec.config.ServerConfig>,
+    sha: str,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+) -> ApplyConfigSummary needs { std.sys.Fs, std.sys.Clock } {
+    let dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(servers)
+    let parsed: bexec.config.ParsedConfig = bexec.config.ParsedConfig {
+        defaults: bexec.config.GatewayDefaults {
+            startup_timeout_ms: 10_000u64,
+            tool_timeout_ms: 10_000u64,
+            initial_settle_ms: 0u64,
+            max_public_name_len: 44u64,
+        },
+        servers: servers.clone(),
+        warnings: [],
+        raw_sha256_hex: sha.clone(),
+    }
+    core_apply_config(core, parsed, dedup, slot_chs, worker_chs)
+}
+
+priv fn dt_run_session_scope_scoped(
+    core: std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    shutdown_flag: std.sync.Shared<std.sync.Atomic<bool>>,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+    script_path: str,
+    dir_a: str,
+    dir_b: str,
+) needs {
+    std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll,
+    std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env,
+    std.sys.Process, std.sys.ProcSys
+} {
+    scope {
+        let slot_task = fork {
+            slot_actor_loop(0u64, core, slot_chs[0u64], worker_chs, shutdown_flag)
+        }
+        defer {
+            dt_set_shutdown(shutdown_flag, true)
+            let _ = std.sync.Channel.try_send(slot_chs[0u64], SlotMsg.Stop)
+            std.sync.Channel.close(slot_chs[0u64])
+            std.tasks.Task.join_ok(move slot_task)
+        }
+
+        let canon_a: str = match validate_client_cwd(dir_a.clone()) {
+            .Some(p) => p,
+            .None => {
+                assert false
+                ""
+            },
+        }
+        let canon_b: str = match validate_client_cwd(dir_b.clone()) {
+            .Some(p) => p,
+            .None => {
+                assert false
+                ""
+            },
+        }
+
+        // 1. Apply config with one session-scoped server ("ws") and verify it uses zero shared slots.
+        let ws_args: Vec<str> = ["python3", "-u", script_path.clone()].to_vec()
+        let ws_cfg: bexec.config.ServerConfig = dt_make_stdio_cfg("ws", "/usr/bin/env", ws_args)
+        ws_cfg.scope = bexec.config.ServerScope.Session
+        let sum1: ApplyConfigSummary = dt_apply_session_servers(core, [ws_cfg.clone()].to_vec(), "sess-sha-1", slot_chs, worker_chs)
+        assert sum1.added == 1u64
+        assert dt_slot_state(core, "ws") is .None
+
+        // 2. Invalid client_cwd reports unavailable without spawning.
+        let pool_bad: SessionPool = session_pool_new("/nonexistent-bexec-dir-xyz")
+        assert !pool_bad.cwd_valid
+        let cid_bad: u64 = core_register_conn(core, 0u64)
+        let conn_bad: ConnState = conn_state_new(0u64, cid_bad)
+        conn_bad.initialized = true
+        let bad_search: Vec<str> = handle_mcp_message_in_session(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"state\"}}}",
+            mut conn_bad,
+            core,
+            slot_chs,
+            worker_chs,
+            mut pool_bad,
+        )
+        assert bad_search.len() == 1u64
+        let bad_text: str = dt_extract_result_text(bad_search[0u64])
+        assert bad_text.contains("\"unavailable_servers\"")
+        assert bad_text.contains("\"invalid_cwd\"")
+        session_pool_close(move pool_bad)
+        core_unregister_conn(core, 0u64, cid_bad)
+
+        // 3. Two sessions with distinct cwds get isolated child PIDs, cwds, and counters.
+        let pool_a: SessionPool = session_pool_new(dir_a)
+        let pool_b: SessionPool = session_pool_new(dir_b)
+        assert pool_a.cwd_valid && pool_b.cwd_valid
+
+        let cid_a: u64 = core_register_conn(core, 0u64)
+        let conn_a: ConnState = conn_state_new(0u64, cid_a)
+        conn_a.initialized = true
+        let cid_b: u64 = core_register_conn(core, 1u64)
+        let conn_b: ConnState = conn_state_new(1u64, cid_b)
+        conn_b.initialized = true
+
+        let exec_req: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"ws__state\",\"arguments\":{}}}}"
+        let ra1: Vec<str> = handle_mcp_message_in_session(exec_req, mut conn_a, core, slot_chs, worker_chs, mut pool_a)
+        let ra2: Vec<str> = handle_mcp_message_in_session(exec_req, mut conn_a, core, slot_chs, worker_chs, mut pool_a)
+        let rb1: Vec<str> = handle_mcp_message_in_session(exec_req, mut conn_b, core, slot_chs, worker_chs, mut pool_b)
+        let rb2: Vec<str> = handle_mcp_message_in_session(exec_req, mut conn_b, core, slot_chs, worker_chs, mut pool_b)
+
+        let (cwd_a1, pid_a1, cnt_a1) = dt_parse_state_reply(ra1[0u64])
+        let (cwd_a2, pid_a2, cnt_a2) = dt_parse_state_reply(ra2[0u64])
+        let (cwd_b1, pid_b1, cnt_b1) = dt_parse_state_reply(rb1[0u64])
+        let (cwd_b2, pid_b2, cnt_b2) = dt_parse_state_reply(rb2[0u64])
+
+        assert cwd_a1 == canon_a && cwd_a2 == canon_a
+        assert cwd_b1 == canon_b && cwd_b2 == canon_b
+        assert pid_a1 > 0i64 && pid_a1 == pid_a2
+        assert pid_b1 > 0i64 && pid_b1 == pid_b2
+        assert pid_a1 != pid_b1
+        assert cnt_a1 == 1i64 && cnt_a2 == 2i64
+        assert cnt_b1 == 1i64 && cnt_b2 == 2i64
+
+        // 4. Cap enforcement: 9 session servers -> 8 live, 9th fails cleanly with limit_exceeded.
+        let cap_servers: Vec<bexec.config.ServerConfig> = Vec.new<bexec.config.ServerConfig>()
+        for idx in 0u64..9u64 {
+            let sargs: Vec<str> = ["python3", "-u", script_path.clone()].to_vec()
+            let scfg: bexec.config.ServerConfig = dt_make_stdio_cfg("s${idx}", "/usr/bin/env", sargs)
+            scfg.scope = bexec.config.ServerScope.Session
+            scfg.env.push(("BEXEC_CAP_IDX", "${idx}"))
+            cap_servers.push(scfg)
+        }
+        let _sum_cap: ApplyConfigSummary = dt_apply_session_servers(core, cap_servers, "sess-sha-cap", slot_chs, worker_chs)
+        let pool_cap: SessionPool = session_pool_new(dir_a)
+        let cap_search: Vec<str> = handle_mcp_message_in_session(
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"state\",\"limit\":20}}}",
+            mut conn_a,
+            core,
+            slot_chs,
+            worker_chs,
+            mut pool_cap,
+        )
+        let cap_text: str = dt_extract_result_text(cap_search[0u64])
+        assert cap_text.contains("\"limit_exceeded\"")
+        assert cap_text.contains("s8")
+        session_pool_close(move pool_cap)
+
+        // 5. Hot reload switching ws Session -> Shared allocates a shared slot; switching back vacates it.
+        let ws_shared: bexec.config.ServerConfig = ws_cfg.clone()
+        ws_shared.scope = bexec.config.ServerScope.Shared
+        let _sum_sh: ApplyConfigSummary = dt_apply_session_servers(core, [ws_shared].to_vec(), "sess-sha-shared", slot_chs, worker_chs)
+        let dl_sh: u64 = std.sys.Clock.now() + 10_000_000_000u64
+        let became_shared: bool = false
+        while std.sys.Clock.now() < dl_sh {
+            if dt_slot_state(core, "ws") is .Some(ServerState.Ready) {
+                became_shared = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        assert became_shared
+
+        let _sum_back: ApplyConfigSummary = dt_apply_session_servers(core, [ws_cfg].to_vec(), "sess-sha-back", slot_chs, worker_chs)
+        assert dt_slot_state(core, "ws") is .None
+
+        // 6. Closing both pools deterministically terminates both child processes.
+        session_pool_close(move pool_a)
+        session_pool_close(move pool_b)
+        assert !dt_pid_is_alive(pid_a1.to_i32())
+        assert !dt_pid_is_alive(pid_b1.to_i32())
+
+        core_unregister_conn(core, 0u64, cid_a)
+        core_unregister_conn(core, 1u64, cid_b)
+    }
+}
+
+test "validate_client_cwd rejects invalid paths and canonicalizes valid directories" {
+    provide { std.sys.Host } {
+        let tmp: str = dt_temp_dir("cwd-val")?
+        defer dt_cleanup_dir(tmp)
+        let sub: str = std.path.join(tmp, "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        let file_p: str = std.path.join(tmp, "notadir.txt")
+        std.sys.Fs.write(file_p, std.bytes.of_str("hi"))?
+
+        assert validate_client_cwd("") is .None
+        assert validate_client_cwd("relative/dir") is .None
+        assert validate_client_cwd("/nonexistent-bexec-path-999") is .None
+        assert validate_client_cwd(file_p) is .None
+
+        let canon_tmp: str = match validate_client_cwd(tmp) {
+            .Some(p) => p,
+            .None => {
+                assert false
+                ""
+            },
+        }
+        let folded: str = match validate_client_cwd("${sub}/..") {
+            .Some(p) => p,
+            .None => {
+                assert false
+                ""
+            },
+        }
+        assert folded == canon_tmp
+    }
+}
+
+test "session-scoped servers isolate cwd/pid/state per connection, enforce cap, handle scope reload, and clean up children" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.PoolTasks } {
+        provide { std.sys.Env = std.sys.Env.Snapshot } {
+            let tmp: str = dt_temp_dir("session-scope")?
+            defer dt_cleanup_dir(tmp)
+            let dir_a: str = std.path.join(tmp, "proj_a")
+            let dir_b: str = std.path.join(tmp, "proj_b")
+            std.sys.Fs.make_dir_all(dir_a)?
+            std.sys.Fs.make_dir_all(dir_b)?
+            let script_path: str = std.path.join(tmp, "sess_mock.py")
+            dt_write_session_mock_script(script_path)?
+
+            let paths: bexec.config.AppPaths = bexec.config.paths_in_root(tmp)
+            let core_raw: DaemonCore = daemon_core_new(
+                paths,
+                std.path.join(tmp, "daemon.sock"),
+                std.sys.Process.pid(),
+                now_mono_ms(),
+                Vec.filled<u8>(32u64, 0x33u8),
+            )
+            let core = std.sync.Shared.new_mutex(move core_raw)
+            let shutdown_flag = std.sync.Shared.new_atomic(false)
+            let slot_chs: Vec<std.sync.Channel<SlotMsg>> = Vec.new_linear<std.sync.Channel<SlotMsg>>()
+            slot_chs.push(std.sync.Channel.new<SlotMsg>(32u64))
+            let worker_chs: Vec<std.sync.Channel<SessionReply>> = Vec.new_linear<std.sync.Channel<SessionReply>>()
+            worker_chs.push(std.sync.Channel.new<SessionReply>(32u64))
+            worker_chs.push(std.sync.Channel.new<SessionReply>(32u64))
+
+            dt_run_session_scope_scoped(
+                core,
+                shutdown_flag,
+                slot_chs.view_of(),
+                worker_chs.view_of(),
+                script_path,
+                dir_a,
+                dir_b,
             )
 
             Vec.drain_with(move slot_chs, |move ch: std.sync.Channel<SlotMsg>| {

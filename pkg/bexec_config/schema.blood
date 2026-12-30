@@ -21,6 +21,12 @@ pub enum ProtocolPref {
     Legacy,
 }
 
+@derive(Copy, Eq, Show)
+pub enum ServerScope {
+    Shared,
+    Session,
+}
+
 pub struct OAuthConfig {
     pub client_id: str,
     pub client_secret: str,
@@ -47,6 +53,7 @@ pub struct ServerConfig {
     pub allow_http: bool,
     pub allow_private_ips: bool,
     pub pin_schemas: bool,
+    pub scope: ServerScope,
     pub enabled_tools: Vec<str>,
     pub disabled_tools: Vec<str>,
 }
@@ -1032,6 +1039,17 @@ priv fn sch_parse_protocol(raw: str, src: Src, offset: u64, ptr: str) -> Protoco
     fail sch_issue_at(src, offset, ptr, "E_BAD_PROTOCOL", "protocol must be auto, modern-2026, or legacy")
 }
 
+priv fn sch_parse_scope(raw: str, src: Src, offset: u64, ptr: str) -> ServerScope fails { ConfigIssue } {
+    let t: str = std.text.lower(raw.trim())
+    if t == "shared" {
+        return .Shared
+    }
+    if t == "session" {
+        return .Session
+    }
+    fail sch_issue_at(src, offset, ptr, "E_INVALID_SCOPE", "scope must be shared or session")
+}
+
 priv fn sch_parse_server_inner(
     slug: str,
     node: JNode,
@@ -1302,6 +1320,17 @@ priv fn sch_parse_server_inner(
     let allow_http: bool = sch_opt_bool_field(node.clone(), "allow_http", src, pointer.clone())?.unwrap_or(false)
     let allow_private_ips: bool = sch_opt_bool_field(node.clone(), "allow_private_ips", src, pointer.clone())?.unwrap_or(false)
     let pin_schemas: bool = sch_opt_bool_field(node.clone(), "pin_schemas", src, pointer.clone())?.unwrap_or(false)
+    let scope_opt: Option<str> = sch_opt_str_field(node.clone(), "scope", src, pointer.clone())?
+    let scope: ServerScope = match scope_opt {
+        .Some { value: raw_sc } => {
+            let soff: u64 = match sch_j_get(node.clone(), "scope") {
+                .Some { value: n } => n.start,
+                .None => node.start,
+            }
+            sch_parse_scope(raw_sc, src, soff, sch_ptr_join(pointer.clone(), "scope"))?
+        },
+        .None => .Shared,
+    }
     let enabled_tools: Vec<str> = sch_opt_str_list_field(node.clone(), "enabled_tools", src, pointer.clone())?
     let disabled_tools: Vec<str> = sch_opt_str_list_field(node.clone(), "disabled_tools", src, pointer.clone())?
 
@@ -1322,6 +1351,7 @@ priv fn sch_parse_server_inner(
         allow_http: allow_http,
         allow_private_ips: allow_private_ips,
         pin_schemas: pin_schemas,
+        scope: scope,
         enabled_tools: enabled_tools,
         disabled_tools: disabled_tools,
     }
@@ -1657,6 +1687,12 @@ priv fn sch_render_server(mut out: std.bytes.Bytes, s: ServerConfig) {
     sch_push_bool(mut out, s.allow_private_ips)
     out.push_str(",\n      \"pin_schemas\": ")
     sch_push_bool(mut out, s.pin_schemas)
+    out.push_str(",\n      \"scope\": ")
+    let sc_str: str = match s.scope {
+        .Shared => "shared",
+        .Session => "session",
+    }
+    std.json.push_str(mut out, sc_str)
     out.push_str(",\n      \"enabled_tools\": ")
     sch_push_str_array(mut out, s.enabled_tools.clone())
     out.push_str(",\n      \"disabled_tools\": ")

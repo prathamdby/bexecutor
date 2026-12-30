@@ -199,6 +199,7 @@ priv fn imp_default_server(slug: str) -> ServerConfig {
         allow_http: false,
         allow_private_ips: false,
         pin_schemas: false,
+        scope: .Shared,
         enabled_tools: Vec.new<str>(),
         disabled_tools: Vec.new<str>(),
     }

@@ -1,0 +1,799 @@
+// Per-connection session-scoped MCP upstream pool (`scope: "session"`).
+// Each shim connection owns its own `SessionPool`; servers with `scope: "session"`
+// are lazily spawned on first access using the client's validated working directory
+// and torn down deterministically when the connection closes.
+namespace bexec.daemon
+
+pub const MAX_SESSION_UPSTREAMS: u64 = 8u64
+
+pub linear struct SessionUpstream {
+    pub slug: str,
+    pub aliases: Vec<str>,
+    pub fingerprint: str,
+    pub effective_cwd: str,
+    pub stdio_up: Option<StdioUpstream>,
+    pub http_up: Option<HttpUpstream>,
+    pub catalog: DiscoveredCatalog,
+    pub config: bexec.config.ServerConfig,
+    pub state_name: str,
+    pub last_error: str,
+    pub hint: str,
+    pub ready: bool,
+    pub generation: u64,
+}
+
+pub linear struct SessionPool {
+    pub client_cwd: str,
+    pub cwd_valid: bool,
+    pub entries: Vec<SessionUpstream>,
+    pub generation: u64,
+}
+
+/// Validates and canonicalizes a client-reported working directory.
+/// Rejects empty, relative, NUL-containing, missing, or non-directory paths.
+pub fn validate_client_cwd(raw_cwd: str) -> Option<str> needs { std.sys.Fs } {
+    if raw_cwd.is_empty() || !raw_cwd.starts_with("/") {
+        return Option.None {}
+    }
+    let b: [u8] = raw_cwd
+    for i in 0..b.len {
+        if b[i] == 0u8 {
+            return Option.None {}
+        }
+    }
+    let resolved: str = try {
+        std.sys.Fs.resolve(raw_cwd)?
+    } catch { std.sys.IoError { .. } => return Option.None {} }
+    if resolved.is_empty() || !resolved.starts_with("/") {
+        return Option.None {}
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat(resolved)?
+    } catch { std.sys.IoError { .. } => return Option.None {} }
+    if st.kind is .Dir {
+        Option.Some { value: resolved }
+    } else {
+        Option.None {}
+    }
+}
+
+pub fn session_pool_new(raw_cwd: str) -> SessionPool needs { std.sys.Fs } {
+    match validate_client_cwd(raw_cwd) {
+        .Some { value: canon } => SessionPool {
+            client_cwd: canon,
+            cwd_valid: true,
+            entries: Vec.new_linear<SessionUpstream>(),
+            generation: 0u64,
+        },
+        .None => SessionPool {
+            client_cwd: "",
+            cwd_valid: false,
+            entries: Vec.new_linear<SessionUpstream>(),
+            generation: 0u64,
+        },
+    }
+}
+
+pub fn session_pool_empty() -> SessionPool {
+    SessionPool {
+        client_cwd: "",
+        cwd_valid: false,
+        entries: Vec.new_linear<SessionUpstream>(),
+        generation: 0u64,
+    }
+}
+
+priv fn session_upstream_close(move entry: SessionUpstream) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let SessionUpstream {
+        slug: _,
+        aliases: _,
+        fingerprint: _,
+        effective_cwd: _,
+        stdio_up,
+        http_up: _,
+        catalog: _,
+        config: _,
+        state_name: _,
+        last_error: _,
+        hint: _,
+        ready: _,
+        generation: _,
+    } = entry
+    slot_close_stdio(move stdio_up)
+}
+
+pub fn session_pool_close(move pool: SessionPool) needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let SessionPool {
+        client_cwd: _,
+        cwd_valid: _,
+        entries,
+        generation: _,
+    } = pool
+    Vec.drain_with(move entries, |move entry: SessionUpstream| {
+        session_upstream_close(move entry)
+    })
+}
+
+priv fn session_pop_opt(mut v: Vec<SessionUpstream>) -> Option<SessionUpstream> {
+    if v.len() == 0u64 {
+        return Option.None {}
+    }
+    let res: Result<SessionUpstream, std.NotFound> = try {
+        Result.Ok { value: Vec.pop_linear(mut v)? }
+    } catch { e => Result.Err { error: e } }
+    match move res {
+        .Ok { value: item } => Option.Some { value: move item },
+        .Err { .. } => Option.None {},
+    }
+}
+
+/// Pops all items from `entries` into a reversed stack so popping from the
+/// returned stack yields items in their original FIFO order.
+priv fn session_take_fifo(mut entries: Vec<SessionUpstream>) -> Vec<SessionUpstream> {
+    let rev: Vec<SessionUpstream> = Vec.new_linear<SessionUpstream>()
+    loop {
+        match session_pop_opt(mut entries) {
+            .Some { value: item } => Vec.push_linear(mut rev, move item),
+            .None => break,
+        }
+    }
+    rev
+}
+
+priv fn session_find_dedup(servers: Vec<bexec.config.DedupServer>, slug: str) -> Option<bexec.config.DedupServer> {
+    for i in 0..servers.len() {
+        if servers[i].canonical_slug == slug {
+            return Option.Some { value: servers[i].clone() }
+        }
+    }
+    Option.None {}
+}
+
+priv fn session_str_in_vec(items: Vec<str>, target: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn session_make_unavailable(
+    ds: bexec.config.DedupServer,
+    effective_cwd: str,
+    state_name: str,
+    reason: str,
+    hint: str,
+    generation: u64,
+) -> SessionUpstream {
+    SessionUpstream {
+        slug: ds.canonical_slug.clone(),
+        aliases: ds.aliases.clone(),
+        fingerprint: ds.fingerprint.clone(),
+        effective_cwd: effective_cwd.clone(),
+        stdio_up: Option.None {},
+        http_up: Option.None {},
+        catalog: catalog_empty(),
+        config: ds.config.clone(),
+        state_name: state_name.clone(),
+        last_error: reason.clone(),
+        hint: hint.clone(),
+        ready: false,
+        generation: generation,
+    }
+}
+
+priv fn session_spawn_entry(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    ds: bexec.config.DedupServer,
+    pool_cwd: str,
+    pool_cwd_valid: bool,
+    state_dir: str,
+    default_startup_ms: u64,
+    next_gen: u64,
+) -> SessionUpstream needs {
+    std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys
+} {
+    let startup_ms: u64 = if ds.config.startup_timeout_ms > 0u64 {
+        ds.config.startup_timeout_ms
+    } else if default_startup_ms > 0u64 {
+        default_startup_ms
+    } else {
+        bexec.config.DEFAULT_STARTUP_TIMEOUT_MS
+    }
+
+    let local_logs: LogRing = LogRing.with_capacity(64u64)
+
+    if ds.config.transport is bexec.config.TransportKind.Stdio {
+        let eff_cwd: str = if ds.config.cwd.len > 0u64 {
+            ds.config.cwd.clone()
+        } else if pool_cwd_valid {
+            pool_cwd.clone()
+        } else {
+            return session_make_unavailable(
+                ds,
+                "",
+                "invalid_cwd",
+                "invalid or missing client working directory",
+                "Launch from a valid directory or set cwd in mcp.json",
+                next_gen,
+            )
+        }
+
+        let spawn_cfg: bexec.config.ServerConfig = ds.config.clone()
+        spawn_cfg.cwd = eff_cwd.clone()
+        let secrets: Vec<(str, str)> = slot_load_secrets(state_dir)
+        let spawn_res: Result<(StdioUpstream, DiscoveredCatalog), str> = stdio_spawn_and_discover(
+            spawn_cfg,
+            secrets,
+            startup_ms,
+            mut local_logs,
+        )
+        core_merge_logs(core, local_logs)
+        match move spawn_res {
+            .Ok { value: pair } => {
+                let (u, cat) = pair
+                return SessionUpstream {
+                    slug: ds.canonical_slug.clone(),
+                    aliases: ds.aliases.clone(),
+                    fingerprint: ds.fingerprint.clone(),
+                    effective_cwd: eff_cwd,
+                    stdio_up: Option.Some { value: move u },
+                    http_up: Option.None {},
+                    catalog: cat,
+                    config: ds.config.clone(),
+                    state_name: "ready",
+                    last_error: "",
+                    hint: "",
+                    ready: true,
+                    generation: next_gen,
+                }
+            },
+            .Err { error: err_msg } => {
+                return session_make_unavailable(
+                    ds,
+                    eff_cwd,
+                    "error",
+                    err_msg,
+                    "Check session server command, arguments, and working directory",
+                    next_gen,
+                )
+            },
+        }
+    }
+
+    let vault_opt: Option<bexec.vault.Vault> = slot_open_vault_for_http(state_dir)
+    let vault: bexec.vault.Vault = match move vault_opt {
+        .Some { value: v } => v,
+        .None => {
+            return session_make_unavailable(
+                ds,
+                "",
+                "error",
+                "vault open failed for session HTTP upstream",
+                "Check bexecutor state directory permissions",
+                next_gen,
+            )
+        },
+    }
+    let http_res: Result<(HttpUpstream, DiscoveredCatalog), str> = http_connect_and_discover(
+        ds.config,
+        mut vault,
+        startup_ms,
+        mut local_logs,
+    )
+    bexec.vault.Vault.close(move vault)
+    core_merge_logs(core, local_logs)
+    match http_res {
+        .Ok { value: pair } => {
+            let (hu, cat) = pair
+            SessionUpstream {
+                slug: ds.canonical_slug.clone(),
+                aliases: ds.aliases.clone(),
+                fingerprint: ds.fingerprint.clone(),
+                effective_cwd: "",
+                stdio_up: Option.None {},
+                http_up: Option.Some { value: hu },
+                catalog: cat,
+                config: ds.config.clone(),
+                state_name: "ready",
+                last_error: "",
+                hint: "",
+                ready: true,
+                generation: next_gen,
+            }
+        },
+        .Err { error: err_msg } => {
+            session_make_unavailable(
+                ds,
+                "",
+                "error",
+                err_msg,
+                "Check session HTTP server URL and authentication",
+                next_gen,
+            )
+        },
+    }
+}
+
+/// Reconciles `pool` against the daemon's active session-scoped server configs,
+/// closing removed/changed entries and lazily spawning new entries up to `MAX_SESSION_UPSTREAMS`.
+pub fn session_pool_sync(
+    mut pool: SessionPool,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+) needs {
+    std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys
+} {
+    let (session_cfgs, state_dir, default_startup_ms, _default_tool_ms, _max_name_len) =
+        core_session_config_view(core)
+    if session_cfgs.len() == 0u64 && pool.entries.len() == 0u64 {
+        return
+    }
+
+    let kept_slugs: Vec<str> = Vec.new<str>()
+    let live_count: u64 = 0u64
+    let pending: Vec<SessionUpstream> = session_take_fifo(mut pool.entries)
+
+    loop {
+        match session_pop_opt(mut pending) {
+            .Some { value: entry } => {
+                match session_find_dedup(session_cfgs, entry.slug) {
+                    .Some { value: ds } => {
+                        let must_restart: bool = ds.config.disabled
+                            || entry.fingerprint != ds.fingerprint
+                            || server_needs_slot_restart(entry.config, ds.config)
+                        if must_restart {
+                            session_upstream_close(move entry)
+                            pool.generation += 1u64
+                        } else {
+                            entry.aliases = ds.aliases.clone()
+                            entry.config = ds.config.clone()
+                            if entry.stdio_up is .Some { .. } || entry.http_up is .Some { .. } {
+                                live_count += 1u64
+                            }
+                            kept_slugs.push(entry.slug.clone())
+                            Vec.push_linear(mut pool.entries, move entry)
+                        }
+                    },
+                    .None => {
+                        session_upstream_close(move entry)
+                        pool.generation += 1u64
+                    },
+                }
+            },
+            .None => break,
+        }
+    }
+    Vec.drain_with(move pending, |move e: SessionUpstream| {
+        session_upstream_close(move e)
+    })
+
+    for i in 0..session_cfgs.len() {
+        let ds: bexec.config.DedupServer = session_cfgs[i].clone()
+        if ds.config.disabled {
+            continue
+        }
+        if session_str_in_vec(kept_slugs, ds.canonical_slug) {
+            continue
+        }
+        pool.generation += 1u64
+        let next_gen: u64 = pool.generation
+        if live_count >= MAX_SESSION_UPSTREAMS {
+            let over: SessionUpstream = session_make_unavailable(
+                ds,
+                "",
+                "limit_exceeded",
+                "session server limit exceeded (max ${MAX_SESSION_UPSTREAMS} per connection)",
+                "Reduce scope: session servers or switch some to scope: shared",
+                next_gen,
+            )
+            Vec.push_linear(mut pool.entries, move over)
+            continue
+        }
+        let spawned: SessionUpstream = session_spawn_entry(
+            core,
+            ds,
+            pool.client_cwd,
+            pool.cwd_valid,
+            state_dir,
+            default_startup_ms,
+            next_gen,
+        )
+        if spawned.stdio_up is .Some { .. } || spawned.http_up is .Some { .. } {
+            live_count += 1u64
+        }
+        Vec.push_linear(mut pool.entries, move spawned)
+    }
+}
+
+/// Returns the merged catalog snapshot and server summaries combining the daemon's
+/// shared servers with this connection's `SessionPool`. Zero extra merging when
+/// no session-scoped servers are configured.
+pub fn session_pool_merged_view(
+    mut pool: SessionPool,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+) -> (bexec.proto.CatalogSnapshot, Vec<bexec.proto.ServerSummary>) needs {
+    std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys
+} {
+    session_pool_sync(mut pool, core)
+    let (session_cfgs, _state_dir, _default_startup_ms, _default_tool_ms, max_name_len) =
+        core_session_config_view(core)
+
+    let base_snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+    let base_servers: Vec<bexec.proto.ServerSummary> = core_server_summaries(core)
+    if session_cfgs.len() == 0u64 && pool.entries.len() == 0u64 {
+        return (base_snap, base_servers)
+    }
+
+    let tools: Vec<bexec.proto.RouteEntry> = base_snap.tools.clone()
+    let prompts: Vec<bexec.proto.RouteEntry> = base_snap.prompts.clone()
+    let resources: Vec<bexec.proto.RouteEntry> = base_snap.resources.clone()
+    let templates: Vec<bexec.proto.RouteEntry> = base_snap.resource_templates.clone()
+    let skills: Vec<bexec.proto.RouteEntry> = base_snap.skills.clone()
+    let servers: Vec<bexec.proto.ServerSummary> = base_servers
+
+    let any_private: bool = base_snap.cache_scope_private
+    let min_ttl: u64 = base_snap.min_ttl_ms
+    let seen_ttl: bool = min_ttl > 0u64
+
+    let pending: Vec<SessionUpstream> = session_take_fifo(mut pool.entries)
+    loop {
+        match session_pop_opt(mut pending) {
+            .Some { value: entry } => {
+                if entry.ready && !entry.config.disabled {
+                    if entry.catalog.is_private {
+                        any_private = true
+                    }
+                    if entry.catalog.ttl_ms > 0u64 {
+                        if !seen_ttl || entry.catalog.ttl_ms < min_ttl {
+                            min_ttl = entry.catalog.ttl_ms
+                            seen_ttl = true
+                        }
+                    }
+                    let tcount: u64 = 0u64
+                    for ti in 0..entry.catalog.tools.len() {
+                        let re: bexec.proto.RouteEntry = entry.catalog.tools[ti]
+                        let pub_name: str = bexec.proto.prefix_name(entry.slug, re.raw_name, max_name_len)
+                        if !tool_allowed_by_config(entry.config, re.raw_name, pub_name) {
+                            continue
+                        }
+                        tcount += 1u64
+                        tools.push(bexec.proto.RouteEntry {
+                            server: entry.slug.clone(),
+                            raw_name: re.raw_name.clone(),
+                            public_name: pub_name,
+                            raw_json: re.raw_json.clone(),
+                            schema_hash: re.schema_hash.clone(),
+                        })
+                    }
+                    for pi in 0..entry.catalog.prompts.len() {
+                        let re: bexec.proto.RouteEntry = entry.catalog.prompts[pi]
+                        let pub_name: str = bexec.proto.prefix_name(entry.slug, re.raw_name, max_name_len)
+                        prompts.push(bexec.proto.RouteEntry {
+                            server: entry.slug.clone(),
+                            raw_name: re.raw_name.clone(),
+                            public_name: pub_name,
+                            raw_json: re.raw_json.clone(),
+                            schema_hash: re.schema_hash.clone(),
+                        })
+                    }
+                    for ri in 0..entry.catalog.resources.len() {
+                        let re: bexec.proto.RouteEntry = entry.catalog.resources[ri]
+                        let pub_uri: str = bexec.proto.prefix_resource_uri(entry.slug, re.raw_name)
+                        resources.push(bexec.proto.RouteEntry {
+                            server: entry.slug.clone(),
+                            raw_name: re.raw_name.clone(),
+                            public_name: pub_uri,
+                            raw_json: re.raw_json.clone(),
+                            schema_hash: re.schema_hash.clone(),
+                        })
+                    }
+                    for tmi in 0..entry.catalog.templates.len() {
+                        let re: bexec.proto.RouteEntry = entry.catalog.templates[tmi]
+                        let pub_uri: str = bexec.proto.prefix_resource_uri(entry.slug, re.raw_name)
+                        templates.push(bexec.proto.RouteEntry {
+                            server: entry.slug.clone(),
+                            raw_name: re.raw_name.clone(),
+                            public_name: pub_uri,
+                            raw_json: re.raw_json.clone(),
+                            schema_hash: re.schema_hash.clone(),
+                        })
+                    }
+                    for si in 0..entry.catalog.skills.len() {
+                        let re: bexec.proto.RouteEntry = entry.catalog.skills[si]
+                        let pub_uri: str = bexec.proto.prefix_resource_uri(entry.slug, re.raw_name)
+                        skills.push(bexec.proto.RouteEntry {
+                            server: entry.slug.clone(),
+                            raw_name: re.raw_name.clone(),
+                            public_name: pub_uri,
+                            raw_json: re.raw_json.clone(),
+                            schema_hash: re.schema_hash.clone(),
+                        })
+                    }
+                    servers.push(bexec.proto.ServerSummary {
+                        slug: entry.slug.clone(),
+                        aliases: entry.aliases.clone(),
+                        state: "ready",
+                        ready: true,
+                        tool_count: tcount,
+                        reason: "",
+                        hint: "",
+                        description: entry.catalog.instructions.clone(),
+                    })
+                } else {
+                    servers.push(bexec.proto.ServerSummary {
+                        slug: entry.slug.clone(),
+                        aliases: entry.aliases.clone(),
+                        state: entry.state_name.clone(),
+                        ready: false,
+                        tool_count: 0u64,
+                        reason: entry.last_error.clone(),
+                        hint: entry.hint.clone(),
+                        description: "",
+                    })
+                }
+                Vec.push_linear(mut pool.entries, move entry)
+            },
+            .None => break,
+        }
+    }
+    Vec.drain_with(move pending, |move e: SessionUpstream| {
+        session_upstream_close(move e)
+    })
+
+    for di in 0..session_cfgs.len() {
+        let ds: bexec.config.DedupServer = session_cfgs[di]
+        if ds.config.disabled {
+            servers.push(bexec.proto.ServerSummary {
+                slug: ds.canonical_slug.clone(),
+                aliases: ds.aliases.clone(),
+                state: "disabled",
+                ready: false,
+                tool_count: 0u64,
+                reason: "server is disabled in configuration",
+                hint: "Run: bexecutor servers enable ${ds.canonical_slug}",
+                description: "",
+            })
+        }
+    }
+
+    let merged_snap: bexec.proto.CatalogSnapshot = bexec.proto.CatalogSnapshot.from_routes(
+        move tools,
+        move prompts,
+        move resources,
+        move templates,
+        move skills,
+        base_snap.generation + pool.generation,
+        min_ttl,
+        any_private,
+    )
+    (merged_snap, servers)
+}
+
+/// Dispatches an upstream JSON-RPC call to a session-scoped server owned by `pool`.
+/// Returns `None` if `server_slug` is not a session-scoped server in `pool`.
+pub fn session_pool_send_rpc(
+    mut pool: SessionPool,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    server_slug: str,
+    method: str,
+    raw_name: str,
+    body_json: str,
+) -> Option<(bool, str, i64, str, Option<str>, u64)> needs {
+    std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys
+} {
+    session_pool_sync(mut pool, core)
+    if pool.entries.len() == 0u64 {
+        return Option.None {}
+    }
+
+    let (_session_cfgs, state_dir, _default_startup_ms, default_tool_ms, _max_name_len) =
+        core_session_config_view(core)
+    let fallback_ms: u64 = if default_tool_ms > 0u64 {
+        default_tool_ms
+    } else {
+        bexec.config.DEFAULT_TOOL_TIMEOUT_MS
+    }
+
+    let result_opt: Option<(bool, str, i64, str, Option<str>, u64)> = Option.None {}
+    let pending: Vec<SessionUpstream> = session_take_fifo(mut pool.entries)
+
+    loop {
+        match session_pop_opt(mut pending) {
+            .Some { value: entry } => {
+                if result_opt is .None && entry.slug == server_slug {
+                    let timeout_ms: u64 = if entry.config.timeout_ms > 0u64 {
+                        entry.config.timeout_ms
+                    } else {
+                        fallback_ms
+                    }
+                    if !entry.ready {
+                        let em: str = if entry.last_error.len > 0u64 {
+                            entry.last_error.clone()
+                        } else {
+                            "session server ${entry.slug} is unavailable"
+                        }
+                        result_opt = Option.Some {
+                            value: (false, "", bexec.proto.ERR_INTERNAL_ERROR, em, Option.None {}, entry.generation),
+                        }
+                        Vec.push_linear(mut pool.entries, move entry)
+                        continue
+                    }
+
+                    let SessionUpstream {
+                        slug,
+                        aliases,
+                        fingerprint,
+                        effective_cwd,
+                        stdio_up,
+                        http_up,
+                        catalog,
+                        config,
+                        state_name,
+                        last_error,
+                        hint,
+                        ready,
+                        generation,
+                    } = entry
+
+                    let new_http: Option<HttpUpstream> = http_up
+                    let new_catalog: DiscoveredCatalog = catalog
+                    let new_state: str = state_name
+                    let new_err: str = last_error
+                    let new_ready: bool = ready
+                    let new_gen: u64 = generation
+
+                    let new_stdio: Option<StdioUpstream> = match move stdio_up {
+                        .Some { value: u } => {
+                            let local_logs: LogRing = LogRing.with_capacity(32u64)
+                            let call_res: Result<str, str> = stdio_send_request(
+                                mut u,
+                                method,
+                                body_json,
+                                timeout_ms,
+                                mut local_logs,
+                            )
+                            core_merge_logs(core, local_logs)
+                            match call_res {
+                                .Ok { value: res_json } => {
+                                    if u.tools_list_changed {
+                                        u.tools_list_changed = false
+                                        let ref_logs: LogRing = LogRing.with_capacity(16u64)
+                                        let ref_res: Result<Vec<bexec.proto.RouteEntry>, str> =
+                                            stdio_refresh_tools(mut u, timeout_ms, mut ref_logs)
+                                        core_merge_logs(core, ref_logs)
+                                        if ref_res is .Ok { value: new_tools } {
+                                            new_catalog.tools = new_tools
+                                            new_gen += 1u64
+                                            pool.generation += 1u64
+                                        }
+                                    }
+                                    result_opt = Option.Some {
+                                        value: (true, res_json, 0i64, "", Option.None {}, new_gen),
+                                    }
+                                    Option.Some { value: move u }
+                                },
+                                .Err { error: err_msg } => {
+                                    match parse_rpc_error_from_actor_err(err_msg) {
+                                        .Some { value: triple } => {
+                                            let (ec, em, ed) = triple
+                                            result_opt = Option.Some {
+                                                value: (false, "", ec, em, ed, new_gen),
+                                            }
+                                            Option.Some { value: move u }
+                                        },
+                                        .None => {
+                                            let _code: i64 = stdio_shutdown(move u)
+                                            new_ready = false
+                                            new_state = "crashed"
+                                            new_err = err_msg.clone()
+                                            new_gen += 1u64
+                                            pool.generation += 1u64
+                                            result_opt = Option.Some {
+                                                value: (false, "", bexec.proto.ERR_INTERNAL_ERROR, err_msg, Option.None {}, new_gen),
+                                            }
+                                            Option.None {}
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                        .None => {
+                            match new_http.clone() {
+                                .Some { value: hu } => {
+                                    let local_logs: LogRing = LogRing.with_capacity(32u64)
+                                    match slot_open_vault_for_http(state_dir) {
+                                        .Some { value: v } => {
+                                            let hu_mut: HttpUpstream = hu.clone()
+                                            let call_res: Result<str, str> = http_send_request(
+                                                mut hu_mut,
+                                                method,
+                                                raw_name,
+                                                body_json,
+                                                mut v,
+                                                timeout_ms,
+                                                mut local_logs,
+                                            )
+                                            bexec.vault.Vault.close(move v)
+                                            core_merge_logs(core, local_logs)
+                                            match call_res {
+                                                .Ok { value: res_json } => {
+                                                    new_http = Option.Some { value: hu_mut }
+                                                    result_opt = Option.Some {
+                                                        value: (true, res_json, 0i64, "", Option.None {}, new_gen),
+                                                    }
+                                                },
+                                                .Err { error: err_msg } => {
+                                                    match parse_rpc_error_from_actor_err(err_msg) {
+                                                        .Some { value: triple } => {
+                                                            let (ec, em, ed) = triple
+                                                            new_http = Option.Some { value: hu_mut }
+                                                            result_opt = Option.Some {
+                                                                value: (false, "", ec, em, ed, new_gen),
+                                                            }
+                                                        },
+                                                        .None => {
+                                                            new_http = Option.None {}
+                                                            new_ready = false
+                                                            new_state = "error"
+                                                            new_err = err_msg.clone()
+                                                            new_gen += 1u64
+                                                            pool.generation += 1u64
+                                                            result_opt = Option.Some {
+                                                                value: (false, "", bexec.proto.ERR_INTERNAL_ERROR, err_msg, Option.None {}, new_gen),
+                                                            }
+                                                        },
+                                                    }
+                                                },
+                                            }
+                                        },
+                                        .None => {
+                                            result_opt = Option.Some {
+                                                value: (false, "", bexec.proto.ERR_INTERNAL_ERROR, "vault open failed", Option.None {}, new_gen),
+                                            }
+                                        },
+                                    }
+                                },
+                                .None => {
+                                    result_opt = Option.Some {
+                                        value: (false, "", bexec.proto.ERR_INTERNAL_ERROR, "session upstream not connected", Option.None {}, new_gen),
+                                    }
+                                },
+                            }
+                            Option.None {}
+                        },
+                    }
+
+                    let rebuilt: SessionUpstream = SessionUpstream {
+                        slug: slug,
+                        aliases: aliases,
+                        fingerprint: fingerprint,
+                        effective_cwd: effective_cwd,
+                        stdio_up: move new_stdio,
+                        http_up: new_http,
+                        catalog: new_catalog,
+                        config: config,
+                        state_name: new_state,
+                        last_error: new_err,
+                        hint: hint,
+                        ready: new_ready,
+                        generation: new_gen,
+                    }
+                    Vec.push_linear(mut pool.entries, move rebuilt)
+                } else {
+                    Vec.push_linear(mut pool.entries, move entry)
+                }
+            },
+            .None => break,
+        }
+    }
+    Vec.drain_with(move pending, |move e: SessionUpstream| {
+        session_upstream_close(move e)
+    })
+
+    result_opt
+}
