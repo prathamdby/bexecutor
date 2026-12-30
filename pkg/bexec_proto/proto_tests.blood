@@ -790,7 +790,7 @@ test "static tools/list encodes describe, execute, search in UTF-8 byte order fo
     assert mod_json.contains("\"resultType\":\"complete\"")
     assert mod_json.contains("\"ttlMs\":0")
     assert mod_json.contains("\"cacheScope\":\"private\"")
-    assert mod_json.contains("\"outputSchema\"")
+    assert !mod_json.contains("\"outputSchema\"")
     assert is_meta_tool("search") && is_meta_tool("describe") && is_meta_tool("execute")
     assert !is_meta_tool("github__list_issues")
 
@@ -960,14 +960,23 @@ test "describe_tools_json returns full schemas, deduplicates, and suggests neare
     let err_typo: str = format_unknown_tool_error(snap, servers, "linear__creat_issue")
     assert err_typo.contains("Closest matches: linear__create_issue")
 
-    // structuredContent omitted on 2025-03-26, present on 2025-11-25 and 2026-07-28
+    // structuredContent omitted across all five protocol revisions; payload sits only in content[0].text
+    let r2411: str = build_meta_tool_json_result("{\"ok\":true}", .Legacy, .V2024_11_05, "bexecutor", "0.1.0")
+    assert !r2411.contains("\"structuredContent\"")
+    assert r2411.contains("\"text\":\"{\\\"ok\\\":true}\"")
     let r2503: str = build_meta_tool_json_result("{\"ok\":true}", .Legacy, .V2025_03_26, "bexecutor", "0.1.0")
     assert !r2503.contains("\"structuredContent\"")
+    assert r2503.contains("\"text\":\"{\\\"ok\\\":true}\"")
+    let r2506: str = build_meta_tool_json_result("{\"ok\":true}", .Legacy, .V2025_06_18, "bexecutor", "0.1.0")
+    assert !r2506.contains("\"structuredContent\"")
+    assert r2506.contains("\"text\":\"{\\\"ok\\\":true}\"")
     let r2511: str = build_meta_tool_json_result("{\"ok\":true}", .Legacy, .V2025_11_25, "bexecutor", "0.1.0")
-    assert r2511.contains("\"structuredContent\":{\"ok\":true}")
+    assert !r2511.contains("\"structuredContent\"")
+    assert r2511.contains("\"text\":\"{\\\"ok\\\":true}\"")
     let r2607: str = build_meta_tool_json_result("{\"ok\":true}", .Modern, .V2026_07_28, "bexecutor", "0.1.0")
     assert r2607.contains("\"resultType\":\"complete\"")
-    assert r2607.contains("\"structuredContent\":{\"ok\":true}")
+    assert !r2607.contains("\"structuredContent\"")
+    assert r2607.contains("\"text\":\"{\\\"ok\\\":true}\"")
 }
 
 test "build_meta_tool_error_result preserves isError and era framing" {
