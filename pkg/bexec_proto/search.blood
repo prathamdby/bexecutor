@@ -973,6 +973,14 @@ priv fn encode_unavailable_servers_json(servers: Vec<ServerSummary>, server_filt
     out.into_str_lossy()
 }
 
+priv fn short_schema_hash(full_hash: str) -> str {
+    if full_hash.len() <= 12 {
+        return full_hash.clone()
+    }
+    let pref: view str = full_hash[0..12]
+    pref.to_owned()
+}
+
 priv fn encode_search_item_json(entry: RouteEntry) -> str {
     let desc: str = ""
     let input_sig: str = "{}"
@@ -987,7 +995,8 @@ priv fn encode_search_item_json(entry: RouteEntry) -> str {
             input_trunc = byte_trunc || sig_lossy
         }
     }
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(desc.len() + input_sig.len() + 128)
+    let shash: str = short_schema_hash(entry.schema_hash)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(desc.len() + input_sig.len() + 160)
     out.push_str("{\"name\":")
     std.json.push_str(mut out, entry.public_name)
     out.push_str(",\"server\":")
@@ -998,6 +1007,8 @@ priv fn encode_search_item_json(entry: RouteEntry) -> str {
     std.json.push_str(mut out, desc)
     out.push_str(",\"input\":")
     std.json.push_str(mut out, input_sig)
+    out.push_str(",\"schema_hash\":")
+    std.json.push_str(mut out, shash)
     if input_trunc {
         out.push_str(",\"input_truncated\":true")
     }
@@ -1292,7 +1303,7 @@ pub fn search_catalog_json(
     }
 
     let items_str: str = items_buf.into_str_lossy()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items_str.len() + servers_json.len() + unavail_json.len() + 192)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items_str.len() + servers_json.len() + unavail_json.len() + 224)
     out.push_str("{\"items\":")
     out.push_str(items_str)
     out.push_str(",\"servers\":")
@@ -1305,6 +1316,8 @@ pub fn search_catalog_json(
     out.push_u64(remaining)
     out.push_str(",\"next\":")
     out.push_str(next_json)
+    out.push_str(",\"catalog_generation\":")
+    out.push_u64(snap.generation)
     out.push_byte('}')
     out.into_str_lossy()
 }
@@ -1396,6 +1409,8 @@ pub fn describe_tools_json(
                 std.json.push_str(mut items_buf, desc)
                 items_buf.push_str(",\"input\":")
                 std.json.push_str(mut items_buf, input_sig)
+                items_buf.push_str(",\"schema_hash\":")
+                std.json.push_str(mut items_buf, short_schema_hash(route.schema_hash))
                 items_buf.push_str(",\"inputSchema\":")
                 items_buf.push_str(input_schema_json)
                 if !output_schema_json.is_empty() {
@@ -1440,13 +1455,270 @@ pub fn describe_tools_json(
 
     let items_str: str = items_buf.into_str_lossy()
     let miss_str: str = miss_buf.into_str_lossy()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items_str.len() + miss_str.len() + 32)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items_str.len() + miss_str.len() + 64)
     out.push_str("{\"items\":")
     out.push_str(items_str)
     out.push_str(",\"missing\":")
     out.push_str(miss_str)
+    out.push_str(",\"catalog_generation\":")
+    out.push_u64(snap.generation)
     out.push_byte('}')
     out.into_str_lossy()
+}
+
+/// Formats the live compact input signature and short schema hash for error recovery.
+pub fn format_tool_schema_hint(entry: RouteEntry) -> str {
+    let sig: str = "{}"
+    if parse_json_object(entry.raw_json) is .Some(obj) {
+        if obj_get_cloned(obj, "inputSchema") is .Some(schema) {
+            let (full_sig, _) = format_compact_input_signature_with_loss(schema)
+            let (capped, _) = truncate_utf8(full_sig, SEARCH_INPUT_MAX_BYTES)
+            sig = capped
+        }
+    }
+    let h: str = short_schema_hash(entry.schema_hash)
+    if h.is_empty() {
+        return "Expected input for '${entry.public_name}': ${sig}"
+    }
+    "Expected input for '${entry.public_name}' (schema_hash ${h}): ${sig}"
+}
+
+priv fn schema_has_complex_keywords(schema: std.json.Value) -> bool {
+    std.json.Value.get_view(schema, "$$ref") is .Some(_)
+        || std.json.Value.get_view(schema, "oneOf") is .Some(_)
+        || std.json.Value.get_view(schema, "anyOf") is .Some(_)
+        || std.json.Value.get_view(schema, "allOf") is .Some(_)
+        || std.json.Value.get_view(schema, "not") is .Some(_)
+        || std.json.Value.get_view(schema, "patternProperties") is .Some(_)
+        || std.json.Value.get_view(schema, "if") is .Some(_)
+        || std.json.Value.get_view(schema, "dependentSchemas") is .Some(_)
+        || std.json.Value.get_view(schema, "dependentRequired") is .Some(_)
+}
+
+priv fn is_json_integer_text(text: str) -> bool {
+    let b: [u8] = text
+    let dot_idx: u64 = b.len
+    for i in 0..b.len {
+        let c: u8 = b[i]
+        if c == 'e' || c == 'E' {
+            return true
+        }
+        if c == '.' {
+            dot_idx = i
+            break
+        }
+    }
+    if dot_idx == b.len {
+        return true
+    }
+    for j in (dot_idx + 1)..b.len {
+        let c: u8 = b[j]
+        if c == 'e' || c == 'E' {
+            return true
+        }
+        if c != '0' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn json_value_kind(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "boolean",
+        .Number { value: n } => if is_json_integer_text(n.text) { "integer" } else { "number" },
+        .Str { .. } => "string",
+        .List { .. } => "array",
+        .Object { .. } => "object",
+    }
+}
+
+priv fn value_matches_json_type(v: std.json.Value, ty: str) -> bool {
+    if ty == "string" {
+        return v is .Str
+    }
+    if ty == "boolean" {
+        return v is .Bool
+    }
+    if ty == "array" {
+        return v is .List
+    }
+    if ty == "object" {
+        return v is .Object
+    }
+    if ty == "null" {
+        return v is .Null
+    }
+    if ty == "number" {
+        return v is .Number
+    }
+    if ty == "integer" {
+        match v {
+            .Number { value: n } => return is_json_integer_text(n.text),
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn check_property_type(prop_schema: std.json.Value, val: std.json.Value) -> Option<str> {
+    if !(prop_schema is .Object) || schema_has_complex_keywords(prop_schema) {
+        return .None
+    }
+    let Some(type_val) = obj_get_cloned(prop_schema, "type") else {
+        return .None
+    }
+    match type_val {
+        .Str { value: ty } => {
+            if value_matches_json_type(val, ty) {
+                .None
+            } else {
+                .Some(ty)
+            }
+        },
+        .List { items } => {
+            if items.len() == 0 {
+                return .None
+            }
+            let expected: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+            let saw_type: bool = false
+            for i in 0..items.len() {
+                match items.get(i) {
+                    .Str { value: ty } => {
+                        if value_matches_json_type(val, ty) {
+                            return .None
+                        }
+                        if saw_type { expected.push_str("|") }
+                        expected.push_str(ty)
+                        saw_type = true
+                    },
+                    _ => return .None,
+                }
+            }
+            if saw_type { .Some(expected.into_str_lossy()) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn push_joined_list(mut out: std.bytes.Bytes, items: [str]) {
+    for i in 0..items.len {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(items[i])
+    }
+}
+
+/// Performs narrow structural pre-flight validation against simple object root schemas.
+/// Bypasses complex schemas (`$ref`, `oneOf`, `anyOf`, `allOf`, `not`, `patternProperties`)
+/// to avoid false positives, and returns an actionable error with live input signature on mismatch.
+pub fn preflight_validate_tool_args(entry: RouteEntry, args: std.json.Value) -> Option<str> {
+    let Some(tool_obj) = parse_json_object(entry.raw_json) else { return .None }
+    let Some(schema) = obj_get_cloned(tool_obj, "inputSchema") else { return .None }
+    if !(schema is .Object) || schema_has_complex_keywords(schema) {
+        return .None
+    }
+    if obj_get_cloned(schema, "type") is .Some(tv) {
+        match tv {
+            .Str { value: root_ty } => {
+                if root_ty != "object" { return .None }
+            },
+            .List { items } => {
+                let allows_obj: bool = for i in 0..items.len() {
+                    if items.get(i) is .Str { value: s } && s == "object" {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !allows_obj { return .None }
+            },
+            _ => return .None,
+        }
+    }
+    if !(args is .Object) {
+        let hint: str = format_tool_schema_hint(entry)
+        return .Some("Invalid arguments for '${entry.public_name}': expected JSON object. ${hint}")
+    }
+
+    let missing: Vec<str> = []
+    if obj_get_cloned(schema, "required") is .Some(.List { items: req_items }) {
+        for i in 0..req_items.len() {
+            if req_items.get(i) is .Str { value: req_key } {
+                if std.json.Value.get_view(args, req_key) is .None {
+                    missing.push(req_key.clone())
+                }
+            }
+        }
+    }
+
+    let props_opt: Option<std.json.Value> = match obj_get_cloned(schema, "properties") {
+        .Some(pv) if pv is .Object => .Some(pv),
+        _ => .None,
+    }
+    let disallow_extra: bool = match obj_get_cloned(schema, "additionalProperties") {
+        .Some(.Bool { value: false }) => true,
+        _ => false,
+    }
+
+    let extra: Vec<str> = []
+    let bad_types: Vec<str> = []
+    match args {
+        .Object { keys: arg_keys, values: arg_vals } => {
+            let n: u64 = std.num.min<u64>(arg_keys.len(), arg_vals.len())
+            for i in 0..n {
+                let ak: str = arg_keys.get(i).clone()
+                if props_opt is .Some(props) {
+                    match obj_get_cloned(props, ak) {
+                        .Some(prop_schema) => {
+                            let av: std.json.Value = arg_vals.get(i).clone()
+                            if check_property_type(prop_schema, av) is .Some(expected_ty) {
+                                let got_ty: str = json_value_kind(av)
+                                bad_types.push("${ak} (expected ${expected_ty}, got ${got_ty})")
+                            }
+                        },
+                        .None => {
+                            if disallow_extra {
+                                extra.push(ak)
+                            }
+                        },
+                    }
+                } else if disallow_extra {
+                    extra.push(ak)
+                }
+            }
+        },
+        _ => (),
+    }
+
+    if missing.is_empty() && extra.is_empty() && bad_types.is_empty() {
+        return .None
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_str("Invalid arguments for '")
+    out.push_str(entry.public_name)
+    out.push_str("': ")
+    let need_sep: bool = false
+    if !missing.is_empty() {
+        out.push_str("missing required field(s): ")
+        push_joined_list(mut out, missing.view_of())
+        need_sep = true
+    }
+    if !extra.is_empty() {
+        if need_sep { out.push_str("; ") }
+        out.push_str("unexpected field(s): ")
+        push_joined_list(mut out, extra.view_of())
+        need_sep = true
+    }
+    if !bad_types.is_empty() {
+        if need_sep { out.push_str("; ") }
+        out.push_str("type mismatch: ")
+        push_joined_list(mut out, bad_types.view_of())
+    }
+    out.push_str(". ")
+    out.push_str(format_tool_schema_hint(entry))
+    .Some(out.into_str_lossy())
 }
 
 /// Formats an actionable error string when `execute` cannot resolve `tool_name`.

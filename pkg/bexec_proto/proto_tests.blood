@@ -1039,3 +1039,107 @@ test "format_compact_input_signature_with_loss handles allOf and flags lossy sch
     assert search_out.contains("\"input_truncated\":true")
 }
 
+test "search and describe expose catalog_generation and 12-hex schema_hash" {
+    let full_hash: str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let tools: Vec<RouteEntry> = [
+        RouteEntry {
+            server: "linear",
+            raw_name: "create_issue",
+            public_name: "linear__create_issue",
+            raw_json: "{\"name\":\"create_issue\",\"description\":\"Create issue\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"title\":{\"type\":\"string\"}}}}",
+            schema_hash: full_hash.clone(),
+        },
+    ]
+    let snap: CatalogSnapshot = CatalogSnapshot.from_routes(move tools, [], [], [], [], 7, 0, true)
+    let servers: Vec<ServerSummary> = [
+        ServerSummary { slug: "linear", aliases: [], state: "ready", ready: true, tool_count: 1, reason: "", hint: "", description: "" },
+    ]
+    let s_out: str = search_catalog_json(snap, servers, SearchRequest { query: "issue", server: "", limit: 10, offset: 0 })
+    assert s_out.contains("\"catalog_generation\":7")
+    assert s_out.contains("\"schema_hash\":\"abcdef012345\"")
+    assert !s_out.contains(full_hash)
+
+    let d_out: str = describe_tools_json(snap, servers, ["linear__create_issue"])
+    assert d_out.contains("\"catalog_generation\":7")
+    assert d_out.contains("\"schema_hash\":\"abcdef012345\"")
+    assert !d_out.contains(full_hash)
+}
+
+test "preflight_validate_tool_args checks simple schemas and bypasses complex ones" {
+    let strict_entry: RouteEntry = RouteEntry {
+        server: "api",
+        raw_name: "create",
+        public_name: "api__create",
+        raw_json: "{\"name\":\"create\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"title\",\"count\"],\"properties\":{\"title\":{\"type\":\"string\"},\"count\":{\"type\":\"integer\"},\"score\":{\"type\":\"number\"},\"flag\":{\"type\":\"boolean\"},\"tags\":{\"type\":\"array\"},\"meta\":{\"type\":[\"object\",\"null\"]}}}}",
+        schema_hash: "11223344556677889900",
+    }
+
+    // Valid call (integers accepted for both integer and number; 1.0 and 1e2 accepted for integer)
+    let ok_args: std.json.Value = std.json.Value.parse("{\"title\":\"hi\",\"count\":3,\"score\":5,\"flag\":true,\"tags\":[\"a\"],\"meta\":null}") ?? std.json.Value.Null
+    assert preflight_validate_tool_args(strict_entry, ok_args) is .None
+    let ok_float_int: std.json.Value = std.json.Value.parse("{\"title\":\"hi\",\"count\":2.0,\"score\":1.5}") ?? std.json.Value.Null
+    assert preflight_validate_tool_args(strict_entry, ok_float_int) is .None
+    let ok_exp_int: std.json.Value = std.json.Value.parse("{\"title\":\"hi\",\"count\":1e2}") ?? std.json.Value.Null
+    assert preflight_validate_tool_args(strict_entry, ok_exp_int) is .None
+
+    // Missing required fields
+    let empty_obj: std.json.Value = std.json.Value.parse("{}") ?? std.json.Value.Null
+    match preflight_validate_tool_args(strict_entry, empty_obj) {
+        .Some(msg) => {
+            assert msg.contains("missing required field(s): title, count")
+            assert msg.contains("schema_hash 112233445566")
+            assert msg.contains("title: string")
+        },
+        .None => assert false,
+    }
+
+    // Unexpected extra field when additionalProperties is false
+    let extra_args: std.json.Value = std.json.Value.parse("{\"title\":\"hi\",\"count\":1,\"bogus\":true}") ?? std.json.Value.Null
+    match preflight_validate_tool_args(strict_entry, extra_args) {
+        .Some(msg) => assert msg.contains("unexpected field(s): bogus"),
+        .None => assert false,
+    }
+
+    // Primitive type mismatches including fractional float for integer
+    let bad_type_args: std.json.Value = std.json.Value.parse("{\"title\":123,\"count\":1.5,\"score\":\"nope\"}") ?? std.json.Value.Null
+    match preflight_validate_tool_args(strict_entry, bad_type_args) {
+        .Some(msg) => {
+            assert msg.contains("title (expected string, got integer)")
+            assert msg.contains("count (expected integer, got number)")
+            assert msg.contains("score (expected number, got string)")
+        },
+        .None => assert false,
+    }
+
+    // Open additionalProperties allows extra keys
+    let open_entry: RouteEntry = RouteEntry {
+        server: "api",
+        raw_name: "open_op",
+        public_name: "api__open_op",
+        raw_json: "{\"name\":\"open_op\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}}",
+        schema_hash: "aabbccddeeff0011",
+    }
+    let open_args: std.json.Value = std.json.Value.parse("{\"id\":\"1\",\"extra\":42}") ?? std.json.Value.Null
+    assert preflight_validate_tool_args(open_entry, open_args) is .None
+
+    // Complex root schemas ($ref, oneOf, anyOf, allOf, not, patternProperties) bypass preflight
+    let complex_schemas: Vec<str> = [
+        "{\"name\":\"x\",\"inputSchema\":{\"$$ref\":\"#/$$defs/A\",\"required\":[\"a\"]}}",
+        "{\"name\":\"x\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"a\"],\"oneOf\":[{\"properties\":{\"a\":{\"type\":\"string\"}}}]}}",
+        "{\"name\":\"x\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"a\"],\"anyOf\":[{\"properties\":{\"a\":{\"type\":\"string\"}}}]}}",
+        "{\"name\":\"x\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"a\"],\"allOf\":[{\"properties\":{\"a\":{\"type\":\"string\"}}}]}}",
+        "{\"name\":\"x\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"a\"],\"not\":{\"required\":[\"b\"]}}}",
+        "{\"name\":\"x\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"a\"],\"patternProperties\":{\"^x-\":{\"type\":\"string\"}}}}",
+    ]
+    for ci in 0..complex_schemas.len() {
+        let ce: RouteEntry = RouteEntry {
+            server: "api",
+            raw_name: "x",
+            public_name: "api__x",
+            raw_json: complex_schemas[ci].clone(),
+            schema_hash: "deadbeef1234",
+        }
+        assert preflight_validate_tool_args(ce, empty_obj) is .None
+    }
+}
+

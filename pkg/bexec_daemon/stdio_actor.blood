@@ -234,6 +234,7 @@ pub struct RpcWait {
     pub dead: bool,
     pub exit_code: i64,
     pub transport_error: str,
+    pub tools_list_changed: bool,
 }
 
 pub fn rpc_wait_new() -> RpcWait {
@@ -247,6 +248,7 @@ pub fn rpc_wait_new() -> RpcWait {
         dead: false,
         exit_code: 0i64,
         transport_error: "",
+        tools_list_changed: false,
     }
 }
 
@@ -318,11 +320,18 @@ priv fn stdio_handle_line(
         },
     }
     if meta.kind is bexec.proto.MsgKind.Notification {
+        let note_method: str = bexec.proto.decode_str_span(line, meta.method_span) ?? ""
+        if note_method == "notifications/tools/list_changed" {
+            w.tools_list_changed = true
+        }
         logs.push(now_ms, "debug", slug.clone(), "upstream notification: ${line_to_str(line)}", secrets)
         return false
     }
     if meta.kind is bexec.proto.MsgKind.Request {
         logs.push(now_ms, "debug", slug.clone(), "upstream request ignored: ${line_to_str(line)}", secrets)
+        return false
+    }
+    if w.got {
         return false
     }
     if meta.kind is bexec.proto.MsgKind.Response || meta.kind is bexec.proto.MsgKind.ErrorResponse {
@@ -583,6 +592,7 @@ pub linear struct StdioUpstream {
     pub out_buf: std.bytes.Bytes,
     pub err_buf: std.bytes.Bytes,
     pub line_buf: std.bytes.Bytes,
+    pub tools_list_changed: bool,
 }
 
 /// Drains any buffered stderr bytes from the child pipe into the bounded ring. Returns bytes read.
@@ -654,7 +664,7 @@ priv fn stdio_rpc_exchange(
                     let chunk: [u8] = u.out_buf.view_of()
                     let n: u64 = chunk.len
                     let pos: u64 = 0u64
-                    while pos < n && !w.got {
+                    while pos < n {
                         let step = u.framer.feed(chunk[pos..n], mut u.line_buf)
                         match step {
                             .Line { consumed } => {
@@ -671,7 +681,6 @@ priv fn stdio_rpc_exchange(
                                 u.line_buf.clear()
                                 if done {
                                     w.got = true
-                                    break
                                 }
                                 if consumed == 0u64 { break }
                                 pos += consumed
@@ -720,8 +729,79 @@ priv fn stdio_rpc_exchange(
         }
         std.sys.Clock.sleep(std.time.millis(1))
     }
+    if w.tools_list_changed {
+        u.tools_list_changed = true
+    }
     let _final_drain: u64 = stdio_drain_stderr(mut u)
     w
+}
+
+/// Non-blockingly drains unsolicited stdout notifications while a STDIO upstream is idle.
+/// Returns true if `notifications/tools/list_changed` has been observed and awaits refresh.
+pub fn stdio_poll_notifications(mut u: StdioUpstream, mut logs: LogRing) -> bool
+    needs { std.sys.Clock }
+{
+    let w: RpcWait = rpc_wait_new()
+    w.got = true
+    for _chunk_i in 0..64u64 {
+        let ores: Result<u64, std.sys.IoError> = try {
+            u.out_buf.clear()
+            Result.Ok { value: std.sys.IoChild.read_stdout_within(mut u.child, mut u.out_buf, 0u64)? }
+        } catch { e => Result.Err { error: e } }
+        match ores {
+            .Ok { value: on } => {
+                if on == 0u64 { break }
+                let chunk: [u8] = u.out_buf.view_of()
+                let n: u64 = chunk.len
+                let pos: u64 = 0u64
+                while pos < n {
+                    let step = u.framer.feed(chunk[pos..n], mut u.line_buf)
+                    match step {
+                        .Line { consumed } => {
+                            let line_b: [u8] = u.line_buf.view_of()
+                            let _ = stdio_handle_line(
+                                mut w,
+                                line_b,
+                                0u64,
+                                u.slug,
+                                mut logs,
+                                mut u.stderr_ring,
+                                u.secrets.view_of(),
+                            )
+                            u.line_buf.clear()
+                            if consumed == 0u64 { break }
+                            pos += consumed
+                        },
+                        .TooLong { consumed } => {
+                            let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                            logs.push(now_ms, "warn", u.slug, "stdout overlong line discarded", u.secrets.view_of())
+                            if consumed == 0u64 { break }
+                            pos += consumed
+                        },
+                        .NeedMore => break,
+                    }
+                }
+            },
+            .Err { .. } => break,
+        }
+    }
+    if w.tools_list_changed {
+        u.tools_list_changed = true
+    }
+    u.tools_list_changed
+}
+
+/// Re-fetches `tools/list` from an open STDIO upstream handle without restarting the process.
+pub fn stdio_refresh_tools(
+    mut u: StdioUpstream,
+    timeout_ms: u64,
+    mut logs: LogRing,
+) -> Result<Vec<bexec.proto.RouteEntry>, str> needs { std.sys.Process, std.sys.Clock } {
+    let tools_json: str = match stdio_discover_paginated(mut u, "tools/list", "tools", timeout_ms, mut logs) {
+        .Ok { value: r } => r,
+        .Err { error: msg } => return Result.Err { error: msg },
+    }
+    Result.Ok { value: catalog_parse_list(tools_json, "tools", u.slug, CATALOG_KIND_TOOL) }
 }
 
 /// Sends one JSON-RPC request; `body_json` is the JSON params object (e.g. `"{}"`).
@@ -922,6 +1002,7 @@ pub fn stdio_spawn_and_discover(
         out_buf: std.bytes.Bytes.new(),
         err_buf: std.bytes.Bytes.new(),
         line_buf: std.bytes.Bytes.new(),
+        tools_list_changed: false,
     }
     let prefer_modern: bool = cfg.protocol is bexec.config.ProtocolPref.Modern2026
     let force_legacy: bool = cfg.protocol is bexec.config.ProtocolPref.Legacy
