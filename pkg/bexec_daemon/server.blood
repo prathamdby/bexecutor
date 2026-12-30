@@ -265,6 +265,7 @@ priv fn handle_client_session(
                     match wait_res {
                         .Ok { value: n } => {
                             if n == 0u64 {
+                                let _ = session_pool_poll_idle(mut session_pool, core, worker_chs, conn_id)
                                 continue
                             }
                             let frame_res: Result<Option<bexec.ipc.Frame>, std.sys.IoError> = try {

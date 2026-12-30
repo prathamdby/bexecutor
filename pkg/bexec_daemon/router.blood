@@ -68,6 +68,17 @@ pub struct SlotStatus {
     pub schema_pin_mismatch: bool,
 }
 
+pub struct SessionServerMeta {
+    pub slug: str,
+    pub restart_epoch: u64,
+    pub pin_epoch: u64,
+    pub last_tools: Vec<bexec.proto.RouteEntry>,
+    pub schema_pin_mismatch: bool,
+    pub last_error: str,
+    pub era: bexec.proto.Era,
+    pub version: bexec.proto.ProtoVersion,
+}
+
 pub struct DaemonCore {
     pub started_at_ms: u64,
     pub pid: u32,
@@ -79,6 +90,7 @@ pub struct DaemonCore {
     pub last_warnings: Vec<bexec.config.ConfigWarning>,
     pub duplicates_collapsed: u64,
     pub slots: Vec<SlotStatus>,
+    pub session_meta: Vec<SessionServerMeta>,
     pub snapshot: bexec.proto.CatalogSnapshot,
     pub snapshot_generation: u64,
     pub logs: LogRing,
@@ -123,7 +135,7 @@ priv struct PendingSlotAction {
     msg: SlotMsg,
 }
 
-priv fn now_mono_ms() -> u64 needs { std.sys.Clock } {
+pub fn now_mono_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000u64
 }
 
@@ -199,6 +211,7 @@ pub fn daemon_core_new(
         last_warnings: Vec.new<bexec.config.ConfigWarning>(),
         duplicates_collapsed: 0u64,
         slots: slots,
+        session_meta: Vec.new<SessionServerMeta>(),
         snapshot: bexec.proto.CatalogSnapshot.empty(),
         snapshot_generation: 0u64,
         logs: LogRing.new(),
@@ -246,6 +259,35 @@ priv fn ensure_dir_recursive(dir: str, mode: u32) needs { std.sys.Fs } {
 priv fn server_state_file_path(state_dir: str, slug: str) -> str {
     let srv_dir: str = std.path.join(std.path.join(state_dir, "servers"), slug)
     std.path.join(srv_dir, "state.json")
+}
+
+pub fn load_schema_pins_state(state_dir: str, slug: str) -> Vec<SchemaPin> needs { std.sys.Fs } {
+    if state_dir.len == 0u64 || slug.len == 0u64 {
+        return Vec.new<SchemaPin>()
+    }
+    match load_circuit_state(server_state_file_path(state_dir, slug)) {
+        .Some { value: ps } => ps.schema_pins,
+        .None => Vec.new<SchemaPin>(),
+    }
+}
+
+pub fn persist_schema_pins_state(state_dir: str, slug: str, pins: Vec<SchemaPin>) needs { std.sys.Fs } {
+    if state_dir.len == 0u64 || slug.len == 0u64 {
+        return
+    }
+    let servers_dir: str = std.path.join(state_dir, "servers")
+    let srv_dir: str = std.path.join(servers_dir, slug.clone())
+    ensure_dir_recursive(srv_dir.clone(), 448u32)
+    let path: str = std.path.join(srv_dir, "state.json")
+    let persisted: PersistedCircuitState = PersistedCircuitState {
+        state: ServerState.Ready,
+        quarantine: Option.None {},
+        schema_pins: pins.clone(),
+    }
+    let _res: Result<(), std.sys.IoError> = try {
+        save_circuit_state(path, persisted)?
+        Result.Ok { value: () }
+    } catch { e => Result.Err { error: e } }
 }
 
 priv fn persist_slot_state_locked(state_dir: str, slot: SlotStatus) needs { std.sys.Fs } {
@@ -576,6 +618,126 @@ pub fn broadcast_list_changed(
     }
 }
 
+pub fn broadcast_list_changed_for_conn(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    target_conn_id: u64,
+    worker_chs: [std.sync.Channel<SessionReply>],
+) {
+    if target_conn_id == 0u64 {
+        return
+    }
+    let targets: Vec<(u64, str, str)> = std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> Vec<(u64, str, str)> {
+        let out: Vec<(u64, str, str)> = Vec.new<(u64, str, str)>()
+        let prompts_note: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/prompts/list_changed\"}"
+        let res_note: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}"
+        let p_fans: Vec<(u64, str)> = c.sub_hub.fanout_prompts_changed(prompts_note)
+        for i in 0..p_fans.len() {
+            if p_fans[i].0 != target_conn_id { continue }
+            for w in 0..c.worker_conn_ids.len() {
+                if c.worker_conn_ids[w] == target_conn_id {
+                    out.push((w, "notifications/prompts/list_changed", p_fans[i].1.clone()))
+                }
+            }
+        }
+        let r_fans: Vec<(u64, str)> = c.sub_hub.fanout_resources_changed(res_note)
+        for i in 0..r_fans.len() {
+            if r_fans[i].0 != target_conn_id { continue }
+            for w in 0..c.worker_conn_ids.len() {
+                if c.worker_conn_ids[w] == target_conn_id {
+                    out.push((w, "notifications/resources/list_changed", r_fans[i].1.clone()))
+                }
+            }
+        }
+        out
+    })
+    for i in 0..targets.len() {
+        let w: u64 = targets[i].0
+        if w < worker_chs.len {
+            let _ = std.sync.Channel.try_send(worker_chs[w], SessionReply.ListChanged {
+                method: targets[i].1.clone(),
+                notification_json: targets[i].2.clone(),
+            })
+        }
+    }
+}
+
+priv fn session_meta_index_locked(c: DaemonCore, slug: str) -> Option<u64> {
+    for i in 0..c.session_meta.len() {
+        if c.session_meta[i].slug == slug {
+            return Option.Some { value: i }
+        }
+    }
+    Option.None {}
+}
+
+priv fn empty_session_server_meta(slug: str) -> SessionServerMeta {
+    SessionServerMeta {
+        slug: slug.clone(),
+        restart_epoch: 0u64,
+        pin_epoch: 0u64,
+        last_tools: Vec.new<bexec.proto.RouteEntry>(),
+        schema_pin_mismatch: false,
+        last_error: "",
+        era: bexec.proto.Era.Modern,
+        version: bexec.proto.ProtoVersion.latest(),
+    }
+}
+
+priv fn prune_session_meta_locked(mut c: DaemonCore, slug: str) {
+    let kept: Vec<SessionServerMeta> = Vec.with_capacity<SessionServerMeta>(c.session_meta.len())
+    for i in 0..c.session_meta.len() {
+        if c.session_meta[i].slug != slug {
+            kept.push(c.session_meta[i].clone())
+        }
+    }
+    c.session_meta = kept
+}
+
+pub fn core_session_epochs(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slug: str,
+) -> (u64, u64) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> (u64, u64) {
+        match session_meta_index_locked(c, slug) {
+            .Some { value: idx } => (c.session_meta[idx].restart_epoch, c.session_meta[idx].pin_epoch),
+            .None => (0u64, 0u64),
+        }
+    })
+}
+
+pub fn core_record_session_discovery(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slug: str,
+    tools: Vec<bexec.proto.RouteEntry>,
+    schema_pin_mismatch: bool,
+    last_error: str,
+    era: bexec.proto.Era,
+    version: bexec.proto.ProtoVersion,
+) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> () {
+        match session_meta_index_locked(c, slug) {
+            .Some { value: idx } => {
+                let m: SessionServerMeta = c.session_meta[idx].clone()
+                m.last_tools = tools.clone()
+                m.schema_pin_mismatch = schema_pin_mismatch
+                m.last_error = last_error.clone()
+                m.era = era
+                m.version = version
+                c.session_meta[idx] = m
+            },
+            .None => {
+                let m: SessionServerMeta = empty_session_server_meta(slug)
+                m.last_tools = tools.clone()
+                m.schema_pin_mismatch = schema_pin_mismatch
+                m.last_error = last_error.clone()
+                m.era = era
+                m.version = version
+                c.session_meta.push(m)
+            },
+        }
+    })
+}
+
 priv fn core_get_snapshot(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> bexec.proto.CatalogSnapshot {
     std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> bexec.proto.CatalogSnapshot {
         c.snapshot.clone()
@@ -790,7 +952,7 @@ pub fn core_session_config_view(
     })
 }
 
-priv fn core_has_skills_and_instructions(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> (bool, str, u64, bool) {
+pub fn core_has_skills_and_instructions(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> (bool, str, u64, bool) {
     std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> (bool, str, u64, bool) {
         let has_sk: bool = c.snapshot.skills.len() > 0u64
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
@@ -858,6 +1020,24 @@ priv fn core_find_slot_by_slug_or_alias_locked(c: DaemonCore, name: str) -> Opti
         let sl: SlotStatus = c.slots[i]
         if !sl.assigned { continue }
         if str_vec_contains(sl.aliases, name) {
+            return Option.Some { value: i }
+        }
+    }
+    Option.None {}
+}
+
+priv fn core_find_session_dedup_by_slug_or_alias_locked(c: DaemonCore, name: str) -> Option<u64> {
+    for i in 0..c.active_dedup.len() {
+        let ds: bexec.config.DedupServer = c.active_dedup[i]
+        if !(ds.config.scope is bexec.config.ServerScope.Session) { continue }
+        if ds.canonical_slug == name {
+            return Option.Some { value: i }
+        }
+    }
+    for i in 0..c.active_dedup.len() {
+        let ds: bexec.config.DedupServer = c.active_dedup[i]
+        if !(ds.config.scope is bexec.config.ServerScope.Session) { continue }
+        if str_vec_contains(ds.aliases, name) {
             return Option.Some { value: i }
         }
     }
@@ -969,7 +1149,8 @@ pub fn core_apply_config(
     let tuple_res: (ApplyConfigSummary, Vec<PendingSlotAction>, bool) = std.sync.Shared.with_mutex(
         core,
         |mut c: DaemonCore| -> (ApplyConfigSummary, Vec<PendingSlotAction>, bool) {
-            let diff: ConfigDiff = diff_configs(c.active_dedup.clone(), dedup.servers.clone())
+            let old_dedup: Vec<bexec.config.DedupServer> = c.active_dedup.clone()
+            let diff: ConfigDiff = diff_configs(old_dedup.clone(), dedup.servers.clone())
             let max_name_changed: bool = c.defaults.max_public_name_len != parsed.defaults.max_public_name_len
             c.defaults = parsed.defaults
             c.active_dedup = dedup.servers.clone()
@@ -991,19 +1172,54 @@ pub fn core_apply_config(
 
             for ri in 0..diff.removed_slugs.len() {
                 let rslug: str = diff.removed_slugs[ri].clone()
+                let removed_slot: bool = false
                 for si in 0..c.slots.len() {
                     if c.slots[si].assigned && c.slots[si].slug == rslug {
                         c.slots[si] = empty_slot_status(si)
                         actions.push(PendingSlotAction { slot_idx: si, msg: SlotMsg.Stop })
                         removed_count += 1u64
                         snapshot_dirty = true
+                        removed_slot = true
                         break
+                    }
+                }
+                if !removed_slot {
+                    for oi in 0..old_dedup.len() {
+                        let ods: bexec.config.DedupServer = old_dedup[oi]
+                        if ods.canonical_slug == rslug && ods.config.scope is bexec.config.ServerScope.Session {
+                            prune_session_meta_locked(mut c, rslug)
+                            removed_count += 1u64
+                            snapshot_dirty = true
+                            break
+                        }
                     }
                 }
             }
 
+            // Pass 1: process servers moving to or staying in Session scope first so vacated
+            // shared slots are freed before Pass 2 assigns servers moving from Session to Shared.
             for ui in 0..diff.updated.len() {
                 let ds: bexec.config.DedupServer = diff.updated[ui]
+                if !(ds.config.scope is bexec.config.ServerScope.Session) {
+                    continue
+                }
+                for si in 0..c.slots.len() {
+                    if c.slots[si].assigned && c.slots[si].slug == ds.canonical_slug {
+                        c.slots[si] = empty_slot_status(si)
+                        actions.push(PendingSlotAction { slot_idx: si, msg: SlotMsg.Stop })
+                        break
+                    }
+                }
+                snapshot_dirty = true
+                updated_count += 1u64
+            }
+
+            // Pass 2: process servers moving to or staying in Shared scope.
+            for ui in 0..diff.updated.len() {
+                let ds: bexec.config.DedupServer = diff.updated[ui]
+                if ds.config.scope is bexec.config.ServerScope.Session {
+                    continue
+                }
                 let found_idx: Option<u64> = Option.None {}
                 for si in 0..c.slots.len() {
                     if c.slots[si].assigned && c.slots[si].slug == ds.canonical_slug {
@@ -1011,66 +1227,56 @@ pub fn core_apply_config(
                         break
                     }
                 }
-                if ds.config.scope is bexec.config.ServerScope.Session {
-                    match found_idx {
-                        .Some { value: si } => {
-                            c.slots[si] = empty_slot_status(si)
+                match found_idx {
+                    .Some { value: si } => {
+                        let sl: SlotStatus = c.slots[si].clone()
+                        let fp_changed: bool = sl.fingerprint != ds.fingerprint
+                        sl.aliases = ds.aliases.clone()
+                        sl.fingerprint = ds.fingerprint.clone()
+                        sl.config = Option.Some { value: ds.config.clone() }
+                        sl.last_error = ""
+                        if ds.config.disabled {
+                            sl.breaker.mark_disabled()
+                            sl.catalog = catalog_empty()
+                            c.slots[si] = sl
                             actions.push(PendingSlotAction { slot_idx: si, msg: SlotMsg.Stop })
                             snapshot_dirty = true
-                        },
-                        .None => (),
-                    }
-                    updated_count += 1u64
-                } else {
-                    match found_idx {
-                        .Some { value: si } => {
-                            let sl: SlotStatus = c.slots[si].clone()
-                            let fp_changed: bool = sl.fingerprint != ds.fingerprint
-                            sl.aliases = ds.aliases.clone()
-                            sl.fingerprint = ds.fingerprint.clone()
-                            sl.config = Option.Some { value: ds.config.clone() }
-                            sl.last_error = ""
-                            if ds.config.disabled {
-                                sl.breaker.mark_disabled()
-                                sl.catalog = catalog_empty()
-                                c.slots[si] = sl
-                                actions.push(PendingSlotAction { slot_idx: si, msg: SlotMsg.Stop })
-                                snapshot_dirty = true
-                            } else {
-                                let needs_reset: bool = fp_changed
-                                    || (sl.breaker.state is ServerState.Disabled)
-                                    || (sl.breaker.state is ServerState.Quarantined)
-                                if needs_reset {
-                                    sl.breaker = CircuitBreaker.with_seed(si + 1u64)
-                                    sl.schema_pin_mismatch = false
-                                }
-                                sl.catalog = catalog_empty()
-                                sl.breaker.mark_starting(now_ms)
-                                c.slots[si] = sl
-                                snapshot_dirty = true
-                                actions.push(PendingSlotAction {
-                                    slot_idx: si,
-                                    msg: SlotMsg.Reload {
-                                        server: ds.clone(),
-                                        clear_quarantine: needs_reset,
-                                    },
-                                })
+                        } else {
+                            let needs_reset: bool = fp_changed
+                                || (sl.breaker.state is ServerState.Disabled)
+                                || (sl.breaker.state is ServerState.Quarantined)
+                            if needs_reset {
+                                sl.breaker = CircuitBreaker.with_seed(si + 1u64)
+                                sl.schema_pin_mismatch = false
                             }
+                            sl.catalog = catalog_empty()
+                            sl.breaker.mark_starting(now_ms)
+                            c.slots[si] = sl
+                            snapshot_dirty = true
+                            actions.push(PendingSlotAction {
+                                slot_idx: si,
+                                msg: SlotMsg.Reload {
+                                    server: ds.clone(),
+                                    clear_quarantine: needs_reset,
+                                },
+                            })
+                        }
+                        updated_count += 1u64
+                    },
+                    .None => {
+                        prune_session_meta_locked(mut c, ds.canonical_slug)
+                        if assign_shared_slot_locked(mut c, ds, preloaded_states.clone(), now_ms, mut actions) {
+                            snapshot_dirty = true
                             updated_count += 1u64
-                        },
-                        .None => {
-                            if assign_shared_slot_locked(mut c, ds, preloaded_states.clone(), now_ms, mut actions) {
-                                snapshot_dirty = true
-                                updated_count += 1u64
-                            }
-                        },
-                    }
+                        }
+                    },
                 }
             }
 
             for ci in 0..diff.config_only_updated.len() {
                 let ds: bexec.config.DedupServer = diff.config_only_updated[ci]
                 if ds.config.scope is bexec.config.ServerScope.Session {
+                    snapshot_dirty = true
                     updated_count += 1u64
                     continue
                 }
@@ -1090,6 +1296,7 @@ pub fn core_apply_config(
             for ai in 0..diff.added.len() {
                 let ds: bexec.config.DedupServer = diff.added[ai]
                 if ds.config.scope is bexec.config.ServerScope.Session {
+                    snapshot_dirty = true
                     added_count += 1u64
                     continue
                 }
@@ -1308,36 +1515,33 @@ priv fn core_slot_prepare_start(
     })
 }
 
-priv const LIST_CHANGED_DEBOUNCE_MS: u64 = 2_000u64
+pub const LIST_CHANGED_DEBOUNCE_MS: u64 = 2_000u64
 
-priv fn apply_slot_schema_pins(
-    mut sl: SlotStatus,
+pub fn check_schema_pins(
+    slug: str,
+    pin_enabled: bool,
+    mut pins: Vec<SchemaPin>,
     tools: [bexec.proto.RouteEntry],
     mut logs: LogRing,
     now_ms: u64,
-) {
-    sl.schema_pin_mismatch = false
-    let pin_enabled: bool = match sl.config {
-        .Some { value: cfg } => cfg.pin_schemas,
-        .None => false,
-    }
+) -> bool {
     if !pin_enabled {
-        return
+        return false
     }
-    if sl.schema_pins.len() == 0u64 {
+    if pins.len() == 0u64 {
         for ti in 0..tools.len {
             let te: bexec.proto.RouteEntry = tools[ti]
-            sl.schema_pins.push(SchemaPin {
-                server: sl.slug.clone(),
+            pins.push(SchemaPin {
+                server: slug.clone(),
                 tool_name: te.raw_name.clone(),
                 hash: te.schema_hash.clone(),
             })
         }
-        return
+        return false
     }
     let live_mismatch: bool = for ti in 0..tools.len {
         let te: bexec.proto.RouteEntry = tools[ti]
-        match schema_pin_hash(sl.schema_pins.view_of(), sl.slug, te.raw_name) {
+        match schema_pin_hash(pins.view_of(), slug, te.raw_name) {
             .Some { value: pinned } => {
                 if pinned != te.schema_hash {
                     break true
@@ -1351,9 +1555,9 @@ priv fn apply_slot_schema_pins(
     let deleted_pin: bool = if live_mismatch {
         false
     } else {
-        for pi in 0..sl.schema_pins.len() {
-            let pin: SchemaPin = sl.schema_pins[pi]
-            if pin.server != sl.slug { continue }
+        for pi in 0..pins.len() {
+            let pin: SchemaPin = pins[pi]
+            if pin.server != slug { continue }
             let still_present: bool = for ti in 0..tools.len {
                 if tools[ti].raw_name == pin.tool_name {
                     break true
@@ -1369,15 +1573,32 @@ priv fn apply_slot_schema_pins(
         }
     }
     if live_mismatch || deleted_pin {
-        sl.schema_pin_mismatch = true
-        sl.last_error = "tool schema hash drift detected; run servers/approve to accept"
         logs.push(
             now_ms,
             "warn",
-            sl.slug,
+            slug,
             "schema pin mismatch; tools withheld until servers/approve",
             [],
         )
+        return true
+    }
+    false
+}
+
+priv fn apply_slot_schema_pins(
+    mut sl: SlotStatus,
+    tools: [bexec.proto.RouteEntry],
+    mut logs: LogRing,
+    now_ms: u64,
+) {
+    sl.schema_pin_mismatch = false
+    let pin_enabled: bool = match sl.config {
+        .Some { value: cfg } => cfg.pin_schemas,
+        .None => false,
+    }
+    if check_schema_pins(sl.slug, pin_enabled, mut sl.schema_pins, tools, mut logs, now_ms) {
+        sl.schema_pin_mismatch = true
+        sl.last_error = "tool schema hash drift detected; run servers/approve to accept"
     }
 }
 
@@ -2652,7 +2873,7 @@ priv fn handle_single_mcp_message(
         conn.era = negotiated.era()
         conn.initialized = true
         conn.legacy_strict = true
-        let (has_sk, instructions, _ttl, _priv) = core_has_skills_and_instructions(core)
+        let (has_sk, instructions, _ttl, _priv) = session_pool_skills_and_instructions(mut pool, core)
         let res_body: str = bexec.proto.build_initialize_result(
             conn.version,
             "bexecutor",
@@ -2668,7 +2889,7 @@ priv fn handle_single_mcp_message(
         conn.era = bexec.proto.Era.Modern
         conn.initialized = true
         conn.has_modern_seen = true
-        let (has_sk, instructions, ttl_ms, is_priv) = core_has_skills_and_instructions(core)
+        let (has_sk, instructions, ttl_ms, is_priv) = session_pool_skills_and_instructions(mut pool, core)
         let res_body: str = bexec.proto.build_discover_result(
             "bexecutor",
             BUILD_ID,
@@ -2738,27 +2959,33 @@ priv fn handle_single_mcp_message(
                 value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing uri", Option.None {}),
             }
         }
-        if method == "resources/subscribe" {
-            core_sub_legacy_subscribe(core, conn.conn_id, "legacy-res", uri.clone())
-        } else {
-            core_sub_legacy_unsubscribe(core, conn.conn_id, "legacy-res", uri.clone())
-        }
         match bexec.proto.unprefix_resource_uri(uri.clone()) {
             .Some { value: pair } => {
                 let (srv_slug, raw_uri) = pair
                 let rewritten_params: str = rt_rewrite_str_field(params_raw, "uri", raw_uri.clone())
-                let _ = dispatch_call_to_slot(
+                let (ok, payload, ec, em, ed, gen) = dispatch_call_in_session(
                     core,
                     conn.worker_idx,
-                    srv_slug,
-                    method,
+                    srv_slug.clone(),
+                    method.clone(),
                     raw_uri,
                     rewritten_params,
                     slot_chs,
                     worker_chs,
+                    mut pool,
                 )
+                if !ok {
+                    return Option.Some {
+                        value: finalize_routed_result(id_raw, conn, core, srv_slug, method, uri, ok, payload, ec, em, ed, gen),
+                    }
+                }
             },
             .None => (),
+        }
+        if method == "resources/subscribe" {
+            core_sub_legacy_subscribe(core, conn.conn_id, "legacy-res", uri)
+        } else {
+            core_sub_legacy_unsubscribe(core, conn.conn_id, "legacy-res", uri)
         }
         return Option.Some { value: bexec.proto.build_result_json(id_raw, "{}") }
     }
@@ -2774,7 +3001,7 @@ priv fn handle_single_mcp_message(
             .Some { value: pair } => {
                 let (srv_slug, raw_tid) = pair
                 let rewritten: str = rt_rewrite_str_field(params_raw, "taskId", raw_tid.clone())
-                let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
+                let (ok, payload, ec, em, ed, gen) = dispatch_call_in_session(
                     core,
                     conn.worker_idx,
                     srv_slug.clone(),
@@ -2783,6 +3010,7 @@ priv fn handle_single_mcp_message(
                     rewritten,
                     slot_chs,
                     worker_chs,
+                    mut pool,
                 )
                 let fixed_payload: str = if ok {
                     match rt_get_str_field(payload.clone(), "taskId") {
@@ -2824,14 +3052,20 @@ priv fn handle_single_mcp_message(
         let hmac_key: Vec<u8> = core_get_hmac_key(core)
         match bexec.proto.unseal_request_state(hmac_key.view_of(), token, now_wall_s(), conn.conn_id) {
             .Some { value: sealed } => {
-                let info: SlotDispatchInfo = core_find_dispatch_slot(core, sealed.server.clone())
-                if !info.found || info.generation != sealed.upstream_gen {
+                let gen_ok: bool = match session_pool_entry_generation(mut pool, core, sealed.server.clone()) {
+                    .Some { value: sgen } => sgen == sealed.upstream_gen,
+                    .None => {
+                        let info: SlotDispatchInfo = core_find_dispatch_slot(core, sealed.server.clone())
+                        info.found && info.generation == sealed.upstream_gen
+                    },
+                }
+                if !gen_ok {
                     return Option.Some {
                         value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "stale requestState", Option.None {}),
                     }
                 }
                 let raw_for_dispatch: str = if sealed.method == "tools/call" {
-                    let cur_snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+                    let (cur_snap, _servers) = session_pool_merged_view(mut pool, core)
                     match cur_snap.resolve_tool(sealed.public_name.clone()) {
                         .Some(r) => r.raw_name.clone(),
                         .None => sealed.public_name.clone(),
@@ -2849,7 +3083,7 @@ priv fn handle_single_mcp_message(
                 } else {
                     rt_rewrite_str_field(params_raw, "requestState", sealed.upstream_state)
                 }
-                let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
+                let (ok, payload, ec, em, ed, gen) = dispatch_call_in_session(
                     core,
                     conn.worker_idx,
                     sealed.server.clone(),
@@ -2858,6 +3092,7 @@ priv fn handle_single_mcp_message(
                     rewritten,
                     slot_chs,
                     worker_chs,
+                    mut pool,
                 )
                 return Option.Some {
                     value: finalize_routed_result(id_raw, conn, core, sealed.server, sealed.method, sealed.public_name, ok, payload, ec, em, ed, gen),
@@ -3326,7 +3561,17 @@ priv fn ctrl_action_servers_list(core: view std.sync.Shared<std.sync.Mutex<Daemo
             if emitted > 0u64 { out.push_byte(',') }
             emitted += 1u64
             let tr_str: str = transport_to_str(ds.config.transport)
-            let st_str: str = if ds.config.disabled { "disabled" } else { "session" }
+            let meta: SessionServerMeta = match session_meta_index_locked(c, ds.canonical_slug) {
+                .Some { value: mi } => c.session_meta[mi].clone(),
+                .None => empty_session_server_meta(ds.canonical_slug),
+            }
+            let st_str: str = if ds.config.disabled {
+                "disabled"
+            } else if meta.schema_pin_mismatch {
+                "pin_mismatch"
+            } else {
+                "session"
+            }
             out.push_str("{\"slug\":")
             std.json.push_str(mut out, ds.canonical_slug.clone())
             out.push_str(",\"aliases\":[")
@@ -3338,7 +3583,11 @@ priv fn ctrl_action_servers_list(core: view std.sync.Shared<std.sync.Mutex<Daemo
             std.json.push_str(mut out, tr_str)
             out.push_str(",\"state\":")
             std.json.push_str(mut out, st_str)
-            out.push_str(",\"era\":\"session\",\"version\":\"\",\"tool_count\":0,\"resource_count\":0,\"prompt_count\":0,\"skill_count\":0,\"crash_count\":0,\"last_error\":\"\",\"fingerprint\":")
+            out.push_str(",\"era\":\"session\",\"version\":\"\",\"tool_count\":")
+            out.push_u64(meta.last_tools.len())
+            out.push_str(",\"resource_count\":0,\"prompt_count\":0,\"skill_count\":0,\"crash_count\":0,\"last_error\":")
+            std.json.push_str(mut out, meta.last_error.clone())
+            out.push_str(",\"fingerprint\":")
             std.json.push_str(mut out, ds.fingerprint.clone())
             out.push_str(",\"disabled\":")
             out.push_str(if ds.config.disabled { "true" } else { "false" })
@@ -3349,94 +3598,159 @@ priv fn ctrl_action_servers_list(core: view std.sync.Shared<std.sync.Mutex<Daemo
     })
 }
 
+priv fn ctrl_push_server_config_json(mut out: std.bytes.Bytes, cfg: bexec.config.ServerConfig) {
+    out.push_str("{\"transport\":")
+    std.json.push_str(mut out, transport_to_str(cfg.transport))
+    out.push_str(",\"command\":")
+    std.json.push_str(mut out, cfg.command.clone())
+    out.push_str(",\"url\":")
+    std.json.push_str(mut out, cfg.url.clone())
+    out.push_str(",\"cwd\":")
+    std.json.push_str(mut out, cfg.cwd.clone())
+    out.push_str(",\"disabled\":")
+    out.push_str(if cfg.disabled { "true" } else { "false" })
+    out.push_str(",\"pin_schemas\":")
+    out.push_str(if cfg.pin_schemas { "true" } else { "false" })
+    out.push_str(",\"scope\":")
+    let scope_s: str = match cfg.scope {
+        .Shared => "shared",
+        .Session => "session",
+    }
+    std.json.push_str(mut out, scope_s)
+    out.push_str(",\"env_keys\":[")
+    for ei in 0..cfg.env.len() {
+        if ei > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, cfg.env[ei].0.clone())
+    }
+    out.push_str("],\"header_keys\":[")
+    for hi in 0..cfg.headers.len() {
+        if hi > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, cfg.headers[hi].0.clone())
+    }
+    out.push_str("]}")
+}
+
 priv fn ctrl_action_servers_inspect(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>, server_name: str) -> str {
     std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> str {
         let idx_opt: Option<u64> = core_find_slot_by_slug_or_alias_locked(c, server_name.clone())
-        let si: u64 = match idx_opt {
+        match idx_opt {
+            .Some { value: si } => {
+                let sl: SlotStatus = c.slots[si]
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+                out.push_str("{\"slug\":")
+                std.json.push_str(mut out, sl.slug.clone())
+                out.push_str(",\"aliases\":[")
+                for ai in 0..sl.aliases.len() {
+                    if ai > 0u64 { out.push_byte(',') }
+                    std.json.push_str(mut out, sl.aliases[ai].clone())
+                }
+                out.push_str("],\"scope\":\"shared\",\"state\":")
+                std.json.push_str(mut out, sl.breaker.state.to_str())
+                out.push_str(",\"era\":")
+                std.json.push_str(mut out, sl.catalog.era.to_str())
+                out.push_str(",\"version\":")
+                std.json.push_str(mut out, sl.catalog.version.to_str())
+                out.push_str(",\"fingerprint\":")
+                std.json.push_str(mut out, sl.fingerprint.clone())
+                out.push_str(",\"generation\":")
+                out.push_u64(sl.generation)
+                out.push_str(",\"crash_count\":")
+                out.push_u64(sl.breaker.crashes.len())
+                out.push_str(",\"consecutive_init_failures\":")
+                out.push_u64(sl.breaker.consecutive_init_failures)
+                out.push_str(",\"backoff_level\":")
+                out.push_u64(sl.breaker.backoff_level)
+                out.push_str(",\"next_retry_ms\":")
+                out.push_u64(sl.breaker.next_retry_ms)
+                out.push_str(",\"last_exit\":")
+                push_i64(mut out, sl.last_exit)
+                out.push_str(",\"last_error\":")
+                std.json.push_str(mut out, sl.last_error.clone())
+                out.push_str(",\"stderr_tail\":")
+                std.json.push_str(mut out, bexec.config.sanitize_terminal_text(sl.stderr_tail.clone()))
+                out.push_str(",\"schema_pin_mismatch\":")
+                out.push_str(if sl.schema_pin_mismatch { "true" } else { "false" })
+                match sl.config {
+                    .Some { value: cfg } => {
+                        out.push_str(",\"config\":")
+                        ctrl_push_server_config_json(mut out, cfg)
+                    },
+                    .None => out.push_str(",\"config\":null"),
+                }
+                match sl.breaker.quarantine {
+                    .Some { value: q } => {
+                        out.push_str(",\"quarantine\":{\"reason\":")
+                        std.json.push_str(mut out, q.reason.clone())
+                        out.push_str(",\"last_exit\":")
+                        push_i64(mut out, q.last_exit)
+                        out.push_str(",\"quarantined_at_ms\":")
+                        out.push_u64(q.quarantined_at_ms)
+                        out.push_str(",\"fingerprint\":")
+                        std.json.push_str(mut out, q.fingerprint.clone())
+                        out.push_byte('}')
+                    },
+                    .None => out.push_str(",\"quarantine\":null"),
+                }
+                out.push_str(",\"schema_hashes\":[")
+                for ti in 0..sl.catalog.tools.len() {
+                    if ti > 0u64 { out.push_byte(',') }
+                    let te: bexec.proto.RouteEntry = sl.catalog.tools[ti]
+                    out.push_str("{\"tool\":")
+                    std.json.push_str(mut out, te.raw_name.clone())
+                    out.push_str(",\"hash\":")
+                    std.json.push_str(mut out, te.schema_hash.clone())
+                    out.push_byte('}')
+                }
+                out.push_str("]}")
+                return ctrl_ok(out.into_str_lossy())
+            },
+            .None => (),
+        }
+        let sidx_opt: Option<u64> = core_find_session_dedup_by_slug_or_alias_locked(c, server_name.clone())
+        let di: u64 = match sidx_opt {
             .Some { value: idx } => idx,
             .None => return ctrl_err("server_not_found", "server '${server_name}' not found", 4u64),
         }
-        let sl: SlotStatus = c.slots[si]
+        let ds: bexec.config.DedupServer = c.active_dedup[di]
+        let meta: SessionServerMeta = match session_meta_index_locked(c, ds.canonical_slug) {
+            .Some { value: mi } => c.session_meta[mi].clone(),
+            .None => empty_session_server_meta(ds.canonical_slug),
+        }
+        let st_str: str = if ds.config.disabled {
+            "disabled"
+        } else if meta.schema_pin_mismatch {
+            "pin_mismatch"
+        } else {
+            "session"
+        }
         let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
         out.push_str("{\"slug\":")
-        std.json.push_str(mut out, sl.slug.clone())
+        std.json.push_str(mut out, ds.canonical_slug.clone())
         out.push_str(",\"aliases\":[")
-        for ai in 0..sl.aliases.len() {
+        for ai in 0..ds.aliases.len() {
             if ai > 0u64 { out.push_byte(',') }
-            std.json.push_str(mut out, sl.aliases[ai].clone())
+            std.json.push_str(mut out, ds.aliases[ai].clone())
         }
-        out.push_str("],\"state\":")
-        std.json.push_str(mut out, sl.breaker.state.to_str())
+        out.push_str("],\"scope\":\"session\",\"state\":")
+        std.json.push_str(mut out, st_str)
         out.push_str(",\"era\":")
-        std.json.push_str(mut out, sl.catalog.era.to_str())
+        std.json.push_str(mut out, meta.era.to_str())
         out.push_str(",\"version\":")
-        std.json.push_str(mut out, sl.catalog.version.to_str())
+        std.json.push_str(mut out, meta.version.to_str())
         out.push_str(",\"fingerprint\":")
-        std.json.push_str(mut out, sl.fingerprint.clone())
+        std.json.push_str(mut out, ds.fingerprint.clone())
         out.push_str(",\"generation\":")
-        out.push_u64(sl.generation)
-        out.push_str(",\"crash_count\":")
-        out.push_u64(sl.breaker.crashes.len())
-        out.push_str(",\"consecutive_init_failures\":")
-        out.push_u64(sl.breaker.consecutive_init_failures)
-        out.push_str(",\"backoff_level\":")
-        out.push_u64(sl.breaker.backoff_level)
-        out.push_str(",\"next_retry_ms\":")
-        out.push_u64(sl.breaker.next_retry_ms)
-        out.push_str(",\"last_exit\":")
-        push_i64(mut out, sl.last_exit)
-        out.push_str(",\"last_error\":")
-        std.json.push_str(mut out, sl.last_error.clone())
-        out.push_str(",\"stderr_tail\":")
-        std.json.push_str(mut out, bexec.config.sanitize_terminal_text(sl.stderr_tail.clone()))
-        out.push_str(",\"schema_pin_mismatch\":")
-        out.push_str(if sl.schema_pin_mismatch { "true" } else { "false" })
-        match sl.config {
-            .Some { value: cfg } => {
-                out.push_str(",\"config\":{\"transport\":")
-                std.json.push_str(mut out, transport_to_str(cfg.transport))
-                out.push_str(",\"command\":")
-                std.json.push_str(mut out, cfg.command.clone())
-                out.push_str(",\"url\":")
-                std.json.push_str(mut out, cfg.url.clone())
-                out.push_str(",\"cwd\":")
-                std.json.push_str(mut out, cfg.cwd.clone())
-                out.push_str(",\"disabled\":")
-                out.push_str(if cfg.disabled { "true" } else { "false" })
-                out.push_str(",\"pin_schemas\":")
-                out.push_str(if cfg.pin_schemas { "true" } else { "false" })
-                out.push_str(",\"env_keys\":[")
-                for ei in 0..cfg.env.len() {
-                    if ei > 0u64 { out.push_byte(',') }
-                    std.json.push_str(mut out, cfg.env[ei].0.clone())
-                }
-                out.push_str("],\"header_keys\":[")
-                for hi in 0..cfg.headers.len() {
-                    if hi > 0u64 { out.push_byte(',') }
-                    std.json.push_str(mut out, cfg.headers[hi].0.clone())
-                }
-                out.push_str("]}")
-            },
-            .None => out.push_str(",\"config\":null"),
-        }
-        match sl.breaker.quarantine {
-            .Some { value: q } => {
-                out.push_str(",\"quarantine\":{\"reason\":")
-                std.json.push_str(mut out, q.reason.clone())
-                out.push_str(",\"last_exit\":")
-                push_i64(mut out, q.last_exit)
-                out.push_str(",\"quarantined_at_ms\":")
-                out.push_u64(q.quarantined_at_ms)
-                out.push_str(",\"fingerprint\":")
-                std.json.push_str(mut out, q.fingerprint.clone())
-                out.push_byte('}')
-            },
-            .None => out.push_str(",\"quarantine\":null"),
-        }
-        out.push_str(",\"schema_hashes\":[")
-        for ti in 0..sl.catalog.tools.len() {
+        out.push_u64(meta.restart_epoch + meta.pin_epoch)
+        out.push_str(",\"crash_count\":0,\"consecutive_init_failures\":0,\"backoff_level\":0,\"next_retry_ms\":0,\"last_exit\":0,\"last_error\":")
+        std.json.push_str(mut out, meta.last_error.clone())
+        out.push_str(",\"stderr_tail\":\"\",\"schema_pin_mismatch\":")
+        out.push_str(if meta.schema_pin_mismatch { "true" } else { "false" })
+        out.push_str(",\"config\":")
+        ctrl_push_server_config_json(mut out, ds.config)
+        out.push_str(",\"quarantine\":null,\"schema_hashes\":[")
+        for ti in 0..meta.last_tools.len() {
             if ti > 0u64 { out.push_byte(',') }
-            let te: bexec.proto.RouteEntry = sl.catalog.tools[ti]
+            let te: bexec.proto.RouteEntry = meta.last_tools[ti]
             out.push_str("{\"tool\":")
             std.json.push_str(mut out, te.raw_name.clone())
             out.push_str(",\"hash\":")
@@ -3480,69 +3794,85 @@ priv fn ctrl_action_set_enabled(
     worker_chs: [std.sync.Channel<SessionReply>],
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
     let now_ms: u64 = now_mono_ms()
-    let prep: Result<(u64, str, str, Option<bexec.config.DedupServer>, SlotStatus), str> = std.sync.Shared.with_mutex(
+    let prep: Result<(bool, u64, str, str, str, Option<bexec.config.DedupServer>, Option<SlotStatus>), str> = std.sync.Shared.with_mutex(
         core,
-        |mut c: DaemonCore| -> Result<(u64, str, str, Option<bexec.config.DedupServer>, SlotStatus), str> {
-            let idx_opt: Option<u64> = core_find_slot_by_slug_or_alias_locked(c, server_name.clone())
-            let si: u64 = match idx_opt {
-                .Some { value: idx } => idx,
-                .None => return Result.Err { error: "server '${server_name}' not found" },
+        |mut c: DaemonCore| -> Result<(bool, u64, str, str, str, Option<bexec.config.DedupServer>, Option<SlotStatus>), str> {
+            match core_find_slot_by_slug_or_alias_locked(c, server_name.clone()) {
+                .Some { value: si } => {
+                    let sl: SlotStatus = c.slots[si].clone()
+                    let cfg_opt: Option<bexec.config.ServerConfig> = sl.config.clone()
+                    let cfg: bexec.config.ServerConfig = match cfg_opt {
+                        .Some { value: v } => v,
+                        .None => return Result.Err { error: "server '${server_name}' has no config" },
+                    }
+                    cfg.disabled = !enable
+                    sl.config = Option.Some { value: cfg.clone() }
+                    if enable {
+                        sl.breaker = CircuitBreaker.with_seed(si + 1u64)
+                        sl.breaker.mark_starting(now_ms)
+                        sl.last_error = ""
+                        let ds: bexec.config.DedupServer = bexec.config.DedupServer {
+                            canonical_slug: sl.slug.clone(),
+                            aliases: sl.aliases.clone(),
+                            fingerprint: sl.fingerprint.clone(),
+                            config: cfg,
+                        }
+                        c.slots[si] = sl.clone()
+                        return Result.Ok {
+                            value: (true, si, sl.slug.clone(), c.paths.config_file.clone(), c.paths.state_dir.clone(), Option.Some { value: ds }, Option.Some { value: sl }),
+                        }
+                    } else {
+                        sl.breaker.mark_disabled()
+                        sl.catalog = catalog_empty()
+                        c.slots[si] = sl.clone()
+                        return Result.Ok {
+                            value: (true, si, sl.slug.clone(), c.paths.config_file.clone(), c.paths.state_dir.clone(), Option.None {}, Option.Some { value: sl }),
+                        }
+                    }
+                },
+                .None => (),
             }
-            let sl: SlotStatus = c.slots[si].clone()
-            let cfg_opt: Option<bexec.config.ServerConfig> = sl.config.clone()
-            let cfg: bexec.config.ServerConfig = match cfg_opt {
-                .Some { value: v } => v,
-                .None => return Result.Err { error: "server '${server_name}' has no config" },
-            }
-            cfg.disabled = !enable
-            sl.config = Option.Some { value: cfg.clone() }
-            if enable {
-                sl.breaker = CircuitBreaker.with_seed(si + 1u64)
-                sl.breaker.mark_starting(now_ms)
-                sl.last_error = ""
-                let ds: bexec.config.DedupServer = bexec.config.DedupServer {
-                    canonical_slug: sl.slug.clone(),
-                    aliases: sl.aliases.clone(),
-                    fingerprint: sl.fingerprint.clone(),
-                    config: cfg,
-                }
-                c.slots[si] = sl.clone()
-                return Result.Ok {
-                    value: (si, c.paths.config_file.clone(), c.paths.state_dir.clone(), Option.Some { value: ds }, sl),
-                }
-            } else {
-                sl.breaker.mark_disabled()
-                sl.catalog = catalog_empty()
-                c.slots[si] = sl.clone()
-                return Result.Ok {
-                    value: (si, c.paths.config_file.clone(), c.paths.state_dir.clone(), Option.None {}, sl),
-                }
+            match core_find_session_dedup_by_slug_or_alias_locked(c, server_name.clone()) {
+                .Some { value: di } => {
+                    let ds: bexec.config.DedupServer = c.active_dedup[di].clone()
+                    ds.config.disabled = !enable
+                    let slug: str = ds.canonical_slug.clone()
+                    c.active_dedup[di] = ds
+                    Result.Ok {
+                        value: (false, 0u64, slug, c.paths.config_file.clone(), c.paths.state_dir.clone(), Option.None {}, Option.None {}),
+                    }
+                },
+                .None => Result.Err { error: "server '${server_name}' not found" },
             }
         },
     )
     match prep {
         .Ok { value: info } => {
-            let (si, cfg_path, state_dir, ds_opt, sl_snap) = info
-            update_mcp_json_disabled(cfg_path, sl_snap.slug.clone(), !enable)
-            persist_slot_state_locked(state_dir, sl_snap.clone())
-            if si < slot_chs.len {
-                match ds_opt {
-                    .Some { value: ds } => {
-                        let _ = std.sync.Channel.send(slot_chs[si], SlotMsg.Start {
-                            server: ds,
-                            clear_quarantine: true,
-                        })
-                    },
-                    .None => {
-                        let _ = std.sync.Channel.send(slot_chs[si], SlotMsg.Stop)
-                    },
+            let (is_shared, si, slug, cfg_path, state_dir, ds_opt, sl_opt) = info
+            update_mcp_json_disabled(cfg_path, slug.clone(), !enable)
+            if is_shared {
+                if sl_opt is .Some { value: sl_snap } {
+                    persist_slot_state_locked(state_dir, sl_snap)
+                }
+                if si < slot_chs.len {
+                    match ds_opt {
+                        .Some { value: ds } => {
+                            let _ = std.sync.Channel.send(slot_chs[si], SlotMsg.Start {
+                                server: ds,
+                                clear_quarantine: true,
+                            })
+                        },
+                        .None => {
+                            let _ = std.sync.Channel.send(slot_chs[si], SlotMsg.Stop)
+                        },
+                    }
                 }
             }
             let _ = core_rebuild_snapshot(core)
             broadcast_list_changed(core, worker_chs)
             let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
             out.push_str("{\"server\":")
-            std.json.push_str(mut out, sl_snap.slug)
+            std.json.push_str(mut out, slug)
             out.push_str(",\"outcome\":")
             std.json.push_str(mut out, if enable { "enabled" } else { "disabled" })
             out.push_byte('}')
@@ -3558,48 +3888,81 @@ priv fn ctrl_action_restart(
     slot_chs: [std.sync.Channel<SlotMsg>],
 ) -> str needs { std.sys.Fs, std.sys.Clock } {
     let now_ms: u64 = now_mono_ms()
-    let prep: Result<(u64, str, bexec.config.DedupServer, SlotStatus), str> = std.sync.Shared.with_mutex(
+    let prep: Result<(bool, u64, str, str, Option<bexec.config.DedupServer>, Option<SlotStatus>), str> = std.sync.Shared.with_mutex(
         core,
-        |mut c: DaemonCore| -> Result<(u64, str, bexec.config.DedupServer, SlotStatus), str> {
-            let idx_opt: Option<u64> = core_find_slot_by_slug_or_alias_locked(c, server_name.clone())
-            let si: u64 = match idx_opt {
-                .Some { value: idx } => idx,
-                .None => return Result.Err { error: "server '${server_name}' not found" },
+        |mut c: DaemonCore| -> Result<(bool, u64, str, str, Option<bexec.config.DedupServer>, Option<SlotStatus>), str> {
+            match core_find_slot_by_slug_or_alias_locked(c, server_name.clone()) {
+                .Some { value: si } => {
+                    let sl: SlotStatus = c.slots[si].clone()
+                    let cfg: bexec.config.ServerConfig = match sl.config.clone() {
+                        .Some { value: v } => v,
+                        .None => return Result.Err { error: "server '${server_name}' has no config" },
+                    }
+                    if cfg.disabled {
+                        return Result.Err { error: "server '${sl.slug}' is disabled; enable it first" }
+                    }
+                    sl.breaker = CircuitBreaker.with_seed(si + 1u64)
+                    sl.breaker.mark_starting(now_ms)
+                    sl.last_error = ""
+                    let ds: bexec.config.DedupServer = bexec.config.DedupServer {
+                        canonical_slug: sl.slug.clone(),
+                        aliases: sl.aliases.clone(),
+                        fingerprint: sl.fingerprint.clone(),
+                        config: cfg,
+                    }
+                    c.slots[si] = sl.clone()
+                    return Result.Ok {
+                        value: (true, si, sl.slug.clone(), c.paths.state_dir.clone(), Option.Some { value: ds }, Option.Some { value: sl }),
+                    }
+                },
+                .None => (),
             }
-            let sl: SlotStatus = c.slots[si].clone()
-            let cfg: bexec.config.ServerConfig = match sl.config.clone() {
-                .Some { value: v } => v,
-                .None => return Result.Err { error: "server '${server_name}' has no config" },
+            match core_find_session_dedup_by_slug_or_alias_locked(c, server_name.clone()) {
+                .Some { value: di } => {
+                    let ds: bexec.config.DedupServer = c.active_dedup[di]
+                    if ds.config.disabled {
+                        return Result.Err { error: "server '${ds.canonical_slug}' is disabled; enable it first" }
+                    }
+                    match session_meta_index_locked(c, ds.canonical_slug) {
+                        .Some { value: mi } => {
+                            let m: SessionServerMeta = c.session_meta[mi].clone()
+                            m.restart_epoch += 1u64
+                            m.last_error = ""
+                            c.session_meta[mi] = m
+                        },
+                        .None => {
+                            let m: SessionServerMeta = empty_session_server_meta(ds.canonical_slug)
+                            m.restart_epoch = 1u64
+                            c.session_meta.push(m)
+                        },
+                    }
+                    Result.Ok {
+                        value: (false, 0u64, ds.canonical_slug.clone(), c.paths.state_dir.clone(), Option.None {}, Option.None {}),
+                    }
+                },
+                .None => Result.Err { error: "server '${server_name}' not found" },
             }
-            if cfg.disabled {
-                return Result.Err { error: "server '${sl.slug}' is disabled; enable it first" }
-            }
-            sl.breaker = CircuitBreaker.with_seed(si + 1u64)
-            sl.breaker.mark_starting(now_ms)
-            sl.last_error = ""
-            let ds: bexec.config.DedupServer = bexec.config.DedupServer {
-                canonical_slug: sl.slug.clone(),
-                aliases: sl.aliases.clone(),
-                fingerprint: sl.fingerprint.clone(),
-                config: cfg,
-            }
-            c.slots[si] = sl.clone()
-            Result.Ok { value: (si, c.paths.state_dir.clone(), ds, sl) }
         },
     )
     match prep {
         .Ok { value: info } => {
-            let (si, state_dir, ds, sl_snap) = info
-            persist_slot_state_locked(state_dir, sl_snap.clone())
-            if si < slot_chs.len {
-                let _ = std.sync.Channel.send(slot_chs[si], SlotMsg.Reload {
-                    server: ds,
-                    clear_quarantine: true,
-                })
+            let (is_shared, si, slug, state_dir, ds_opt, sl_opt) = info
+            if is_shared {
+                if sl_opt is .Some { value: sl_snap } {
+                    persist_slot_state_locked(state_dir, sl_snap)
+                }
+                if si < slot_chs.len {
+                    if ds_opt is .Some { value: ds } {
+                        let _ = std.sync.Channel.send(slot_chs[si], SlotMsg.Reload {
+                            server: ds,
+                            clear_quarantine: true,
+                        })
+                    }
+                }
             }
             let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
             out.push_str("{\"server\":")
-            std.json.push_str(mut out, sl_snap.slug)
+            std.json.push_str(mut out, slug)
             out.push_str(",\"outcome\":\"restarting\"}")
             ctrl_ok(out.into_str_lossy())
         },
@@ -3612,40 +3975,82 @@ priv fn ctrl_action_approve(
     server_name: str,
     worker_chs: [std.sync.Channel<SessionReply>],
 ) -> str needs { std.sys.Fs } {
-    let res: Result<(str, SlotStatus, u64), str> = std.sync.Shared.with_mutex(
+    let res: Result<(bool, str, str, Option<SlotStatus>, Vec<SchemaPin>, u64), str> = std.sync.Shared.with_mutex(
         core,
-        |mut c: DaemonCore| -> Result<(str, SlotStatus, u64), str> {
-            let idx_opt: Option<u64> = core_find_slot_by_slug_or_alias_locked(c, server_name.clone())
-            let si: u64 = match idx_opt {
-                .Some { value: idx } => idx,
-                .None => return Result.Err { error: "server '${server_name}' not found" },
+        |mut c: DaemonCore| -> Result<(bool, str, str, Option<SlotStatus>, Vec<SchemaPin>, u64), str> {
+            match core_find_slot_by_slug_or_alias_locked(c, server_name.clone()) {
+                .Some { value: si } => {
+                    let sl: SlotStatus = c.slots[si].clone()
+                    let new_pins: Vec<SchemaPin> = Vec.with_capacity<SchemaPin>(sl.catalog.tools.len())
+                    for ti in 0..sl.catalog.tools.len() {
+                        let te: bexec.proto.RouteEntry = sl.catalog.tools[ti]
+                        new_pins.push(SchemaPin {
+                            server: sl.slug.clone(),
+                            tool_name: te.raw_name.clone(),
+                            hash: te.schema_hash.clone(),
+                        })
+                    }
+                    let count: u64 = new_pins.len()
+                    sl.schema_pins = new_pins.clone()
+                    sl.schema_pin_mismatch = false
+                    c.slots[si] = sl.clone()
+                    return Result.Ok {
+                        value: (true, c.paths.state_dir.clone(), sl.slug.clone(), Option.Some { value: sl }, new_pins, count),
+                    }
+                },
+                .None => (),
             }
-            let sl: SlotStatus = c.slots[si].clone()
-            let new_pins: Vec<SchemaPin> = Vec.with_capacity<SchemaPin>(sl.catalog.tools.len())
-            for ti in 0..sl.catalog.tools.len() {
-                let te: bexec.proto.RouteEntry = sl.catalog.tools[ti]
-                new_pins.push(SchemaPin {
-                    server: sl.slug.clone(),
-                    tool_name: te.raw_name.clone(),
-                    hash: te.schema_hash.clone(),
-                })
+            match core_find_session_dedup_by_slug_or_alias_locked(c, server_name.clone()) {
+                .Some { value: di } => {
+                    let ds: bexec.config.DedupServer = c.active_dedup[di]
+                    let slug: str = ds.canonical_slug.clone()
+                    let new_pins: Vec<SchemaPin> = Vec.new<SchemaPin>()
+                    match session_meta_index_locked(c, slug) {
+                        .Some { value: mi } => {
+                            let m: SessionServerMeta = c.session_meta[mi].clone()
+                            for ti in 0..m.last_tools.len() {
+                                let te: bexec.proto.RouteEntry = m.last_tools[ti]
+                                new_pins.push(SchemaPin {
+                                    server: slug.clone(),
+                                    tool_name: te.raw_name.clone(),
+                                    hash: te.schema_hash.clone(),
+                                })
+                            }
+                            m.schema_pin_mismatch = false
+                            m.last_error = ""
+                            m.pin_epoch += 1u64
+                            c.session_meta[mi] = m
+                        },
+                        .None => {
+                            let m: SessionServerMeta = empty_session_server_meta(slug)
+                            m.pin_epoch = 1u64
+                            c.session_meta.push(m)
+                        },
+                    }
+                    let count: u64 = new_pins.len()
+                    Result.Ok {
+                        value: (false, c.paths.state_dir.clone(), slug, Option.None {}, new_pins, count),
+                    }
+                },
+                .None => Result.Err { error: "server '${server_name}' not found" },
             }
-            let count: u64 = new_pins.len()
-            sl.schema_pins = new_pins
-            sl.schema_pin_mismatch = false
-            c.slots[si] = sl.clone()
-            Result.Ok { value: (c.paths.state_dir.clone(), sl, count) }
         },
     )
     match res {
         .Ok { value: info } => {
-            let (state_dir, sl_snap, count) = info
-            persist_slot_state_locked(state_dir, sl_snap.clone())
+            let (is_shared, state_dir, slug, sl_opt, new_pins, count) = info
+            if is_shared {
+                if sl_opt is .Some { value: sl_snap } {
+                    persist_slot_state_locked(state_dir, sl_snap)
+                }
+            } else {
+                persist_schema_pins_state(state_dir, slug.clone(), new_pins)
+            }
             let _ = core_rebuild_snapshot(core)
             broadcast_list_changed(core, worker_chs)
             let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
             out.push_str("{\"server\":")
-            std.json.push_str(mut out, sl_snap.slug)
+            std.json.push_str(mut out, slug)
             out.push_str(",\"approved_count\":")
             out.push_u64(count)
             out.push_byte('}')

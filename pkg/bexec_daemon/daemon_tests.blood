@@ -1375,6 +1375,11 @@ priv fn dt_http_paged_handle(move peer: std.os.Fd) needs { std.sys.Net, std.sys.
             return ()
         }
     }
+    if body.contains("\"method\":\"tools/call\"") {
+        dt_http_reply_json(peer, "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"http-session-ok\"}]}}")
+        std.sys.Net.close_quiet(move peer)
+        return ()
+    }
     dt_http_reply_json(peer, "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"prompts\":[],\"resources\":[],\"resourceTemplates\":[]}}")
     std.sys.Net.close_quiet(move peer)
 }
@@ -2062,6 +2067,401 @@ test "session-scoped servers isolate cwd/pid/state per connection, enforce cap, 
             })
             std.sync.Shared.release_atomic(move shutdown_flag)
             std.sync.Shared.release_mutex(move core)
+        }
+    }
+}
+
+priv fn dt_write_rich_session_mock(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines: Vec<str> = [
+        "import json, os, sys, threading, time",
+        "mode_file = os.environ.get('BEXEC_SESS_MODE', '')",
+        "idle_file = os.environ.get('BEXEC_SESS_IDLE', '')",
+        "sub_file = os.environ.get('BEXEC_SESS_SUB', '')",
+        "lock = threading.Lock()",
+        "def send(obj):",
+        "    with lock:",
+        "        sys.stdout.write(json.dumps(obj) + '\\n')",
+        "        sys.stdout.flush()",
+        "def watcher():",
+        "    while True:",
+        "        if idle_file and os.path.exists(idle_file):",
+        "            try: os.remove(idle_file)",
+        "            except OSError: pass",
+        "            send({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'})",
+        "        time.sleep(0.02)",
+        "if idle_file:",
+        "    threading.Thread(target=watcher, daemon=True).start()",
+        "def cur_mode():",
+        "    return open(mode_file).read().strip() if (mode_file and os.path.exists(mode_file)) else 'v1'",
+        "def cur_tools():",
+        "    m = cur_mode()",
+        "    tools = [{'name': 'op', 'description': 'Rich session op ' + m, 'inputSchema': {'type': 'object', 'properties': {'action': {'type': 'string'}}}}]",
+        "    if m == 'v2':",
+        "        tools.append({'name': 'extra', 'description': 'Added while idle', 'inputSchema': {'type': 'object', 'properties': {}}})",
+        "    return tools",
+        "for raw in sys.stdin:",
+        "    raw = raw.strip()",
+        "    if not raw: continue",
+        "    msg = json.loads(raw)",
+        "    mid = msg.get('id')",
+        "    method = msg.get('method', '')",
+        "    if mid is None: continue",
+        "    params = msg.get('params', {})",
+        "    if method == 'server/discover' or method == 'initialize':",
+        "        res = {'protocolVersion': '2026-07-28', 'instructions': 'use session workspace carefully', 'capabilities': {'tools': {'listChanged': True}, 'resources': {'subscribe': True}, 'skills': {}}, 'serverInfo': {'name': 'rich-sess', 'version': '1.0'}}",
+        "    elif method == 'tools/list':",
+        "        res = {'tools': cur_tools()}",
+        "    elif method == 'resources/list':",
+        "        res = {'resources': [{'uri': 'file:///notes.md', 'name': 'notes'}]}",
+        "    elif method == 'skills/list':",
+        "        res = {'skills': [{'uri': 'skill://local/guide', 'name': 'guide'}]}",
+        "    elif method == 'resources/subscribe' or method == 'resources/unsubscribe':",
+        "        if sub_file:",
+        "            open(sub_file, 'a').write(method + ':' + params.get('uri', '') + '\\n')",
+        "        res = {}",
+        "    elif method in ('tasks/get', 'tasks/update', 'tasks/cancel'):",
+        "        res = {'taskId': params.get('taskId', ''), 'status': method}",
+        "    elif method == 'tools/call':",
+        "        args = params.get('arguments', {})",
+        "        act = args.get('action', '')",
+        "        if act == 'crash':",
+        "            sys.exit(42)",
+        "        elif act == 'mrtr_start':",
+        "            res = {'resultType': 'input_required', 'requestState': 'up-state-1', 'content': [{'type': 'text', 'text': 'need-input'}]}",
+        "        elif params.get('requestState') == 'up-state-1':",
+        "            res = {'content': [{'type': 'text', 'text': 'mrtr-resumed:' + str(os.getpid())}]}",
+        "        else:",
+        "            res = {'content': [{'type': 'text', 'text': 'pid:' + str(os.getpid()) + ':' + cur_mode()}]}",
+        "    else:",
+        "        res = {}",
+        "    send({'jsonrpc': '2.0', 'id': mid, 'result': res})",
+    ].to_vec()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    for i in 0..lines.len() {
+        buf.push_str(lines[i].clone())
+        buf.push_byte('\n')
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
+}
+
+priv fn dt_extract_json_str_field(json_str: str, key: str) -> str {
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try {
+        .Ok(std.json.Doc.parse(json_str)?)
+    } catch { e => .Err(e) }
+    match doc_res {
+        .Ok(doc) => match doc.root().get("result") {
+            .Some(res_node) => json_doc_str(res_node, key),
+            .None => "",
+        },
+        .Err(_) => "",
+    }
+}
+
+test "session servers support recovery, control actions, pins, idle refresh, MRTR, tasks, subscriptions, reload removal, and HTTP" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env = std.sys.Env.Snapshot } {
+            let tmp: str = dt_temp_dir("session-full")?
+            defer dt_cleanup_dir(tmp)
+            let work_dir: str = std.path.join(tmp, "work")
+            std.sys.Fs.make_dir_all(work_dir)?
+            let rich_script: str = std.path.join(tmp, "rich_sess.py")
+            let simple_script: str = std.path.join(tmp, "simple_sess.py")
+            let mode_file: str = std.path.join(tmp, "mode.txt")
+            let idle_file: str = std.path.join(tmp, "idle.txt")
+            let sub_file: str = std.path.join(tmp, "subs.txt")
+            dt_write_rich_session_mock(rich_script)?
+            dt_write_session_mock_script(simple_script)?
+            std.sys.Fs.write(mode_file, std.bytes.of_str("v1"))?
+
+            let listener: std.os.Fd = std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0u16),
+                std.sys.ListenOptions { backlog: 16i32 },
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            let port: u16 = std.sys.Net.local_port(listener)?
+
+            let paths: bexec.config.AppPaths = bexec.config.paths_in_root(tmp)
+            let core_raw: DaemonCore = daemon_core_new(
+                paths,
+                std.path.join(tmp, "daemon.sock"),
+                std.sys.Process.pid(),
+                now_mono_ms(),
+                Vec.filled<u8>(32u64, 0x55u8),
+            )
+            let core = std.sync.Shared.new_mutex(move core_raw)
+            defer std.sync.Shared.release_mutex(move core)
+            let shutdown_flag = std.sync.Shared.new_atomic(false)
+            defer std.sync.Shared.release_atomic(move shutdown_flag)
+            let slot_chs: Vec<std.sync.Channel<SlotMsg>> = Vec.new_linear<std.sync.Channel<SlotMsg>>()
+            slot_chs.push(std.sync.Channel.new<SlotMsg>(32u64))
+            defer Vec.drain_with(move slot_chs, |move ch: std.sync.Channel<SlotMsg>| {
+                std.sync.Channel.release(move ch)
+            })
+            let worker_chs: Vec<std.sync.Channel<SessionReply>> = Vec.new_linear<std.sync.Channel<SessionReply>>()
+            worker_chs.push(std.sync.Channel.new<SessionReply>(32u64))
+            defer Vec.drain_with(move worker_chs, |move ch: std.sync.Channel<SessionReply>| {
+                std.sync.Channel.release(move ch)
+            })
+
+            let rcfg: bexec.config.ServerConfig = dt_make_stdio_cfg("rich", "/usr/bin/env", ["python3", "-u", rich_script].to_vec())
+            rcfg.scope = bexec.config.ServerScope.Session
+            rcfg.pin_schemas = true
+            rcfg.env.push(("BEXEC_SESS_MODE", mode_file.clone()))
+            rcfg.env.push(("BEXEC_SESS_IDLE", idle_file.clone()))
+            rcfg.env.push(("BEXEC_SESS_SUB", sub_file.clone()))
+
+            let sum_add: ApplyConfigSummary = dt_apply_session_servers(core, [rcfg.clone()].to_vec(), "rich-sha-1", slot_chs.view_of(), worker_chs.view_of())
+            assert sum_add.added == 1u64
+
+            let cid: u64 = core_register_conn(core, 0u64)
+            defer core_unregister_conn(core, 0u64, cid)
+            let conn: ConnState = conn_state_new(0u64, cid)
+            let pool: SessionPool = session_pool_new(work_dir.clone())
+            defer session_pool_close(move pool)
+
+            // 1. server/discover includes session server instructions and skills capability
+            let init_rep: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{}}",
+                mut conn,
+                core,
+                slot_chs.view_of(),
+                worker_chs.view_of(),
+                mut pool,
+            )
+            assert init_rep.len() == 1u64
+            assert init_rep[0u64].contains("use session workspace carefully")
+            assert init_rep[0u64].contains("io.modelcontextprotocol/skills")
+
+            // 2. servers/list and servers/inspect report the session server
+            let list_resp: str = handle_control_rpc_in_session(
+                "{\"action\":\"servers/list\"}",
+                0u64, cid, core, slot_chs.view_of(), worker_chs.view_of(), shutdown_flag, mut pool,
+            )
+            assert list_resp.contains("\"slug\":\"rich\"")
+            assert list_resp.contains("\"scope\":\"session\"")
+            assert list_resp.contains("\"state\":\"session\"")
+
+            let insp_resp: str = handle_control_rpc_in_session(
+                "{\"action\":\"servers/inspect\",\"server\":\"rich\"}",
+                0u64, cid, core, slot_chs.view_of(), worker_chs.view_of(), shutdown_flag, mut pool,
+            )
+            assert insp_resp.contains("\"ok\":true")
+            assert insp_resp.contains("\"scope\":\"session\"")
+            assert insp_resp.contains("\"tool\":\"op\"")
+
+            // 3. MRTR requestState continuation routes through session pool
+            let mrtr1: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"rich__op\",\"arguments\":{\"action\":\"mrtr_start\"}}}}",
+                mut conn,
+                core,
+                slot_chs.view_of(),
+                worker_chs.view_of(),
+                mut pool,
+            )
+            assert mrtr1.len() == 1u64
+            let sealed_tok: str = dt_extract_json_str_field(mrtr1[0u64], "requestState")
+            assert sealed_tok.len() > 0u64 && sealed_tok != "up-state-1"
+            let mrtr2: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"rich__op\",\"arguments\":{}},\"requestState\":\"${sealed_tok}\"}}",
+                mut conn,
+                core,
+                slot_chs.view_of(),
+                worker_chs.view_of(),
+                mut pool,
+            )
+            assert mrtr2.len() == 1u64
+            assert mrtr2[0u64].contains("mrtr-resumed:")
+
+            // 4. tasks/get and resources/subscribe route to the session server
+            let task_rep: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tasks/get\",\"params\":{\"taskId\":\"tasks/rich/t99\"}}",
+                mut conn,
+                core,
+                slot_chs.view_of(),
+                worker_chs.view_of(),
+                mut pool,
+            )
+            assert task_rep.len() == 1u64
+            assert task_rep[0u64].contains("tasks/rich/t99")
+            assert task_rep[0u64].contains("tasks/get")
+
+            let sub_rep: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/subscribe\",\"params\":{\"uri\":\"bexec+rich+file:///notes.md\"}}",
+                mut conn,
+                core,
+                slot_chs.view_of(),
+                worker_chs.view_of(),
+                mut pool,
+            )
+            assert sub_rep.len() == 1u64
+            assert sub_rep[0u64].contains("\"result\":{}")
+            let sub_log: str = std.sys.Fs.read_text(sub_file) ?? ""
+            assert sub_log.contains("resources/subscribe:file:///notes.md")
+
+            // 5. Idle notifications/tools/list_changed triggers schema pin mismatch; servers/approve restores ready
+            std.sys.Fs.write(mode_file, std.bytes.of_str("v2"))?
+            std.sys.Fs.write(idle_file, std.bytes.of_str("1"))?
+            let idle_dl: u64 = std.sys.Clock.now() + 5_000_000_000u64
+            let saw_change: bool = false
+            while std.sys.Clock.now() < idle_dl {
+                if session_pool_poll_idle(mut pool, core, worker_chs.view_of(), cid) {
+                    saw_change = true
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(25))
+            }
+            assert saw_change
+            let search_mm: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"extra\"}}}",
+                mut conn,
+                core,
+                slot_chs.view_of(),
+                worker_chs.view_of(),
+                mut pool,
+            )
+            assert dt_extract_result_text(search_mm[0u64]).contains("\"pin_mismatch\"")
+
+            let appr_resp: str = handle_control_rpc_in_session(
+                "{\"action\":\"servers/approve\",\"server\":\"rich\"}",
+                0u64, cid, core, slot_chs.view_of(), worker_chs.view_of(), shutdown_flag, mut pool,
+            )
+            assert appr_resp.contains("\"ok\":true")
+            assert appr_resp.contains("\"approved_count\":2")
+
+            let search_ok: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"extra\"}}}",
+                mut conn,
+                core,
+                slot_chs.view_of(),
+                worker_chs.view_of(),
+                mut pool,
+            )
+            assert dt_extract_result_text(search_ok[0u64]).contains("rich__extra")
+
+            // 6. Crash mid-call marks crashed; next call on same pool respawns with a new PID; servers/restart + disable/enable work
+            let before_pid_rep: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"rich__op\",\"arguments\":{}}}}",
+                mut conn, core, slot_chs.view_of(), worker_chs.view_of(), mut pool,
+            )
+            let pid1_text: str = dt_extract_result_text(before_pid_rep[0u64])
+            let crash_rep: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"rich__op\",\"arguments\":{\"action\":\"crash\"}}}}",
+                mut conn, core, slot_chs.view_of(), worker_chs.view_of(), mut pool,
+            )
+            assert crash_rep[0u64].contains("\"error\"")
+            let after_pid_rep: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"rich__op\",\"arguments\":{}}}}",
+                mut conn, core, slot_chs.view_of(), worker_chs.view_of(), mut pool,
+            )
+            let pid2_text: str = dt_extract_result_text(after_pid_rep[0u64])
+            assert pid2_text.contains("pid:") && pid2_text != pid1_text
+
+            let rst_resp: str = handle_control_rpc_in_session(
+                "{\"action\":\"servers/restart\",\"server\":\"rich\"}",
+                0u64, cid, core, slot_chs.view_of(), worker_chs.view_of(), shutdown_flag, mut pool,
+            )
+            assert rst_resp.contains("\"outcome\":\"restarting\"")
+            let after_rst_rep: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"rich__op\",\"arguments\":{}}}}",
+                mut conn, core, slot_chs.view_of(), worker_chs.view_of(), mut pool,
+            )
+            let pid3_text: str = dt_extract_result_text(after_rst_rep[0u64])
+            assert pid3_text.contains("pid:") && pid3_text != pid2_text
+
+            let dis_resp: str = handle_control_rpc_in_session(
+                "{\"action\":\"servers/disable\",\"server\":\"rich\"}",
+                0u64, cid, core, slot_chs.view_of(), worker_chs.view_of(), shutdown_flag, mut pool,
+            )
+            assert dis_resp.contains("\"outcome\":\"disabled\"")
+            let dis_search: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"op\"}}}",
+                mut conn, core, slot_chs.view_of(), worker_chs.view_of(), mut pool,
+            )
+            assert dt_extract_result_text(dis_search[0u64]).contains("\"disabled\"")
+            let en_resp: str = handle_control_rpc_in_session(
+                "{\"action\":\"servers/enable\",\"server\":\"rich\"}",
+                0u64, cid, core, slot_chs.view_of(), worker_chs.view_of(), shutdown_flag, mut pool,
+            )
+            assert en_resp.contains("\"outcome\":\"enabled\"")
+
+            // 7. limit_exceeded retries on the same SessionPool after removing one server, and reload removal reports removed=1 and broadcasts list_changed
+            let _sub_listen: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":120,\"method\":\"subscriptions/listen\",\"params\":{}}",
+                mut conn, core, slot_chs.view_of(), worker_chs.view_of(), mut pool,
+            )
+            // Drain any earlier notifications before reload
+            loop {
+                match std.sync.Channel.try_recv(worker_chs[0u64]) {
+                    .Ok(_) => continue,
+                    .Err(_) => break,
+                }
+            }
+            let cap9: Vec<bexec.config.ServerConfig> = Vec.new<bexec.config.ServerConfig>()
+            for idx in 0u64..9u64 {
+                let sc: bexec.config.ServerConfig = dt_make_stdio_cfg("s${idx}", "/usr/bin/env", ["python3", "-u", simple_script.clone()].to_vec())
+                sc.scope = bexec.config.ServerScope.Session
+                sc.env.push(("BEXEC_CAP_IDX", "${idx}"))
+                cap9.push(sc)
+            }
+            let sum_cap9: ApplyConfigSummary = dt_apply_session_servers(core, cap9, "cap9-sha", slot_chs.view_of(), worker_chs.view_of())
+            assert sum_cap9.removed == 1u64
+            let saw_bcast: bool = match std.sync.Channel.try_recv(worker_chs[0u64]) {
+                .Ok(SessionReply.ListChanged { .. }) => true,
+                _ => false,
+            }
+            assert saw_bcast
+            let s9_res: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"state\",\"limit\":20}}}",
+                mut conn, core, slot_chs.view_of(), worker_chs.view_of(), mut pool,
+            )
+            assert dt_extract_result_text(s9_res[0u64]).contains("\"limit_exceeded\"")
+
+            let cap8: Vec<bexec.config.ServerConfig> = Vec.new<bexec.config.ServerConfig>()
+            for idx in 1u64..9u64 {
+                let sc: bexec.config.ServerConfig = dt_make_stdio_cfg("s${idx}", "/usr/bin/env", ["python3", "-u", simple_script.clone()].to_vec())
+                sc.scope = bexec.config.ServerScope.Session
+                sc.env.push(("BEXEC_CAP_IDX", "${idx}"))
+                cap8.push(sc)
+            }
+            let sum_cap8: ApplyConfigSummary = dt_apply_session_servers(core, cap8, "cap8-sha", slot_chs.view_of(), worker_chs.view_of())
+            assert sum_cap8.removed == 1u64
+            let s8_call: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"s8__state\",\"arguments\":{}}}}",
+                mut conn, core, slot_chs.view_of(), worker_chs.view_of(), mut pool,
+            )
+            assert dt_extract_result_text(s8_call[0u64]).contains("\"cwd\"") && !s8_call[0u64].contains("\"error\"")
+
+            // 8. HTTP session-scoped server works through session_pool_merged_view and session_pool_send_rpc
+            let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+            let http_cfg: bexec.config.ServerConfig = dt_make_http_cfg("hses", "http://127.0.0.1:${port}/paged-ok")
+            http_cfg.scope = bexec.config.ServerScope.Session
+            http_cfg.timeout_ms = 250u64
+            let _sum_http: ApplyConfigSummary = dt_apply_session_servers(core, [http_cfg].to_vec(), "http-sess-sha", slot_chs.view_of(), worker_chs.view_of())
+            let http_ok: bool = scope {
+                let srv = fork { dt_http_paged_mock_server(listener, stop) }
+                defer {
+                    stop.store(1u32, std.sync.Ordering.Release)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+                }
+                let hsearch: Vec<str> = handle_mcp_message_in_session(
+                    "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"query\":\"Tool A\"}}}",
+                    mut conn, core, slot_chs.view_of(), worker_chs.view_of(), mut pool,
+                )
+                assert dt_extract_result_text(hsearch[0u64]).contains("hses__a")
+                let hcall: Vec<str> = handle_mcp_message_in_session(
+                    "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"hses__a\",\"arguments\":{}}}}",
+                    mut conn, core, slot_chs.view_of(), worker_chs.view_of(), mut pool,
+                )
+                assert hcall[0u64].contains("http-session-ok")
+                true
+            }
+            assert http_ok
+            // After the HTTP mock server stops, a transport error drops new_http to None and marks error
+            let hfail: Vec<str> = handle_mcp_message_in_session(
+                "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"hses__a\",\"arguments\":{}}}}",
+                mut conn, core, slot_chs.view_of(), worker_chs.view_of(), mut pool,
+            )
+            assert hfail[0u64].contains("\"error\"")
         }
     }
 }
