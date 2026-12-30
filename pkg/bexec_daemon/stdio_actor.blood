@@ -740,16 +740,130 @@ pub fn stdio_send_request(
     Result.Err { error: rpc_wait_error_message(w) }
 }
 
-priv fn stdio_discover(mut u: StdioUpstream, method: str, timeout_ms: u64, mut logs: LogRing) -> Result<str, str>
-    needs { std.sys.Process, std.sys.Clock } {
-    let w: RpcWait = stdio_rpc_exchange(mut u, method.clone(), "{}", timeout_ms, mut logs)
+pub const MAX_DISCOVERY_PAGES: u64 = 50u64
+
+pub fn discovery_next_cursor(result_json: str) -> Option<str> {
+    if result_json.len == 0u64 { return .None }
+    let doc_res: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(result_json)
+    match doc_res {
+        .Ok(doc) => {
+            let cur: str = json_doc_str(doc.root(), "nextCursor")
+            if cur.len > 0u64 { .Some(cur) } else { .None }
+        },
+        .Err(_) => .None,
+    }
+}
+
+pub fn discovery_cursor_params(cursor: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cursor.len + 16u64)
+    out.push_str("{\"cursor\":")
+    std.json.push_str(mut out, cursor)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+pub fn discovery_merge_pages(pages: Vec<str>, array_key: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"")
+    out.push_str(array_key)
+    out.push_str("\":[")
+    let emitted: u64 = 0u64
+    for pi in 0..pages.len() {
+        let pjson: str = pages[pi].clone()
+        if pjson.len == 0u64 { continue }
+        let doc_res: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(pjson)
+        match doc_res {
+            .Ok(doc) => match doc.root().get(array_key) {
+                .Some(arr) => {
+                    if !arr.is_array() { continue }
+                    for i in 0..arr.len() {
+                        if arr.at(i) is .Some(item) {
+                            if emitted > 0u64 { out.push_byte(',') }
+                            out.push_str(item.encode())
+                            emitted += 1u64
+                        }
+                    }
+                },
+                .None => (),
+            },
+            .Err(_) => (),
+        }
+    }
+    out.push_str("]}")
+    out.into_str_lossy()
+}
+
+priv fn stdio_discover_page(
+    mut u: StdioUpstream,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+    mut logs: LogRing,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    let w: RpcWait = stdio_rpc_exchange(mut u, method, params_json, timeout_ms, mut logs)
     if w.got && !w.is_error {
-        return Result.Ok { value: w.result_json.clone() }
+        return .Ok(w.result_json.clone())
     }
     if w.got && w.is_error && w.err_code == bexec.proto.ERR_METHOD_NOT_FOUND {
-        return Result.Ok { value: "" }
+        return .Ok("")
     }
-    Result.Err { error: rpc_wait_error_message(w) }
+    .Err(rpc_wait_error_message(w))
+}
+
+priv fn stdio_discover(mut u: StdioUpstream, method: str, timeout_ms: u64, mut logs: LogRing) -> Result<str, str>
+    needs { std.sys.Process, std.sys.Clock } {
+    stdio_discover_page(mut u, method, "{}", timeout_ms, mut logs)
+}
+
+priv fn stdio_discover_paginated(
+    mut u: StdioUpstream,
+    method: str,
+    array_key: str,
+    timeout_ms: u64,
+    mut logs: LogRing,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    let first: str = match stdio_discover_page(mut u, method, "{}", timeout_ms, mut logs) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let next_opt: Option<str> = discovery_next_cursor(first)
+    if next_opt is .None {
+        return .Ok(first)
+    }
+    let pages: Vec<str> = Vec.new<str>()
+    pages.push(first)
+    let seen_cursors: Vec<str> = Vec.new<str>()
+    let cur_opt: Option<str> = next_opt
+    let page_num: u64 = 1u64
+    while page_num < MAX_DISCOVERY_PAGES {
+        let cur: str = match cur_opt {
+            .Some(c) => c,
+            .None => break,
+        }
+        let dup: bool = for si in 0..seen_cursors.len() {
+            if seen_cursors[si] == cur {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup { break }
+        seen_cursors.push(cur.clone())
+        match stdio_discover_page(mut u, method, discovery_cursor_params(cur), timeout_ms, mut logs) {
+            .Ok(page_json) => {
+                cur_opt = discovery_next_cursor(page_json)
+                pages.push(page_json)
+            },
+            .Err(e) => {
+                if is_fatal_stdio_error(e) {
+                    return .Err(e)
+                }
+                return .Err("protocol: ${method} pagination failed: ${e}")
+            },
+        }
+        page_num += 1u64
+    }
+    .Ok(discovery_merge_pages(pages, array_key))
 }
 
 priv fn is_fatal_stdio_error(msg: str) -> bool {
@@ -889,7 +1003,7 @@ pub fn stdio_spawn_and_discover(
     let resources_json: str = ""
     let templates_json: str = ""
     let skills_json: str = ""
-    match stdio_discover(mut u, "tools/list", discovery_ms, mut logs) {
+    match stdio_discover_paginated(mut u, "tools/list", "tools", discovery_ms, mut logs) {
         .Ok { value: r } => tools_json = r.clone(),
         .Err { error: msg } => {
             if is_fatal_stdio_error(msg.clone()) {

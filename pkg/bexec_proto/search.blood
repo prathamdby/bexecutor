@@ -1,0 +1,1515 @@
+// Pure-Blood progressive tool discovery (BM25 search, describe, compact schema rendering,
+// Levenshtein suggestions, and static MCP meta-tool surface). Zero I/O (caps: []).
+namespace bexec.proto
+
+/// Canonical MCP tool name for schema inspection.
+pub const META_TOOL_DESCRIBE: str = "describe"
+/// Canonical MCP tool name for upstream tool execution.
+pub const META_TOOL_EXECUTE: str = "execute"
+/// Canonical MCP tool name for server and tool search.
+pub const META_TOOL_SEARCH: str = "search"
+
+/// Default page size for `search`.
+pub const SEARCH_DEFAULT_LIMIT: u64 = 10
+/// Maximum page size for `search`.
+pub const SEARCH_MAX_LIMIT: u64 = 50
+/// Maximum tool names accepted in one `describe` call.
+pub const DESCRIBE_MAX_NAMES: u64 = 20
+/// Maximum bytes for a single-line search result description.
+pub const SEARCH_DESC_MAX_BYTES: u64 = 200
+/// Maximum bytes for a compact input signature in search results.
+pub const SEARCH_INPUT_MAX_BYTES: u64 = 1_000
+/// Soft JSON byte budget for one `search` page (first item always fits).
+pub const SEARCH_PAGE_BUDGET_BYTES: u64 = 25_000
+
+priv const BM25_K1: f64 = 1.2
+priv const BM25_B: f64 = 0.75
+priv const SCHEMA_MAX_DEPTH: u64 = 4
+priv const LEVENSHTEIN_MAX_LEN: u64 = 128
+
+/// Evergreen server instructions explaining progressive tool discovery.
+pub const GATEWAY_TOOL_INSTRUCTIONS: str = "bexecutor aggregates MCP servers behind three tools: search, describe, and execute. Call search (omit query to list connected servers and browse tools, or pass keywords and optional server slug) to find exact tool names and parameter summaries. Call describe with exact tool names if input_truncated is true or full JSON schemas are needed. Call execute with an exact tool name and arguments object. Upstream servers hot-reload automatically; call search again when configuration changes."
+
+/// Live status summary for one configured upstream server slot.
+@derive(Eq, Show)
+pub struct ServerSummary {
+    pub slug: str
+    pub aliases: Vec<str>
+    pub state: str
+    pub ready: bool
+    pub tool_count: u64
+    pub reason: str
+    pub hint: str
+    pub description: str
+}
+
+/// Parameters for one catalog `search` request.
+@derive(Eq, Show)
+pub struct SearchRequest {
+    pub query: str
+    pub server: str
+    pub limit: u64
+    pub offset: u64
+}
+
+priv struct ToolIndexEntry {
+    route_idx: u64
+    public_name: str
+    server: str
+    raw_name: str
+    description: str
+    tokens: Vec<str>
+}
+
+priv struct ScoredHit {
+    route_idx: u64
+    public_name: str
+    score: f64
+}
+
+priv struct DistCandidate {
+    name: str
+    edits: u64
+    order: u64
+}
+
+/// Returns true if `name` is one of the gateway's built-in meta-tools.
+pub fn is_meta_tool(name: str) -> bool {
+    name == META_TOOL_SEARCH || name == META_TOOL_DESCRIBE || name == META_TOOL_EXECUTE
+}
+
+/// Encodes the static `tools/list` result (`describe`, `execute`, `search` in UTF-8 order).
+pub fn encode_static_tools_list(era: Era) -> str {
+    let modern: bool = era is .Modern
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4_096)
+    out.push_str("{")
+    if modern {
+        out.push_str("\"resultType\":\"complete\",\"ttlMs\":0,\"cacheScope\":\"private\",")
+    }
+    out.push_str("\"tools\":[")
+
+    // 1. describe
+    out.push_str("{\"name\":\"describe\",\"description\":\"Inspect full descriptions, parameter schemas, and output schemas for up to 20 exact tool names returned by search. Use this when search marks input_truncated true or when exact JSON Schema constraints are needed.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"names\"],\"properties\":{\"names\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":20,\"items\":{\"type\":\"string\"},\"description\":\"Exact tool names returned by search, for example ['linear__list_issues'].\"}}},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":true}")
+    if modern {
+        out.push_str(",\"outputSchema\":{\"type\":\"object\",\"required\":[\"items\",\"missing\"],\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"missing\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}")
+    }
+    out.push_str("},")
+
+    // 2. execute
+    out.push_str("{\"name\":\"execute\",\"description\":\"Execute one upstream MCP tool by exact name returned from search. Never guess tool names or argument keys; call search first (and describe if needed). Returns the upstream tool result directly.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Exact tool name returned by search, for example 'linear__list_issues'.\"},\"arguments\":{\"type\":\"object\",\"default\":{},\"description\":\"JSON arguments object matching the tool's input schema.\"}}},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":true}},")
+
+    // 3. search
+    out.push_str("{\"name\":\"search\",\"description\":\"Search connected MCP servers and tools. Omit query to list all connected servers, unavailable servers, and browse tools. Pass keywords and optional server slug to rank matching tools with compact input signatures. Always call search before execute; servers hot-reload automatically.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Keywords matching server names, tool names, descriptions, or input parameters. Omit or pass empty string to list servers and browse tools.\"},\"server\":{\"type\":\"string\",\"description\":\"Optional server slug or alias to scope results (for example 'github', 'gmail', 'linear').\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50,\"default\":10,\"description\":\"Maximum tools per page (default 10, max 50).\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Pagination offset from a previous response's next object.\"}}},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":true}")
+    if modern {
+        out.push_str(",\"outputSchema\":{\"type\":\"object\",\"required\":[\"items\",\"servers\",\"unavailable_servers\",\"total_matches\",\"remaining\",\"next\"],\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"servers\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"unavailable_servers\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"total_matches\":{\"type\":\"integer\"},\"remaining\":{\"type\":\"integer\"},\"next\":{\"type\":[\"object\",\"null\"]}}}")
+    }
+    out.push_str("}]}")
+    out.into_str_lossy()
+}
+
+/// Returns true if `version` supports MCP `structuredContent` on tool results (`>= 2025-06-18`).
+pub fn supports_structured_content(version: ProtoVersion) -> bool {
+    match version {
+        .V2024_11_05 => false,
+        .V2025_03_26 => false,
+        .V2025_06_18 => true,
+        .V2025_11_25 => true,
+        .V2026_07_28 => true,
+    }
+}
+
+/// Wraps a structured JSON payload from `search` or `describe` into an era-appropriate
+/// MCP `CallToolResult` (`content` text block + optional `structuredContent`).
+pub fn build_meta_tool_json_result(
+    payload_json: str,
+    era: Era,
+    version: ProtoVersion,
+    server_name: str,
+    server_version: str,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload_json.len() * 2 + 128)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, payload_json)
+    out.push_str("}]")
+    if supports_structured_content(version) {
+        out.push_str(",\"structuredContent\":")
+        out.push_str(payload_json)
+    }
+    out.push_byte('}')
+    translate_result_for_era(
+        out.into_str_lossy(),
+        era,
+        version,
+        server_name,
+        server_version,
+        false,
+        0,
+        true,
+    )
+}
+
+/// Builds an era-appropriate MCP `CallToolResult` with `isError: true` and text message.
+pub fn build_meta_tool_error_result(
+    message: str,
+    era: Era,
+    version: ProtoVersion,
+    server_name: str,
+    server_version: str,
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(message.len() + 96)
+    out.push_str("{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}]}")
+    translate_result_for_era(
+        out.into_str_lossy(),
+        era,
+        version,
+        server_name,
+        server_version,
+        false,
+        0,
+        true,
+    )
+}
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn to_ascii_lower(b: u8) -> u8 {
+    if is_ascii_upper(b) { b + 32 } else { b }
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    is_ascii_lower(b) || is_ascii_upper(b) || is_ascii_digit(b) || b >= 0x80
+}
+
+priv fn stem_word(word: str) -> str {
+    let n: u64 = word.len()
+    if n > 4 && word.ends_with("ies") {
+        let prefix: view str = word[0..(n - 3)]
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - 2)
+        out.push_str(prefix.to_owned())
+        out.push_byte('y')
+        return out.into_str_lossy()
+    }
+    if n > 3 && word.ends_with("s") && !word.ends_with("ss") {
+        let prefix: view str = word[0..(n - 1)]
+        return prefix.to_owned()
+    }
+    word.clone()
+}
+
+/// Splits `text` on camelCase, acronyms, and non-alphanumeric separators, lowercases ASCII,
+/// and applies light English plural stemming (`ies -> y`, trailing `s` except `ss`).
+pub fn tokenize_words(text: str) -> Vec<str> {
+    let b: [u8] = text
+    let n: u64 = b.len
+    let out: Vec<str> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    let i: u64 = 0
+    while i < n {
+        let ch: u8 = b[i]
+        if !is_word_byte(ch) {
+            if !cur.is_empty() {
+                out.push(stem_word(cur.into_str_lossy()))
+                cur = std.bytes.Bytes.with_capacity(32)
+            }
+            i += 1
+            continue
+        }
+        let split_before: bool = false
+        if !cur.is_empty() && is_ascii_upper(ch) && i > 0 {
+            let prev: u8 = b[i - 1]
+            if is_ascii_lower(prev) || is_ascii_digit(prev) {
+                split_before = true
+            } else if is_ascii_upper(prev) && (i + 1) < n && is_ascii_lower(b[i + 1]) {
+                split_before = true
+            }
+        }
+        if split_before {
+            out.push(stem_word(cur.into_str_lossy()))
+            cur = std.bytes.Bytes.with_capacity(32)
+        }
+        cur.push_byte(to_ascii_lower(ch))
+        i += 1
+    }
+    if !cur.is_empty() {
+        out.push(stem_word(cur.into_str_lossy()))
+    }
+    out
+}
+
+priv fn push_tokens_from(text: str, mut out: Vec<str>) {
+    if text.is_empty() {
+        return
+    }
+    let toks: Vec<str> = tokenize_words(text)
+    for i in 0..toks.len() {
+        if toks.get_cloned(i) is .Some(t) {
+            out.push(t)
+        }
+    }
+}
+
+priv fn ascii_lowercase(text: str) -> str {
+    let b: [u8] = text
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len)
+    for i in 0..b.len {
+        out.push_byte(to_ascii_lower(b[i]))
+    }
+    out.into_str_lossy()
+}
+
+priv fn parse_json_object(raw_json: str) -> Option<std.json.Value> {
+    try {
+        let v: std.json.Value = std.json.Value.parse(raw_json)?
+        if !(v is .Object) {
+            return .None
+        }
+        .Some(v)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn obj_get_cloned(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match std.json.Value.get_view(v, key) {
+        .Some(fv) => .Some(fv.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn obj_get_str(v: std.json.Value, key: str) -> str {
+    match std.json.Value.get_view(v, key) {
+        .Some(fv) => match std.json.Value.as_str_view(fv) {
+            .Some(s) => s.to_owned(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn unescape_json_pointer_token(token: str) -> str {
+    let step1: str = token.replace("~1", "/")
+    step1.replace("~0", "~")
+}
+
+priv fn resolve_local_ref(root: std.json.Value, ref_str: str) -> Option<std.json.Value> {
+    let prefix_defs: str = "#/$$defs/"
+    let prefix_old: str = "#/definitions/"
+    let (container_key, raw_name) = if ref_str.starts_with(prefix_defs) {
+        let tail: view str = ref_str[prefix_defs.len()..]
+        ("$$defs", tail.to_owned())
+    } else if ref_str.starts_with(prefix_old) {
+        let tail: view str = ref_str[prefix_old.len()..]
+        ("definitions", tail.to_owned())
+    } else {
+        return .None
+    }
+    if raw_name.is_empty() || raw_name.contains("/") {
+        return .None
+    }
+    let key: str = unescape_json_pointer_token(raw_name)
+    if obj_get_cloned(root, container_key) is .Some(defs) {
+        if obj_get_cloned(defs, key) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    let alt_key: str = if container_key == "$$defs" { "definitions" } else { "$$defs" }
+    if obj_get_cloned(root, alt_key) is .Some(defs2) {
+        return obj_get_cloned(defs2, key)
+    }
+    .None
+}
+
+priv fn resolve_schema_node(root: std.json.Value, node: std.json.Value) -> std.json.Value {
+    let ref_str: str = obj_get_str(node, "$$ref")
+    if ref_str.is_empty() {
+        return node.clone()
+    }
+    match resolve_local_ref(root, ref_str) {
+        .Some(target) => target,
+        .None => node.clone(),
+    }
+}
+
+priv fn resolve_schema_node_checked(root: std.json.Value, node: std.json.Value, mut lossy: bool) -> std.json.Value {
+    let ref_str: str = obj_get_str(node, "$$ref")
+    if ref_str.is_empty() {
+        return node.clone()
+    }
+    match resolve_local_ref(root, ref_str) {
+        .Some(target) => target,
+        .None => {
+            lossy = true
+            node.clone()
+        },
+    }
+}
+
+priv fn extract_input_schema_tokens(tool_obj: std.json.Value, mut out: Vec<str>) {
+    let Some(schema) = obj_get_cloned(tool_obj, "inputSchema") else {
+        return
+    }
+    let resolved: std.json.Value = resolve_schema_node(schema, schema)
+    let Some(props) = obj_get_cloned(resolved, "properties") else {
+        return
+    }
+    match props {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            for i in 0..n {
+                let prop_name: str = keys.get(i).clone()
+                push_tokens_from(prop_name, mut out)
+                let prop_val: std.json.Value = values.get(i).clone()
+                let desc: str = obj_get_str(prop_val, "description")
+                if !desc.is_empty() {
+                    push_tokens_from(desc, mut out)
+                }
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn required_set_contains(req_list: Vec<str>, name: str) -> bool {
+    for i in 0..req_list.len() {
+        if req_list.get_view(i) is .Some(r) && r == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extract_required_list(node: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let Some(req_v) = obj_get_cloned(node, "required") else {
+        return out
+    }
+    match req_v {
+        .List { items } => {
+            for i in 0..items.len() {
+                if items.get(i) is .Str { value } {
+                    out.push(value.clone())
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn is_simple_ident(name: str) -> bool {
+    let b: [u8] = name
+    if b.len == 0 {
+        return false
+    }
+    let first: u8 = b[0]
+    if !(is_ascii_lower(first) || is_ascii_upper(first) || first == '_' || first == '$') {
+        return false
+    }
+    for i in 1..b.len {
+        let c: u8 = b[i]
+        if !(is_ascii_lower(c) || is_ascii_upper(c) || is_ascii_digit(c) || c == '_' || c == '$') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn render_json_literal(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        .Str { value } => std.json.push_str(mut out, value),
+        .Number { value } => out.push_str(value.text),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Null => out.push_str("null"),
+        _ => out.push_str("unknown"),
+    }
+}
+
+priv fn schema_has_omitted_constraints(node: std.json.Value) -> bool {
+    obj_get_cloned(node, "not").is_some()
+        || obj_get_cloned(node, "if").is_some()
+        || obj_get_cloned(node, "then").is_some()
+        || obj_get_cloned(node, "else").is_some()
+        || obj_get_cloned(node, "patternProperties").is_some()
+        || obj_get_cloned(node, "dependentRequired").is_some()
+        || obj_get_cloned(node, "dependentSchemas").is_some()
+}
+
+priv fn collect_object_props_from_node(
+    node: std.json.Value,
+    mut merged_keys: Vec<str>,
+    mut merged_vals: Vec<std.json.Value>,
+    mut merged_reqs: Vec<str>,
+) {
+    let node_reqs: Vec<str> = extract_required_list(node)
+    for ri in 0..node_reqs.len() {
+        if node_reqs.get_cloned(ri) is .Some(rk) && !required_set_contains(merged_reqs, rk) {
+            merged_reqs.push(rk)
+        }
+    }
+    if obj_get_cloned(node, "properties") is .Some(.Object { keys, values }) {
+        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            let k: str = keys.get(i).clone()
+            let v: std.json.Value = values.get(i).clone()
+            let found: bool = for mi in 0..merged_keys.len() {
+                if merged_keys.get_view(mi) is .Some(existing) && existing == k {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                merged_keys.push(k)
+                merged_vals.push(v)
+            }
+        }
+    }
+}
+
+priv fn render_merged_object_props(
+    root: std.json.Value,
+    merged_keys: Vec<str>,
+    merged_vals: Vec<std.json.Value>,
+    merged_reqs: Vec<str>,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+    mut lossy: bool,
+) {
+    let n: u64 = std.num.min<u64>(merged_keys.len(), merged_vals.len())
+    if n == 0 {
+        out.push_str("{}")
+        return
+    }
+    out.push_str("{ ")
+    for i in 0..n {
+        if i > 0 { out.push_str(", ") }
+        let k: str = merged_keys.get_cloned(i) ?? ""
+        if is_simple_ident(k) {
+            out.push_str(k)
+        } else {
+            std.json.push_str(mut out, k)
+        }
+        if !required_set_contains(merged_reqs, k) {
+            out.push_byte('?')
+        }
+        out.push_str(": ")
+        let v: std.json.Value = merged_vals.get_cloned(i) ?? std.json.Value.Null
+        render_schema_type(root, v, depth + 1, mut out, mut lossy)
+    }
+    out.push_str(" }")
+}
+
+priv fn render_schema_type(
+    root: std.json.Value,
+    raw_node: std.json.Value,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+    mut lossy: bool,
+) {
+    if depth >= SCHEMA_MAX_DEPTH {
+        lossy = true
+        out.push_str("unknown")
+        return
+    }
+    let node: std.json.Value = resolve_schema_node_checked(root, raw_node, mut lossy)
+    if !(node is .Object) {
+        out.push_str("unknown")
+        return
+    }
+    if schema_has_omitted_constraints(node) {
+        lossy = true
+    }
+
+    if obj_get_cloned(node, "enum") is .Some(.List { items }) && items.len() > 0 {
+        let max_show: u64 = std.num.min<u64>(items.len(), 8)
+        for i in 0..max_show {
+            if i > 0 { out.push_str(" | ") }
+            render_json_literal(items.get(i).clone(), mut out)
+        }
+        if items.len() > max_show {
+            lossy = true
+            out.push_str(" | ...")
+        }
+        return
+    }
+
+    if obj_get_cloned(node, "const") is .Some(cv) {
+        render_json_literal(cv, mut out)
+        return
+    }
+
+    if obj_get_cloned(node, "allOf") is .Some(.List { items }) && items.len() > 0 {
+        let merged_keys: Vec<str> = []
+        let merged_vals: Vec<std.json.Value> = []
+        let merged_reqs: Vec<str> = []
+        collect_object_props_from_node(node, mut merged_keys, mut merged_vals, mut merged_reqs)
+        let max_branches: u64 = std.num.min<u64>(items.len(), 6)
+        if items.len() > max_branches {
+            lossy = true
+        }
+        for i in 0..max_branches {
+            let sub: std.json.Value = resolve_schema_node_checked(root, items.get(i).clone(), mut lossy)
+            if !(sub is .Object) {
+                lossy = true
+                continue
+            }
+            if schema_has_omitted_constraints(sub)
+                || obj_get_cloned(sub, "allOf").is_some()
+                || obj_get_cloned(sub, "anyOf").is_some()
+                || obj_get_cloned(sub, "oneOf").is_some()
+                || obj_get_cloned(sub, "enum").is_some()
+            {
+                lossy = true
+            }
+            let before_k: u64 = merged_keys.len()
+            let before_r: u64 = merged_reqs.len()
+            collect_object_props_from_node(sub, mut merged_keys, mut merged_vals, mut merged_reqs)
+            if merged_keys.len() == before_k && merged_reqs.len() == before_r {
+                lossy = true
+            }
+        }
+        if merged_keys.len() > 0 {
+            if obj_get_cloned(node, "anyOf").is_some() || obj_get_cloned(node, "oneOf").is_some() {
+                lossy = true
+            }
+            render_merged_object_props(root, merged_keys, merged_vals, merged_reqs, depth, mut out, mut lossy)
+            return
+        }
+        lossy = true
+        out.push_str("{}")
+        return
+    }
+
+    let union_opt: Option<std.json.Value> = match obj_get_cloned(node, "anyOf") {
+        .Some(v) => .Some(v),
+        .None => obj_get_cloned(node, "oneOf"),
+    }
+    if union_opt is .Some(.List { items }) && items.len() > 0 {
+        if obj_get_cloned(node, "properties").is_some() {
+            lossy = true
+        }
+        let max_show: u64 = std.num.min<u64>(items.len(), 6)
+        for i in 0..max_show {
+            if i > 0 { out.push_str(" | ") }
+            render_schema_type(root, items.get(i).clone(), depth + 1, mut out, mut lossy)
+        }
+        if items.len() > max_show {
+            lossy = true
+            out.push_str(" | ...")
+        }
+        return
+    }
+
+    if obj_get_cloned(node, "properties") is .Some(.Object { keys, values }) {
+        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+        if n == 0 {
+            out.push_str("{}")
+            return
+        }
+        let reqs: Vec<str> = extract_required_list(node)
+        out.push_str("{ ")
+        for i in 0..n {
+            if i > 0 { out.push_str(", ") }
+            let k: str = keys.get(i).clone()
+            if is_simple_ident(k) {
+                out.push_str(k)
+            } else {
+                std.json.push_str(mut out, k)
+            }
+            if !required_set_contains(reqs, k) {
+                out.push_byte('?')
+            }
+            out.push_str(": ")
+            render_schema_type(root, values.get(i).clone(), depth + 1, mut out, mut lossy)
+        }
+        out.push_str(" }")
+        return
+    }
+
+    let type_val: Option<std.json.Value> = obj_get_cloned(node, "type")
+    if type_val is .Some(.List { items }) && items.len() > 0 {
+        for i in 0..items.len() {
+            if i > 0 { out.push_str(" | ") }
+            if items.get(i) is .Str { value } {
+                if value == "integer" {
+                    out.push_str("number")
+                } else {
+                    out.push_str(value)
+                }
+            } else {
+                out.push_str("unknown")
+            }
+        }
+        return
+    }
+
+    let type_str: str = obj_get_str(node, "type")
+    if type_str == "array" {
+        if obj_get_cloned(node, "items") is .Some(item_schema) {
+            let inner: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+            render_schema_type(root, item_schema, depth + 1, mut inner, mut lossy)
+            let inner_s: str = inner.into_str_lossy()
+            if inner_s.contains(" | ") {
+                out.push_byte('(')
+                out.push_str(inner_s)
+                out.push_str(")[]")
+            } else {
+                out.push_str(inner_s)
+                out.push_str("[]")
+            }
+        } else {
+            out.push_str("unknown[]")
+        }
+        return
+    }
+    if type_str == "object" {
+        if obj_get_cloned(node, "additionalProperties") is .Some(ap) && ap is .Object {
+            out.push_str("Record<string, ")
+            render_schema_type(root, ap, depth + 1, mut out, mut lossy)
+            out.push_byte('>')
+        } else {
+            if extract_required_list(node).len() > 0 {
+                lossy = true
+            }
+            out.push_str("{}")
+        }
+        return
+    }
+    if type_str == "integer" || type_str == "number" {
+        out.push_str("number")
+        return
+    }
+    if type_str == "string" || type_str == "boolean" || type_str == "null" {
+        out.push_str(type_str)
+        return
+    }
+    out.push_str("unknown")
+}
+
+/// Renders a concise TypeScript-style input signature from a tool's `inputSchema` JSON value,
+/// returning `(signature, lossy)` where `lossy` is true if any schema constraints were truncated or omitted.
+pub fn format_compact_input_signature_with_loss(input_schema_val: std.json.Value) -> (str, bool) {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    let lossy: bool = false
+    render_schema_type(input_schema_val, input_schema_val, 0, mut out, mut lossy)
+    let rendered: str = out.into_str_lossy()
+    if rendered.is_empty() || rendered == "unknown" {
+        ("{}", lossy)
+    } else {
+        (rendered, lossy)
+    }
+}
+
+/// Renders a concise TypeScript-style input signature from a tool's `inputSchema` JSON value.
+pub fn format_compact_input_signature(input_schema_val: std.json.Value) -> str {
+    let (sig, _lossy) = format_compact_input_signature_with_loss(input_schema_val)
+    sig
+}
+
+priv fn truncate_utf8(text: str, max_bytes: u64) -> (str, bool) {
+    if text.len() <= max_bytes {
+        return (text.clone(), false)
+    }
+    if max_bytes <= 3 {
+        let cut0: u64 = text.floor_char_boundary(max_bytes)
+        let part0: view str = text[0..cut0]
+        return (part0.to_owned(), true)
+    }
+    let cut: u64 = text.floor_char_boundary(max_bytes - 3)
+    let part: view str = text[0..cut]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cut + 3)
+    out.push_str(part.to_owned())
+    out.push_str("...")
+    (out.into_str_lossy(), true)
+}
+
+/// Trims `text` to its first non-empty line and caps it at `max_bytes` on a UTF-8 boundary.
+pub fn first_line_description(text: str, max_bytes: u64) -> str {
+    let lines: Vec<str> = text.lines()
+    let picked: str = ""
+    for i in 0..lines.len() {
+        if lines.get_view(i) is .Some(line) {
+            let trimmed: str = line.to_owned().trim()
+            if !trimmed.is_empty() {
+                picked = trimmed
+                break
+            }
+        }
+    }
+    if picked.is_empty() {
+        return ""
+    }
+    let (capped, _trunc) = truncate_utf8(picked, max_bytes)
+    capped
+}
+
+/// Resolves a public tool name (`<server>__<tool>`) or `<server>.<raw>` / `<server>/<raw>`.
+pub fn CatalogSnapshot.resolve_tool_flexible(s: CatalogSnapshot, raw_query: str) -> Option<RouteEntry> {
+    let trimmed: str = raw_query.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if s.resolve_tool(trimmed) is .Some(hit) {
+        return .Some(hit)
+    }
+    // Try `<server>.<raw_name>` or `<server>/<raw_name>` fallback
+    let sep_pos: Option<u64> = if (try trimmed.find(".")) is .Ok(p) {
+        .Some(p)
+    } else if (try trimmed.find("/")) is .Ok(p) {
+        .Some(p)
+    } else {
+        .None
+    }
+    if sep_pos is .Some(pos) && pos > 0 && (pos + 1) < trimmed.len() {
+        let srv: str = trimmed[0..pos].clone()
+        let raw: str = trimmed[(pos + 1)..].clone()
+        for i in 0..s.tools.len() {
+            if s.tools.get_cloned(i) is .Some(entry) {
+                if entry.server == srv && entry.raw_name == raw {
+                    return .Some(entry)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts a candidate server prefix from `<server>__<tool>`, `<server>.<tool>`, or `<server>/<tool>`.
+pub fn extract_server_prefix(tool_name: str) -> str {
+    let trimmed: str = tool_name.trim()
+    if (try trimmed.find("__")) is .Ok(pos) && pos > 0 {
+        let p: view str = trimmed[0..pos]
+        return p.to_owned()
+    }
+    if (try trimmed.find(".")) is .Ok(pos) && pos > 0 {
+        let p: view str = trimmed[0..pos]
+        return p.to_owned()
+    }
+    if (try trimmed.find("/")) is .Ok(pos) && pos > 0 {
+        let p: view str = trimmed[0..pos]
+        return p.to_owned()
+    }
+    ""
+}
+
+/// Computes Levenshtein edit distance between two strings (capped at 128 bytes per side).
+pub fn levenshtein_distance(left: str, right: str) -> u64 {
+    let lb: [u8] = left
+    let rb: [u8] = right
+    let m: u64 = std.num.min<u64>(lb.len, LEVENSHTEIN_MAX_LEN)
+    let n: u64 = std.num.min<u64>(rb.len, LEVENSHTEIN_MAX_LEN)
+    if m == 0 { return n }
+    if n == 0 { return m }
+
+    let prev: Vec<u64> = Vec.with_capacity<u64>(n + 1)
+    for j in 0..=n {
+        prev.push(j)
+    }
+    let cur: Vec<u64> = Vec.filled<u64>(n + 1, 0)
+    for i in 1..=m {
+        cur[0] = i
+        let lc: u8 = lb[i - 1]
+        for j in 1..=n {
+            let cost: u64 = if lc == rb[j - 1] { 0 } else { 1 }
+            let del: u64 = prev[j] + 1
+            let ins: u64 = cur[j - 1] + 1
+            let sub: u64 = prev[j - 1] + cost
+            let best: u64 = std.num.min<u64>(del, std.num.min<u64>(ins, sub))
+            cur[j] = best
+        }
+        for j in 0..=n {
+            prev[j] = cur[j]
+        }
+    }
+    prev[n]
+}
+
+/// Returns up to `limit` closest tool names by Levenshtein edit distance.
+/// Scopes to `server_scope` when non-empty and that server has at least one tool.
+pub fn nearest_tool_names(snap: CatalogSnapshot, query: str, server_scope: str, limit: u64) -> Vec<str> {
+    if limit == 0 || snap.tools.is_empty() {
+        return []
+    }
+    let scoped: Vec<str> = []
+    if !server_scope.is_empty() {
+        for i in 0..snap.tools.len() {
+            if snap.tools.get_cloned(i) is .Some(entry) && entry.server == server_scope {
+                scoped.push(entry.public_name)
+            }
+        }
+    }
+    let candidates: Vec<str> = if !scoped.is_empty() {
+        scoped
+    } else {
+        let all: Vec<str> = Vec.with_capacity<str>(snap.tools.len())
+        for i in 0..snap.tools.len() {
+            if snap.tools.get_cloned(i) is .Some(entry) {
+                all.push(entry.public_name)
+            }
+        }
+        all
+    }
+    let scored: Vec<DistCandidate> = Vec.with_capacity<DistCandidate>(candidates.len())
+    let q_low: str = ascii_lowercase(query)
+    for i in 0..candidates.len() {
+        if candidates.get_cloned(i) is .Some(cand) {
+            let d: u64 = levenshtein_distance(q_low, ascii_lowercase(cand))
+            scored.push(DistCandidate { name: cand, edits: d, order: i })
+        }
+    }
+    scored.sort_by { a, b =>
+        if a.edits < b.edits {
+            Ordering.Less
+        } else if a.edits > b.edits {
+            Ordering.Greater
+        } else if a.order < b.order {
+            Ordering.Less
+        } else if a.order > b.order {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    let take: u64 = std.num.min<u64>(limit, scored.len())
+    let out: Vec<str> = Vec.with_capacity<str>(take)
+    for i in 0..take {
+        if scored.get_cloned(i) is .Some(dc) {
+            out.push(dc.name)
+        }
+    }
+    out
+}
+
+priv fn resolve_server_filter(servers: Vec<ServerSummary>, requested: str) -> str {
+    let trimmed: str = requested.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    for i in 0..servers.len() {
+        if servers.get_cloned(i) is .Some(s) {
+            if s.slug == trimmed {
+                return s.slug
+            }
+        }
+    }
+    for i in 0..servers.len() {
+        if servers.get_cloned(i) is .Some(s) {
+            for ai in 0..s.aliases.len() {
+                if s.aliases.get_view(ai) is .Some(al) && al == trimmed {
+                    return s.slug
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+priv fn sort_servers_utf8(servers: Vec<ServerSummary>) -> Vec<ServerSummary> {
+    let sorted: Vec<ServerSummary> = servers.clone()
+    sorted.sort_by { a, b =>
+        let ab: [u8] = a.slug
+        let bb: [u8] = b.slug
+        std.bytes.cmp(ab, bb)
+    }
+    sorted
+}
+
+priv fn server_aliases_for(servers: Vec<ServerSummary>, slug: str) -> Vec<str> {
+    for i in 0..servers.len() {
+        if servers.get_cloned(i) is .Some(s) && s.slug == slug {
+            return s.aliases
+        }
+    }
+    []
+}
+
+priv fn encode_ready_servers_json(servers: Vec<ServerSummary>, server_filter: str) -> str {
+    let sorted: Vec<ServerSummary> = sort_servers_utf8(servers)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let emitted: u64 = 0
+    for i in 0..sorted.len() {
+        let Some(s) = sorted.get_view(i) else { continue }
+        if !s.ready { continue }
+        if !server_filter.is_empty() && s.slug != server_filter { continue }
+        if emitted > 0 { out.push_byte(',') }
+        out.push_str("{\"slug\":")
+        std.json.push_str(mut out, s.slug)
+        out.push_str(",\"state\":\"ready\",\"tool_count\":")
+        out.push_u64(s.tool_count)
+        if !s.aliases.is_empty() {
+            out.push_str(",\"aliases\":[")
+            for ai in 0..s.aliases.len() {
+                if ai > 0 { out.push_byte(',') }
+                if s.aliases.get_view(ai) is .Some(al) {
+                    std.json.push_str(mut out, al)
+                }
+            }
+            out.push_byte(']')
+        }
+        if !s.description.is_empty() {
+            out.push_str(",\"description\":")
+            std.json.push_str(mut out, first_line_description(s.description, SEARCH_DESC_MAX_BYTES))
+        }
+        out.push_byte('}')
+        emitted += 1
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn encode_unavailable_servers_json(servers: Vec<ServerSummary>, server_filter: str) -> str {
+    let sorted: Vec<ServerSummary> = sort_servers_utf8(servers)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('[')
+    let emitted: u64 = 0
+    for i in 0..sorted.len() {
+        let Some(s) = sorted.get_view(i) else { continue }
+        if s.ready { continue }
+        if !server_filter.is_empty() && s.slug != server_filter { continue }
+        if emitted > 0 { out.push_byte(',') }
+        out.push_str("{\"slug\":")
+        std.json.push_str(mut out, s.slug)
+        out.push_str(",\"state\":")
+        std.json.push_str(mut out, s.state)
+        out.push_str(",\"reason\":")
+        std.json.push_str(mut out, s.reason)
+        if !s.hint.is_empty() {
+            out.push_str(",\"hint\":")
+            std.json.push_str(mut out, s.hint)
+        }
+        out.push_byte('}')
+        emitted += 1
+    }
+    out.push_byte(']')
+    out.into_str_lossy()
+}
+
+priv fn encode_search_item_json(entry: RouteEntry) -> str {
+    let desc: str = ""
+    let input_sig: str = "{}"
+    let input_trunc: bool = false
+    if parse_json_object(entry.raw_json) is .Some(obj) {
+        let raw_desc: str = obj_get_str(obj, "description")
+        desc = first_line_description(raw_desc, SEARCH_DESC_MAX_BYTES)
+        if obj_get_cloned(obj, "inputSchema") is .Some(schema) {
+            let (full_sig, sig_lossy) = format_compact_input_signature_with_loss(schema)
+            let (capped, byte_trunc) = truncate_utf8(full_sig, SEARCH_INPUT_MAX_BYTES)
+            input_sig = capped
+            input_trunc = byte_trunc || sig_lossy
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(desc.len() + input_sig.len() + 128)
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, entry.public_name)
+    out.push_str(",\"server\":")
+    std.json.push_str(mut out, entry.server)
+    out.push_str(",\"raw_name\":")
+    std.json.push_str(mut out, entry.raw_name)
+    out.push_str(",\"description\":")
+    std.json.push_str(mut out, desc)
+    out.push_str(",\"input\":")
+    std.json.push_str(mut out, input_sig)
+    if input_trunc {
+        out.push_str(",\"input_truncated\":true")
+    }
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn encode_next_json(query: str, server: str, limit: u64, next_offset: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96)
+    out.push_byte('{')
+    let first: bool = true
+    if !query.is_empty() {
+        out.push_str("\"query\":")
+        std.json.push_str(mut out, query)
+        first = false
+    }
+    if !server.is_empty() {
+        if !first { out.push_byte(',') }
+        out.push_str("\"server\":")
+        std.json.push_str(mut out, server)
+        first = false
+    }
+    if !first { out.push_byte(',') }
+    out.push_str("\"limit\":")
+    out.push_u64(limit)
+    out.push_str(",\"offset\":")
+    out.push_u64(next_offset)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+priv fn unique_terms(tokens: Vec<str>) -> Vec<str> {
+    let uniq: Vec<str> = []
+    for i in 0..tokens.len() {
+        let Some(tok) = tokens.get_cloned(i) else { continue }
+        let seen: bool = for j in 0..uniq.len() {
+            if uniq.get_view(j) is .Some(u) && u == tok {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            uniq.push(tok)
+        }
+    }
+    uniq
+}
+
+priv fn build_tool_index(
+    snap: CatalogSnapshot,
+    servers: Vec<ServerSummary>,
+    server_filter: str,
+) -> Vec<ToolIndexEntry> {
+    let docs: Vec<ToolIndexEntry> = []
+    for i in 0..snap.tools.len() {
+        let Some(entry) = snap.tools.get_cloned(i) else { continue }
+        if !server_filter.is_empty() && entry.server != server_filter {
+            continue
+        }
+        let toks: Vec<str> = []
+        push_tokens_from(entry.server, mut toks)
+        let aliases: Vec<str> = server_aliases_for(servers, entry.server)
+        for ai in 0..aliases.len() {
+            if aliases.get_view(ai) is .Some(al) {
+                push_tokens_from(al, mut toks)
+            }
+        }
+        push_tokens_from(entry.raw_name, mut toks)
+        push_tokens_from(entry.public_name, mut toks)
+        let desc: str = ""
+        if parse_json_object(entry.raw_json) is .Some(obj) {
+            let title: str = obj_get_str(obj, "title")
+            if !title.is_empty() {
+                push_tokens_from(title, mut toks)
+            }
+            desc = obj_get_str(obj, "description")
+            if !desc.is_empty() {
+                push_tokens_from(desc, mut toks)
+            }
+            extract_input_schema_tokens(obj, mut toks)
+        }
+        docs.push(ToolIndexEntry {
+            route_idx: i,
+            public_name: entry.public_name,
+            server: entry.server,
+            raw_name: entry.raw_name,
+            description: desc,
+            tokens: toks,
+        })
+    }
+    docs
+}
+
+priv fn rank_bm25(docs: Vec<ToolIndexEntry>, q_terms: Vec<str>) -> Vec<u64> {
+    let n_docs: u64 = docs.len()
+    let n_q: u64 = q_terms.len()
+    if n_docs == 0 || n_q == 0 {
+        return []
+    }
+
+    // Document lengths and df per query term
+    let df: Vec<u64> = Vec.filled<u64>(n_q, 0)
+    let total_len: u64 = 0
+    for di in 0..n_docs {
+        let Some(doc) = docs.get_view(di) else { continue }
+        total_len += doc.tokens.len()
+        for qi in 0..n_q {
+            let Some(qt) = q_terms.get_view(qi) else { continue }
+            let present: bool = for ti in 0..doc.tokens.len() {
+                if doc.tokens.get_view(ti) is .Some(dt) && dt == qt {
+                    break true
+                }
+            } else {
+                false
+            }
+            if present {
+                df[qi] = df[qi] + 1
+            }
+        }
+    }
+
+    let n_f: f64 = n_docs.to_f64()
+    let avgdl: f64 = if total_len > 0 { total_len.to_f64() / n_f } else { 1.0 }
+    let hits: Vec<ScoredHit> = []
+    for di in 0..n_docs {
+        let Some(doc) = docs.get_view(di) else { continue }
+        let dl_f: f64 = doc.tokens.len().to_f64()
+        let norm: f64 = BM25_K1 * (1.0 - BM25_B + BM25_B * (dl_f / avgdl))
+        let score: f64 = 0.0
+        for qi in 0..n_q {
+            let Some(qt) = q_terms.get_view(qi) else { continue }
+            let tf: u64 = 0
+            for ti in 0..doc.tokens.len() {
+                if doc.tokens.get_view(ti) is .Some(dt) && dt == qt {
+                    tf += 1
+                }
+            }
+            if tf > 0 {
+                let df_f: f64 = df[qi].to_f64()
+                let idf: f64 = std.f64.ln(1.0 + (n_f - df_f + 0.5) / (df_f + 0.5))
+                let tf_f: f64 = tf.to_f64()
+                score = score + idf * ((tf_f * (BM25_K1 + 1.0)) / (tf_f + norm))
+            }
+        }
+        if score > 0.0 {
+            hits.push(ScoredHit {
+                route_idx: doc.route_idx,
+                public_name: doc.public_name.clone(),
+                score: score,
+            })
+        }
+    }
+
+    hits.sort_by { a, b =>
+        if a.score > b.score {
+            Ordering.Less
+        } else if a.score < b.score {
+            Ordering.Greater
+        } else {
+            let ab: [u8] = a.public_name
+            let bb: [u8] = b.public_name
+            std.bytes.cmp(ab, bb)
+        }
+    }
+
+    let out: Vec<u64> = Vec.with_capacity<u64>(hits.len())
+    for i in 0..hits.len() {
+        if hits.get_view(i) is .Some(h) {
+            out.push(h.route_idx)
+        }
+    }
+    out
+}
+
+priv fn fallback_substring_rank(docs: Vec<ToolIndexEntry>, query: str) -> Vec<u64> {
+    let needle: str = ascii_lowercase(query)
+    if needle.is_empty() {
+        return []
+    }
+    let out: Vec<u64> = []
+    for di in 0..docs.len() {
+        let Some(doc) = docs.get_view(di) else { continue }
+        let matched: bool = ascii_lowercase(doc.public_name).contains(needle)
+            || ascii_lowercase(doc.server).contains(needle)
+            || ascii_lowercase(doc.raw_name).contains(needle)
+            || ascii_lowercase(doc.description).contains(needle)
+        if matched {
+            out.push(doc.route_idx)
+        }
+    }
+    out
+}
+
+/// Runs a progressive BM25 tool search over `snap` and `servers`, returning compact
+/// byte-budgeted JSON with `items`, `servers`, `unavailable_servers`, `total_matches`,
+/// `remaining`, and `next`.
+pub fn search_catalog_json(
+    snap: CatalogSnapshot,
+    servers: Vec<ServerSummary>,
+    req: SearchRequest,
+) -> str {
+    let trimmed_q: str = req.query.trim()
+    let resolved_server: str = resolve_server_filter(servers, req.server)
+    let limit: u64 = if req.limit == 0 {
+        SEARCH_DEFAULT_LIMIT
+    } else if req.limit > SEARCH_MAX_LIMIT {
+        SEARCH_MAX_LIMIT
+    } else {
+        req.limit
+    }
+    let offset: u64 = req.offset
+
+    let servers_json: str = encode_ready_servers_json(servers, resolved_server)
+    let unavail_json: str = encode_unavailable_servers_json(servers, resolved_server)
+
+    let ranked_indices: Vec<u64> = []
+    let exact_hit: bool = false
+    if !trimmed_q.is_empty() {
+        if snap.resolve_tool_flexible(trimmed_q) is .Some(exact) {
+            if resolved_server.is_empty() || exact.server == resolved_server {
+                for i in 0..snap.tools.len() {
+                    if snap.tools.get_view(i) is .Some(e) && e.public_name == exact.public_name {
+                        ranked_indices.push(i)
+                        exact_hit = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    if !exact_hit {
+        if trimmed_q.is_empty() {
+            for i in 0..snap.tools.len() {
+                if snap.tools.get_view(i) is .Some(entry) {
+                    if resolved_server.is_empty() || entry.server == resolved_server {
+                        ranked_indices.push(i)
+                    }
+                }
+            }
+        } else {
+            let q_terms: Vec<str> = unique_terms(tokenize_words(trimmed_q))
+            let docs: Vec<ToolIndexEntry> = build_tool_index(snap, servers, resolved_server)
+            if q_terms.is_empty() {
+                for di in 0..docs.len() {
+                    if docs.get_view(di) is .Some(d) {
+                        ranked_indices.push(d.route_idx)
+                    }
+                }
+            } else {
+                ranked_indices = rank_bm25(docs, q_terms)
+                if ranked_indices.is_empty() {
+                    ranked_indices = fallback_substring_rank(docs, trimmed_q)
+                }
+            }
+        }
+    }
+
+    let total_matches: u64 = ranked_indices.len()
+    let items_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2_048)
+    items_buf.push_byte('[')
+    let base_overhead: u64 = servers_json.len() + unavail_json.len() + 256
+    let page_count: u64 = 0
+    if offset < total_matches {
+        let max_end: u64 = std.num.min<u64>(total_matches, offset + limit)
+        let idx: u64 = offset
+        while idx < max_end {
+            let Some(route_idx) = ranked_indices.get_cloned(idx) else { break }
+            let Some(entry) = snap.tools.get_cloned(route_idx) else { break }
+            let item_json: str = encode_search_item_json(entry)
+            let sep_len: u64 = if page_count > 0 { 1 } else { 0 }
+            if page_count > 0 && (base_overhead + items_buf.len() + sep_len + item_json.len()) > SEARCH_PAGE_BUDGET_BYTES {
+                break
+            }
+            if page_count > 0 {
+                items_buf.push_byte(',')
+            }
+            items_buf.push_str(item_json)
+            page_count += 1
+            idx += 1
+        }
+    }
+    items_buf.push_byte(']')
+
+    let served_end: u64 = offset + page_count
+    let remaining: u64 = if total_matches > served_end { total_matches - served_end } else { 0 }
+    let next_json: str = if remaining > 0 && page_count > 0 {
+        encode_next_json(trimmed_q, resolved_server, limit, served_end)
+    } else {
+        "null"
+    }
+
+    let items_str: str = items_buf.into_str_lossy()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items_str.len() + servers_json.len() + unavail_json.len() + 192)
+    out.push_str("{\"items\":")
+    out.push_str(items_str)
+    out.push_str(",\"servers\":")
+    out.push_str(servers_json)
+    out.push_str(",\"unavailable_servers\":")
+    out.push_str(unavail_json)
+    out.push_str(",\"total_matches\":")
+    out.push_u64(total_matches)
+    out.push_str(",\"remaining\":")
+    out.push_u64(remaining)
+    out.push_str(",\"next\":")
+    out.push_str(next_json)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Finds a non-ready server summary matching `slug` or one of its aliases.
+pub fn find_unavailable_server(servers: Vec<ServerSummary>, slug_or_alias: str) -> Option<ServerSummary> {
+    if slug_or_alias.is_empty() {
+        return .None
+    }
+    for i in 0..servers.len() {
+        let Some(s) = servers.get_cloned(i) else { continue }
+        if s.ready { continue }
+        if s.slug == slug_or_alias {
+            return .Some(s)
+        }
+        for ai in 0..s.aliases.len() {
+            if s.aliases.get_view(ai) is .Some(al) && al == slug_or_alias {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+/// Inspects full descriptions, compact signatures, and raw JSON schemas for exact tool names.
+/// Missing names receive unavailability diagnostics (when their server is down) and up to 3
+/// nearest Levenshtein tool matches.
+pub fn describe_tools_json(
+    snap: CatalogSnapshot,
+    servers: Vec<ServerSummary>,
+    names: Vec<str>,
+) -> str {
+    let items_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1_024)
+    let miss_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    items_buf.push_byte('[')
+    miss_buf.push_byte('[')
+    let item_count: u64 = 0
+    let miss_count: u64 = 0
+    let seen: Vec<str> = []
+
+    for i in 0..names.len() {
+        let Some(raw_n) = names.get_cloned(i) else { continue }
+        let name: str = raw_n.trim()
+        if name.is_empty() { continue }
+        let dup: bool = for si in 0..seen.len() {
+            if seen.get_view(si) is .Some(prev) && prev == name {
+                break true
+            }
+        } else {
+            false
+        }
+        if dup { continue }
+        seen.push(name.clone())
+
+        match snap.resolve_tool_flexible(name) {
+            .Some(route) => {
+                if item_count > 0 { items_buf.push_byte(',') }
+                items_buf.push_str("{\"name\":")
+                std.json.push_str(mut items_buf, route.public_name)
+                items_buf.push_str(",\"server\":")
+                std.json.push_str(mut items_buf, route.server)
+                items_buf.push_str(",\"raw_name\":")
+                std.json.push_str(mut items_buf, route.raw_name)
+                let desc: str = ""
+                let title: str = ""
+                let input_sig: str = "{}"
+                let input_schema_json: str = "{}"
+                let output_schema_json: str = ""
+                let annotations_json: str = ""
+                if parse_json_object(route.raw_json) is .Some(obj) {
+                    title = obj_get_str(obj, "title")
+                    desc = obj_get_str(obj, "description")
+                    if obj_get_cloned(obj, "inputSchema") is .Some(sc) {
+                        input_sig = format_compact_input_signature(sc)
+                        input_schema_json = std.json.Value.encode(sc)
+                    }
+                    if obj_get_cloned(obj, "outputSchema") is .Some(osc) {
+                        output_schema_json = std.json.Value.encode(osc)
+                    }
+                    if obj_get_cloned(obj, "annotations") is .Some(ann) {
+                        annotations_json = std.json.Value.encode(ann)
+                    }
+                }
+                if !title.is_empty() {
+                    items_buf.push_str(",\"title\":")
+                    std.json.push_str(mut items_buf, title)
+                }
+                items_buf.push_str(",\"description\":")
+                std.json.push_str(mut items_buf, desc)
+                items_buf.push_str(",\"input\":")
+                std.json.push_str(mut items_buf, input_sig)
+                items_buf.push_str(",\"inputSchema\":")
+                items_buf.push_str(input_schema_json)
+                if !output_schema_json.is_empty() {
+                    items_buf.push_str(",\"outputSchema\":")
+                    items_buf.push_str(output_schema_json)
+                }
+                if !annotations_json.is_empty() {
+                    items_buf.push_str(",\"annotations\":")
+                    items_buf.push_str(annotations_json)
+                }
+                items_buf.push_byte('}')
+                item_count += 1
+            },
+            .None => {
+                if miss_count > 0 { miss_buf.push_byte(',') }
+                let srv_prefix: str = extract_server_prefix(name)
+                let matches: Vec<str> = nearest_tool_names(snap, name, srv_prefix, 3)
+                miss_buf.push_str("{\"name\":")
+                std.json.push_str(mut miss_buf, name)
+                if find_unavailable_server(servers, srv_prefix) is .Some(unavail) {
+                    miss_buf.push_str(",\"reason\":")
+                    std.json.push_str(mut miss_buf, unavail.reason)
+                    if !unavail.hint.is_empty() {
+                        miss_buf.push_str(",\"hint\":")
+                        std.json.push_str(mut miss_buf, unavail.hint)
+                    }
+                }
+                miss_buf.push_str(",\"matches\":[")
+                for mi in 0..matches.len() {
+                    if mi > 0 { miss_buf.push_byte(',') }
+                    if matches.get_view(mi) is .Some(m) {
+                        std.json.push_str(mut miss_buf, m)
+                    }
+                }
+                miss_buf.push_str("]}")
+                miss_count += 1
+            },
+        }
+    }
+    items_buf.push_byte(']')
+    miss_buf.push_byte(']')
+
+    let items_str: str = items_buf.into_str_lossy()
+    let miss_str: str = miss_buf.into_str_lossy()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(items_str.len() + miss_str.len() + 32)
+    out.push_str("{\"items\":")
+    out.push_str(items_str)
+    out.push_str(",\"missing\":")
+    out.push_str(miss_str)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// Formats an actionable error string when `execute` cannot resolve `tool_name`.
+pub fn format_unknown_tool_error(
+    snap: CatalogSnapshot,
+    servers: Vec<ServerSummary>,
+    tool_name: str,
+) -> str {
+    let srv_prefix: str = extract_server_prefix(tool_name)
+    if find_unavailable_server(servers, srv_prefix) is .Some(unavail) {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192)
+        out.push_str("Server '")
+        out.push_str(unavail.slug)
+        out.push_str("' is unavailable (state: ")
+        out.push_str(unavail.state)
+        out.push_str(")")
+        if !unavail.reason.is_empty() {
+            out.push_str(": ")
+            out.push_str(unavail.reason)
+        }
+        if !unavail.hint.is_empty() {
+            out.push_str(". ")
+            out.push_str(unavail.hint)
+        }
+        return out.into_str_lossy()
+    }
+    let matches: Vec<str> = nearest_tool_names(snap, tool_name, srv_prefix, 3)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(192)
+    out.push_str("Unknown tool '")
+    out.push_str(tool_name)
+    out.push_str("'. Call search to find exact tool names.")
+    if !matches.is_empty() {
+        out.push_str(" Closest matches: ")
+        for i in 0..matches.len() {
+            if i > 0 { out.push_str(", ") }
+            if matches.get_view(i) is .Some(m) {
+                out.push_str(m)
+            }
+        }
+    }
+    out.into_str_lossy()
+}

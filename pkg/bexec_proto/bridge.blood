@@ -98,7 +98,7 @@ priv fn br_push_server_info(mut out: std.bytes.Bytes, name: str, version: str) {
 }
 
 priv fn br_push_capabilities(mut out: std.bytes.Bytes, modern: bool, has_skills: bool) {
-    out.push_str("{\"tools\":{\"listChanged\":true}")
+    out.push_str("{\"tools\":{\"listChanged\":false}")
     out.push_str(",\"resources\":{\"subscribe\":true,\"listChanged\":true}")
     out.push_str(",\"prompts\":{\"listChanged\":true}")
     out.push_str(",\"logging\":{}")

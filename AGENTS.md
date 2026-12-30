@@ -77,9 +77,8 @@ Syntax and values:
   `fn f(x: T) -> U needs { S } fails { E }`. Use `provide { S } { ... }`,
   `defer` or `errdefer`, and explicit `mut` or `move` at call sites. Dot `mut`
   is automatic.
-- `std.sys.Host` supplies `Stdio`, `Fs`, `Env`, and `Process`. Use granular
-  `std.sys.*` services instead of widening `std.os.Libc` or `Host`. Use
-  `std.sys.Stdio` for output, never `std.os.print`.
+- `std.sys.Host` supplies `Stdio`, `Fs`, `Env`, `Process`. Prefer granular
+  `std.sys.*` over widening `Libc`/`Host`; use `Stdio`, never `std.os.print`.
 
 Strings, JSON, and ownership:
 
@@ -92,9 +91,8 @@ Strings, JSON, and ownership:
 - `std.url.push_query` appends `key=value` only. Use `std.url.push_with_query`
   when `?` or `&` separators are required.
 - `moved_read_param`: clone before moving out of a read parameter.
-- `view_escapes` and `live_view`: clone slices or views kept past their lender
-  or while mutating the source. A loop-local slice stored in a `Vec` needs
-  `.clone()`.
+- `view_escapes`/`live_view`: clone slices or views kept past their lender or
+  while mutating the source (including loop-local slices pushed to a `Vec`).
 - `Map`, `Set`, and `OrderedMap` are unseeded. Use `std.SecureMap` for
   untrusted keys. `std.crypto` and `pkg/tls` are pre-alpha per upstream Blood.
 
@@ -143,10 +141,10 @@ Strings, JSON, and ownership:
 - The daemon uses only a local AF_UNIX socket. Do not add daemon network
   listeners or an authentication layer. Each upstream has an isolated slot; a
   crashing server quarantines without blocking healthy servers.
-- Public tool names use `<server>__<tool>` with a default 44-character cap.
-  Resource URIs rewrite as `bexec+<server>+<uri>`; MCP Apps use
-  `ui://<server>/...`; Skills use `skill://<server>/...`. Catalog order is
-  UTF-8 byte order for stable prompt caches.
+- MCP `tools/list` serves static `describe`, `execute`, `search` (UTF-8 order)
+  for zero-reconnect hot reload; upstream tools keep `<server>__<tool>` (44-char
+  cap) routed via `execute` with raw `Mcp-Name`. URIs rewrite as
+  `bexec+<server>+<uri>`, `ui://<server>/...`, `skill://<server>/...`.
 - CLI streams are strict: stdout carries results or JSON; stderr carries errors
   and diagnostics. `--json` must be valid JSON. Non-interactive destructive
   commands need `--yes` and exit `2` with `confirmation_required`. Exit codes:

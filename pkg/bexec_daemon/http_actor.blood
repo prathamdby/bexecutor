@@ -249,7 +249,44 @@ pub fn http_connect_and_discover(
         match call_res {
             .Ok { value: r } => {
                 if method == "tools/list" {
-                    tools_json = r.clone()
+                    let next_opt: Option<str> = discovery_next_cursor(r)
+                    if next_opt is .None {
+                        tools_json = r.clone()
+                    } else {
+                        let pages: Vec<str> = Vec.new<str>()
+                        pages.push(r.clone())
+                        let seen_cursors: Vec<str> = Vec.new<str>()
+                        let cur_opt: Option<str> = next_opt
+                        let page_num: u64 = 1u64
+                        while page_num < MAX_DISCOVERY_PAGES {
+                            let cur: str = match cur_opt {
+                                .Some(c) => c,
+                                .None => break,
+                            }
+                            let dup: bool = for si in 0..seen_cursors.len() {
+                                if seen_cursors[si] == cur {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if dup { break }
+                            seen_cursors.push(cur.clone())
+                            match http_send_request(mut u, "tools/list", "", discovery_cursor_params(cur), mut vault, startup_ms, mut logs) {
+                                .Ok(page_json) => {
+                                    cur_opt = discovery_next_cursor(page_json)
+                                    pages.push(page_json)
+                                },
+                                .Err(page_err) => {
+                                    let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+                                    logs.push(now_ms, "warn", slug, "tools/list pagination failed: ${page_err}", [])
+                                    return .Err(page_err)
+                                },
+                            }
+                            page_num += 1u64
+                        }
+                        tools_json = discovery_merge_pages(pages, "tools")
+                    }
                 } else if method == "prompts/list" {
                     prompts_json = r.clone()
                 } else if method == "resources/list" {

@@ -717,6 +717,27 @@ pub fn SubHub.fanout_prompts_changed(
     out
 }
 
+/// Fans a resource list-changed notification to matching subscribers.
+pub fn SubHub.fanout_resources_changed(
+    h: SubHub,
+    notification_json: str,
+) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = Vec.with_capacity(h.subs.len())
+    for i in 0..h.subs.len() {
+        let opt: Option<Subscription> = h.subs.get_cloned(i)
+        let sub: Subscription = match opt { .Some(v) => v, .None => break }
+        if sub.filter.resources_list_changed {
+            let stamped: str = stamp_notification_subscription(
+                notification_json,
+                sub.subscription_id,
+            )
+            out.push((sub.conn_id, stamped))
+        }
+    }
+    out
+}
+
+
 /// Fans a resource-updated notification for `uri` to matching subscribers.
 pub fn SubHub.fanout_resource_updated(
     h: SubHub,
