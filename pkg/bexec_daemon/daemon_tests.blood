@@ -429,21 +429,82 @@ test "diff_configs classifies added, updated, removed, and unchanged by (slug, f
     assert diff.removed_slugs.len() == 1u64
     assert diff.removed_slugs[0u64] == "drop"
 
-    // Operational fields (disabled, disabled_tools, timeout_ms) must not be classified unchanged
+    // Every restart-required field must classify into updated (never unchanged or config_only_updated)
     let base_cfg: bexec.config.ServerConfig = dt_make_stdio_cfg("svc", "echo", a1.clone())
-    let filter_cfg: bexec.config.ServerConfig = base_cfg.clone()
-    filter_cfg.disabled_tools.push("noisy")
-    let filter_diff: ConfigDiff = diff_configs([dt_make_dedup(base_cfg.clone())], [dt_make_dedup(filter_cfg)])
-    assert filter_diff.unchanged_count == 0u64
-    assert filter_diff.updated.len() == 0u64
-    assert filter_diff.config_only_updated.len() == 1u64
+    let base_ds: bexec.config.DedupServer = dt_make_dedup(base_cfg.clone())
 
     let dis_cfg: bexec.config.ServerConfig = base_cfg.clone()
     dis_cfg.disabled = true
-    let dis_diff: ConfigDiff = diff_configs([dt_make_dedup(base_cfg)], [dt_make_dedup(dis_cfg)])
-    assert dis_diff.unchanged_count == 0u64
-    assert dis_diff.updated.len() == 1u64
-    assert dis_diff.config_only_updated.len() == 0u64
+    let dis_diff: ConfigDiff = diff_configs([base_ds.clone()], [dt_make_dedup(dis_cfg)])
+    assert dis_diff.updated.len() == 1u64 && dis_diff.config_only_updated.len() == 0u64
+
+    let proto_cfg: bexec.config.ServerConfig = base_cfg.clone()
+    proto_cfg.protocol = bexec.config.ProtocolPref.Modern2026
+    let proto_diff: ConfigDiff = diff_configs([base_ds.clone()], [dt_make_dedup(proto_cfg)])
+    assert proto_diff.updated.len() == 1u64 && proto_diff.config_only_updated.len() == 0u64
+
+    let http_cfg: bexec.config.ServerConfig = base_cfg.clone()
+    http_cfg.allow_http = true
+    let http_diff: ConfigDiff = diff_configs([base_ds.clone()], [dt_make_dedup(http_cfg)])
+    assert http_diff.updated.len() == 1u64 && http_diff.config_only_updated.len() == 0u64
+
+    let priv_cfg: bexec.config.ServerConfig = base_cfg.clone()
+    priv_cfg.allow_private_ips = true
+    let priv_diff: ConfigDiff = diff_configs([base_ds.clone()], [dt_make_dedup(priv_cfg)])
+    assert priv_diff.updated.len() == 1u64 && priv_diff.config_only_updated.len() == 0u64
+
+    let pin_cfg: bexec.config.ServerConfig = base_cfg.clone()
+    pin_cfg.pin_schemas = true
+    let pin_diff: ConfigDiff = diff_configs([base_ds.clone()], [dt_make_dedup(pin_cfg)])
+    assert pin_diff.updated.len() == 1u64 && pin_diff.config_only_updated.len() == 0u64
+
+    let st_cfg: bexec.config.ServerConfig = base_cfg.clone()
+    st_cfg.startup_timeout_ms = 25_000u64
+    let st_diff: ConfigDiff = diff_configs([base_ds.clone()], [dt_make_dedup(st_cfg)])
+    assert st_diff.updated.len() == 1u64 && st_diff.config_only_updated.len() == 0u64
+
+    let oauth_a: bexec.config.ServerConfig = base_cfg.clone()
+    oauth_a.oauth = .Some(bexec.config.OAuthConfig {
+        client_id: "cid",
+        client_secret: "secret-1",
+        scopes: [],
+        redirect_host: "127.0.0.1",
+        callback_port: 0u16,
+        auth_server_metadata_url: "",
+    })
+    let oauth_b: bexec.config.ServerConfig = oauth_a.clone()
+    oauth_b.oauth = .Some(bexec.config.OAuthConfig {
+        client_id: "cid",
+        client_secret: "secret-2",
+        scopes: [],
+        redirect_host: "127.0.0.1",
+        callback_port: 0u16,
+        auth_server_metadata_url: "",
+    })
+    let oauth_diff: ConfigDiff = diff_configs([dt_make_dedup(oauth_a)], [dt_make_dedup(oauth_b)])
+    assert oauth_diff.updated.len() == 1u64 && oauth_diff.config_only_updated.len() == 0u64
+
+    // Every in-place operational field must classify into config_only_updated (never updated)
+    let filter_cfg: bexec.config.ServerConfig = base_cfg.clone()
+    filter_cfg.disabled_tools.push("noisy")
+    let filter_diff: ConfigDiff = diff_configs([base_ds.clone()], [dt_make_dedup(filter_cfg)])
+    assert filter_diff.unchanged_count == 0u64
+    assert filter_diff.updated.len() == 0u64 && filter_diff.config_only_updated.len() == 1u64
+
+    let enable_cfg: bexec.config.ServerConfig = base_cfg.clone()
+    enable_cfg.enabled_tools.push("echo")
+    let enable_diff: ConfigDiff = diff_configs([base_ds.clone()], [dt_make_dedup(enable_cfg)])
+    assert enable_diff.updated.len() == 0u64 && enable_diff.config_only_updated.len() == 1u64
+
+    let to_cfg: bexec.config.ServerConfig = base_cfg.clone()
+    to_cfg.timeout_ms = 33_000u64
+    let to_diff: ConfigDiff = diff_configs([base_ds.clone()], [dt_make_dedup(to_cfg)])
+    assert to_diff.updated.len() == 0u64 && to_diff.config_only_updated.len() == 1u64
+
+    let alias_ds: bexec.config.DedupServer = base_ds.clone()
+    alias_ds.aliases.push("svc-alias")
+    let alias_diff: ConfigDiff = diff_configs([base_ds], [alias_ds])
+    assert alias_diff.updated.len() == 0u64 && alias_diff.config_only_updated.len() == 1u64
 }
 
 test "live stdio_spawn_and_discover handles modern noisy banner+stderr flood and legacy fallback with clean shutdown" {
@@ -818,6 +879,75 @@ priv fn dt_run_router_e2e_scoped(
         assert hr_filt_search.len() == 1u64
         assert !hr_filt_search[0u64].contains("second__echo")
 
+        // 2b. Verify recovery helper reads updated in-place config (disabled_tools persisted across recovery)
+        let second_slot_idx: u64 = std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> u64 {
+            for si in 0..c.slots.len() {
+                if c.slots[si].assigned && c.slots[si].slug == "second" {
+                    return si
+                }
+            }
+            999u64
+        })
+        assert second_slot_idx < 999u64
+        let fresh_dedup: Option<bexec.config.DedupServer> = core_slot_current_dedup(core, second_slot_idx)
+        assert fresh_dedup is .Some(fd) && fd.config.disabled_tools.len() == 1u64 && fd.config.disabled_tools[0u64] == "echo"
+
+        // 2c. Disable then re-enable 'second' in config -> must transition Disabled -> Ready
+        let dis_second: bexec.config.ServerConfig = second_cfg.clone()
+        dis_second.disabled = true
+        let dis_servers: Vec<bexec.config.ServerConfig> = parsed.servers.clone()
+        dis_servers.push(dis_second)
+        let dis_dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(dis_servers.clone())
+        let dis_parsed: bexec.config.ParsedConfig = bexec.config.ParsedConfig {
+            defaults: parsed.defaults,
+            servers: dis_servers,
+            warnings: Vec.new<bexec.config.ConfigWarning>(),
+            raw_sha256_hex: "test-sha-3b",
+        }
+        let dis_sum: ApplyConfigSummary = core_apply_config(core, dis_parsed, dis_dedup, slot_chs, worker_chs)
+        assert dis_sum.updated == 1u64
+        assert dt_slot_state(core, "second") is .Some(ServerState.Disabled)
+
+        let reen_servers: Vec<bexec.config.ServerConfig> = parsed.servers.clone()
+        reen_servers.push(second_cfg.clone())
+        let reen_dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(reen_servers.clone())
+        let reen_parsed: bexec.config.ParsedConfig = bexec.config.ParsedConfig {
+            defaults: parsed.defaults,
+            servers: reen_servers,
+            warnings: Vec.new<bexec.config.ConfigWarning>(),
+            raw_sha256_hex: "test-sha-3c",
+        }
+        let reen_sum: ApplyConfigSummary = core_apply_config(core, reen_parsed, reen_dedup, slot_chs, worker_chs)
+        assert reen_sum.updated == 1u64
+        let reen_deadline: u64 = std.sys.Clock.now() + 12_000_000_000u64
+        let reen_ready: bool = false
+        while std.sys.Clock.now() < reen_deadline {
+            if dt_slot_state(core, "second") is .Some(ServerState.Ready) {
+                reen_ready = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        assert reen_ready
+
+        // 2d. Oversized describe (> 20 names) returns -32602 rather than silently dropping names
+        let big_names: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        big_names.push_str("{\"jsonrpc\":\"2.0\",\"id\":\"hr-big\",\"method\":\"tools/call\",\"params\":{\"name\":\"describe\",\"arguments\":{\"names\":[")
+        for bi in 0..21u64 {
+            if bi > 0u64 { big_names.push_byte(',') }
+            big_names.push_str("\"healthy__echo\"")
+        }
+        big_names.push_str("]}}}")
+        let hr_big_desc: Vec<str> = handle_mcp_message(
+            big_names.into_str_lossy(),
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert hr_big_desc.len() == 1u64
+        assert hr_big_desc[0u64].contains("-32602")
+
         // 3. Remove 'second' -> immediately absent from search & execute fails cleanly
         let rem_dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(parsed.servers.clone())
         let rem_parsed: bexec.config.ParsedConfig = bexec.config.ParsedConfig {
@@ -883,6 +1013,37 @@ priv fn dt_run_router_e2e_scoped(
         )
         assert td_json.contains("\"ok\":true")
         assert td_json.contains("\"inputSchema\"")
+
+        let td_big_req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+        td_big_req.push_str("{\"action\":\"tools/describe\",\"names\":[")
+        for bi in 0..21u64 {
+            if bi > 0u64 { td_big_req.push_byte(',') }
+            td_big_req.push_str("\"healthy__echo\"")
+        }
+        td_big_req.push_str("]}")
+        let td_big_json: str = handle_control_rpc(
+            td_big_req.into_str_lossy(),
+            2u64,
+            cid_ctrl,
+            core,
+            slot_chs,
+            worker_chs,
+            shutdown_flag,
+        )
+        assert td_big_json.contains("\"ok\":false")
+        assert td_big_json.contains("too_many_names")
+
+        let tc_bad_params: str = handle_control_rpc(
+            "{\"action\":\"tools/call\",\"name\":\"healthy__echo\",\"params\":[]}",
+            2u64,
+            cid_ctrl,
+            core,
+            slot_chs,
+            worker_chs,
+            shutdown_flag,
+        )
+        assert tc_bad_params.contains("\"ok\":false")
+        assert tc_bad_params.contains("invalid_arguments")
 
         let tc_json: str = handle_control_rpc(
             "{\"action\":\"tools/call\",\"name\":\"healthy__echo\",\"params\":{\"msg\":\"from-ctrl\"}}",
@@ -1072,3 +1233,189 @@ test "http_send_request injects modern _meta and omits it for legacy" {
         bexec.vault.Vault.close(move vault)
     }
 }
+
+test "discovery_next_cursor, discovery_cursor_params, and discovery_merge_pages handle valid, malformed, and empty pages" {
+    assert discovery_next_cursor("{\"tools\":[],\"nextCursor\":\"c2\"}") == .Some("c2")
+    assert discovery_next_cursor("{\"tools\":[]}") is .None
+    assert discovery_next_cursor("{not json") is .None
+    assert discovery_cursor_params("c2") == "{\"cursor\":\"c2\"}"
+    assert discovery_cursor_params("a\"b") == "{\"cursor\":\"a\\\"b\"}"
+
+    let merged: str = discovery_merge_pages(
+        [
+            "{\"tools\":[{\"name\":\"a\",\"description\":\"say \\\"hi\\\"\"}]}",
+            "{broken json",
+            "{\"tools\":[{\"name\":\"b\"}]}",
+        ],
+        "tools",
+    )
+    let parsed: std.json.Value = std.json.Value.parse(merged)?
+    let tools_v = parsed.get_view("tools")
+    assert tools_v is .Some(.List { items }) && items.len() == 2u64
+    assert merged.contains("\"name\":\"a\"")
+    assert merged.contains("\"name\":\"b\"")
+    assert !merged.contains(",]")
+
+    let empty_merged: str = discovery_merge_pages([], "tools")
+    assert empty_merged == "{\"tools\":[]}"
+}
+
+test "rebuild_mrtr_tool_call_params unwraps execute envelope and preserves continuation fields" {
+    let outer: str = "{\"name\":\"execute\",\"arguments\":{\"name\":\"srv__echo\",\"arguments\":{\"msg\":\"hi\"}},\"requestState\":\"sealed-tok\",\"_meta\":{\"progressToken\":9},\"elicitationResult\":{\"action\":\"accept\"}}"
+    let rebuilt: str = match rebuild_mrtr_tool_call_params(outer, "echo", "upstream-tok") {
+        .Ok(s) => s,
+        .Err(_) => { assert false; return },
+    }
+    let val: std.json.Value = std.json.Value.parse(rebuilt)?
+    assert val.get_view("name") is .Some(.Str { value: nm }) && nm == "echo"
+    assert val.get_view("requestState") is .Some(.Str { value: st }) && st == "upstream-tok"
+    assert val.get_view("arguments") is .Some(.Object { .. })
+    assert rebuilt.contains("\"msg\":\"hi\"")
+    assert !rebuilt.contains("\"name\":\"execute\"")
+    assert rebuilt.contains("\"progressToken\":9")
+    assert rebuilt.contains("\"elicitationResult\"")
+
+    let bad_inner: str = "{\"name\":\"execute\",\"arguments\":{\"name\":\"srv__echo\",\"arguments\":[]},\"requestState\":\"sealed-tok\"}"
+    assert rebuild_mrtr_tool_call_params(bad_inner, "echo", "upstream-tok") is .Err(_)
+}
+
+priv fn dt_http_paged_reply_500(peer: std.os.Fd) needs { std.sys.Net } {
+    let body: str = "internal error"
+    let resp: str = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n${body}"
+    let bytes: Vec<u8> = std.bytes.of_str(resp)
+    std.sys.Net.send(peer, bytes.view_of()) ?? ()
+}
+
+priv fn dt_http_paged_handle(move peer: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let _nb: bool = try { std.sys.Net.set_nonblocking(peer, false)?; true } catch { std.sys.IoError { .. } => false }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let head_end: u64 = 0u64
+    let deadline: u64 = std.sys.Clock.now() + 5_000_000_000u64
+    while head_end == 0u64 && std.sys.Clock.now() < deadline {
+        let n: u64 = try { std.sys.Net.recv_upto(peer, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+        if dt_http_find_crlfcrlf(buf.view_of()) is .Some(at) {
+            head_end = at
+        }
+    }
+    if head_end == 0u64 {
+        std.sys.Net.close_quiet(move peer)
+        return ()
+    }
+    let head_str: str = std.text.from_utf8_lossy(buf.view_of()[0..head_end])
+    let cl: u64 = std.text.parse_u64(dt_http_header(head_str.clone(), "Content-Length")) ?? 0u64
+    let total: u64 = head_end + cl
+    while buf.len() < total && std.sys.Clock.now() < deadline {
+        let n: u64 = try { std.sys.Net.recv_upto(peer, mut buf, 4096u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0u64 { break }
+    }
+    let full: str = std.text.from_utf8_lossy(buf.view_of())
+    let body: str = full[head_end..full.len].clone()
+    let first: str = dt_http_first_line(head_str)
+    let sp1: u64 = first.find(" ") ?? 0u64
+    let rest: str = first[sp1 + 1u64..first.len].clone()
+    let sp2: u64 = rest.find(" ") ?? rest.len
+    let target: str = rest[0..sp2].clone()
+    let id_json: str = dt_http_id_json(body)
+
+    if body.contains("\"method\":\"server/discover\"") {
+        dt_http_reply_json(peer, "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"resultType\":\"complete\",\"protocolVersion\":\"2026-07-28\",\"capabilities\":{\"tools\":{}},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":{\"name\":\"paged-mock\",\"version\":\"1.0\"}}}}")
+        std.sys.Net.close_quiet(move peer)
+        return ()
+    }
+    if body.contains("\"method\":\"tools/list\"") {
+        if target == "/paged-ok" {
+            if body.contains("\"cursor\":\"p2\"") {
+                dt_http_reply_json(peer, "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"tools\":[{\"name\":\"b\",\"description\":\"Tool B\",\"inputSchema\":{\"type\":\"object\"}}]}}")
+            } else {
+                dt_http_reply_json(peer, "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"tools\":[{\"name\":\"a\",\"description\":\"Tool A\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"p2\"}}")
+            }
+            std.sys.Net.close_quiet(move peer)
+            return ()
+        }
+        if target == "/paged-loop" {
+            dt_http_reply_json(peer, "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"tools\":[{\"name\":\"a\",\"description\":\"Tool A\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"same\"}}")
+            std.sys.Net.close_quiet(move peer)
+            return ()
+        }
+        if target == "/paged-err" {
+            if body.contains("\"cursor\":\"p2\"") {
+                dt_http_paged_reply_500(peer)
+            } else {
+                dt_http_reply_json(peer, "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"tools\":[{\"name\":\"a\",\"description\":\"Tool A\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"p2\"}}")
+            }
+            std.sys.Net.close_quiet(move peer)
+            return ()
+        }
+    }
+    dt_http_reply_json(peer, "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":{\"prompts\":[],\"resources\":[],\"resourceTemplates\":[]}}")
+    std.sys.Net.close_quiet(move peer)
+}
+
+priv fn dt_http_paged_mock_server(listener: std.os.Fd, stop: std.sync.Atomic<u32>) needs { std.sys.Net, std.sys.Clock } {
+    let _nb: bool = try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }
+    let deadline: u64 = std.sys.Clock.now() + 25_000_000_000u64
+    while stop.load(std.sync.Ordering.Acquire) == 0u32 && std.sys.Clock.now() < deadline {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(listener)?)
+        } catch { std.sys.IoError { .. } => .None }
+        match move accepted {
+            .Some(peer) => dt_http_paged_handle(move peer),
+            .None => std.sys.Clock.sleep(std.time.millis(2i64)),
+        }
+    }
+}
+
+test "http_connect_and_discover merges paginated tools/list, stops on repeated cursor, and fails on page-2 error" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp: str = dt_temp_dir("http-paged")?
+        defer dt_cleanup_dir(tmp)
+        let listener: std.os.Fd = std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { backlog: 16i32 },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let stop: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0u32)
+        let base: str = "http://127.0.0.1:${port}"
+        let vault: bexec.vault.Vault = bexec.vault.Vault.open_in_dir_file_only(tmp.clone())?
+        let logs: LogRing = LogRing.new()
+        let ok: bool = scope {
+            let srv = fork { dt_http_paged_mock_server(listener, stop) }
+            defer {
+                stop.store(1u32, std.sync.Ordering.Release)
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move srv)
+            }
+
+            // 1. Multi-page merge returns both a and b
+            let res_ok = http_connect_and_discover(dt_make_http_cfg("paged-ok", "${base}/paged-ok"), mut vault, 5_000u64, mut logs)
+            match res_ok {
+                .Ok(pair) => {
+                    let (_up, cat) = pair
+                    assert cat.tools.len() == 2u64
+                    assert cat.tools[0u64].raw_name == "a" || cat.tools[1u64].raw_name == "a"
+                    assert cat.tools[0u64].raw_name == "b" || cat.tools[1u64].raw_name == "b"
+                },
+                .Err(_) => assert false,
+            }
+
+            // 2. Repeated nextCursor terminates cleanly without hanging
+            let res_loop = http_connect_and_discover(dt_make_http_cfg("paged-loop", "${base}/paged-loop"), mut vault, 5_000u64, mut logs)
+            match res_loop {
+                .Ok(pair) => {
+                    let (_up, cat) = pair
+                    assert cat.tools.len() >= 1u64
+                },
+                .Err(_) => assert false,
+            }
+
+            // 3. Page-2 HTTP 500 error propagates instead of publishing truncated page-1 catalog
+            let res_err = http_connect_and_discover(dt_make_http_cfg("paged-err", "${base}/paged-err"), mut vault, 5_000u64, mut logs)
+            assert res_err is .Err(_)
+            true
+        }
+        assert ok
+        bexec.vault.Vault.close(move vault)
+    }
+}
+

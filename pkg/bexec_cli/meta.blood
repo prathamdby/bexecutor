@@ -409,7 +409,7 @@ pub fn all_commands() -> Vec<CmdMeta> {
             summary: "Show full descriptions and JSON schemas for one or more tool names",
             is_group: false,
             destructive: false,
-            args: [arg("<name...>", "One or more exact tool names (<server>__<tool>)", true)],
+            args: [arg("<name...>", "One to 20 exact tool names (<server>__<tool>)", true)],
             options: [],
             examples: [ex("Describe one or more tools", "bexecutor tools describe linear__create_issue github__list_issues --json")],
             notes: [],

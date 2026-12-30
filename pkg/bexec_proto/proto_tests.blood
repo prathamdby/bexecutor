@@ -938,3 +938,64 @@ test "describe_tools_json returns full schemas, deduplicates, and suggests neare
     assert r2607.contains("\"resultType\":\"complete\"")
     assert r2607.contains("\"structuredContent\":{\"ok\":true}")
 }
+
+test "build_meta_tool_error_result preserves isError and era framing" {
+    let mod_err: str = build_meta_tool_error_result("Unknown tool", .Modern, .V2026_07_28, "bexecutor", "0.1.0")
+    assert mod_err.contains("\"isError\":true")
+    assert mod_err.contains("\"resultType\":\"complete\"")
+    assert mod_err.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"")
+    assert mod_err.contains("Unknown tool")
+
+    let leg_err: str = build_meta_tool_error_result("Unknown tool", .Legacy, .V2025_11_25, "bexecutor", "0.1.0")
+    assert leg_err.contains("\"isError\":true")
+    assert !leg_err.contains("\"resultType\"")
+    assert leg_err.contains("Unknown tool")
+}
+
+test "format_compact_input_signature_with_loss handles allOf and flags lossy schemas" {
+    // allOf merges object properties and required markers cleanly
+    let allof_raw: str = "{\"type\":\"object\",\"allOf\":[{\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}},{\"properties\":{\"note\":{\"type\":\"string\"}}}]}"
+    let allof_val: std.json.Value = std.json.Value.parse(allof_raw) ?? std.json.Value.Null
+    let (allof_sig, allof_lossy) = format_compact_input_signature_with_loss(allof_val)
+    assert allof_sig.contains("id: string")
+    assert allof_sig.contains("note?: string")
+    assert !allof_lossy
+
+    // allOf with required field and no properties marks lossy so search sets input_truncated
+    let req_only_raw: str = "{\"type\":\"object\",\"allOf\":[{\"required\":[\"token\"]}]}"
+    let req_only_val: std.json.Value = std.json.Value.parse(req_only_raw) ?? std.json.Value.Null
+    let (_req_sig, req_lossy) = format_compact_input_signature_with_loss(req_only_val)
+    assert req_lossy
+
+    // Shortened enum (> 8 values) marks lossy and sets input_truncated in search output
+    let enum_raw: str = "{\"type\":\"object\",\"properties\":{\"code\":{\"enum\":[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\"]}}}"
+    let enum_val: std.json.Value = std.json.Value.parse(enum_raw) ?? std.json.Value.Null
+    let (enum_sig, enum_lossy) = format_compact_input_signature_with_loss(enum_val)
+    assert enum_sig.contains("| ...")
+    assert enum_lossy
+
+    // Shortened anyOf (> 6 variants) marks lossy
+    let union_raw: str = "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"number\"},{\"type\":\"boolean\"},{\"type\":\"null\"},{\"type\":\"array\"},{\"type\":\"object\"},{\"const\":\"extra\"}]}"
+    let union_val: std.json.Value = std.json.Value.parse(union_raw) ?? std.json.Value.Null
+    let (union_sig, union_lossy) = format_compact_input_signature_with_loss(union_val)
+    assert union_sig.contains("| ...")
+    assert union_lossy
+
+    // Omitted structural constraint (patternProperties) flags input_truncated in search JSON
+    let tools: Vec<RouteEntry> = [
+        RouteEntry {
+            server: "api",
+            raw_name: "patch",
+            public_name: "api__patch",
+            raw_json: "{\"name\":\"patch\",\"description\":\"Patch fields\",\"inputSchema\":{\"type\":\"object\",\"patternProperties\":{\"^x-\":{\"type\":\"string\"}}}}",
+            schema_hash: "h1",
+        },
+    ]
+    let snap: CatalogSnapshot = CatalogSnapshot.from_routes(move tools, [], [], [], [], 1, 0, true)
+    let servers: Vec<ServerSummary> = [
+        ServerSummary { slug: "api", aliases: [], state: "ready", ready: true, tool_count: 1, reason: "", hint: "", description: "" },
+    ]
+    let search_out: str = search_catalog_json(snap, servers, SearchRequest { query: "patch", server: "", limit: 10, offset: 0 })
+    assert search_out.contains("\"input_truncated\":true")
+}
+

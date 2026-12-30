@@ -342,6 +342,20 @@ priv fn resolve_schema_node(root: std.json.Value, node: std.json.Value) -> std.j
     }
 }
 
+priv fn resolve_schema_node_checked(root: std.json.Value, node: std.json.Value, mut lossy: bool) -> std.json.Value {
+    let ref_str: str = obj_get_str(node, "$$ref")
+    if ref_str.is_empty() {
+        return node.clone()
+    }
+    match resolve_local_ref(root, ref_str) {
+        .Some(target) => target,
+        .None => {
+            lossy = true
+            node.clone()
+        },
+    }
+}
+
 priv fn extract_input_schema_tokens(tool_obj: std.json.Value, mut out: Vec<str>) {
     let Some(schema) = obj_get_cloned(tool_obj, "inputSchema") else {
         return
@@ -422,15 +436,100 @@ priv fn render_json_literal(v: std.json.Value, mut out: std.bytes.Bytes) {
     }
 }
 
-priv fn render_schema_type(root: std.json.Value, raw_node: std.json.Value, depth: u64, mut out: std.bytes.Bytes) {
+priv fn schema_has_omitted_constraints(node: std.json.Value) -> bool {
+    obj_get_cloned(node, "not").is_some()
+        || obj_get_cloned(node, "if").is_some()
+        || obj_get_cloned(node, "then").is_some()
+        || obj_get_cloned(node, "else").is_some()
+        || obj_get_cloned(node, "patternProperties").is_some()
+        || obj_get_cloned(node, "dependentRequired").is_some()
+        || obj_get_cloned(node, "dependentSchemas").is_some()
+}
+
+priv fn collect_object_props_from_node(
+    node: std.json.Value,
+    mut merged_keys: Vec<str>,
+    mut merged_vals: Vec<std.json.Value>,
+    mut merged_reqs: Vec<str>,
+) {
+    let node_reqs: Vec<str> = extract_required_list(node)
+    for ri in 0..node_reqs.len() {
+        if node_reqs.get_cloned(ri) is .Some(rk) && !required_set_contains(merged_reqs, rk) {
+            merged_reqs.push(rk)
+        }
+    }
+    if obj_get_cloned(node, "properties") is .Some(.Object { keys, values }) {
+        let n: u64 = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..n {
+            let k: str = keys.get(i).clone()
+            let v: std.json.Value = values.get(i).clone()
+            let found: bool = for mi in 0..merged_keys.len() {
+                if merged_keys.get_view(mi) is .Some(existing) && existing == k {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                merged_keys.push(k)
+                merged_vals.push(v)
+            }
+        }
+    }
+}
+
+priv fn render_merged_object_props(
+    root: std.json.Value,
+    merged_keys: Vec<str>,
+    merged_vals: Vec<std.json.Value>,
+    merged_reqs: Vec<str>,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+    mut lossy: bool,
+) {
+    let n: u64 = std.num.min<u64>(merged_keys.len(), merged_vals.len())
+    if n == 0 {
+        out.push_str("{}")
+        return
+    }
+    out.push_str("{ ")
+    for i in 0..n {
+        if i > 0 { out.push_str(", ") }
+        let k: str = merged_keys.get_cloned(i) ?? ""
+        if is_simple_ident(k) {
+            out.push_str(k)
+        } else {
+            std.json.push_str(mut out, k)
+        }
+        if !required_set_contains(merged_reqs, k) {
+            out.push_byte('?')
+        }
+        out.push_str(": ")
+        let v: std.json.Value = merged_vals.get_cloned(i) ?? std.json.Value.Null
+        render_schema_type(root, v, depth + 1, mut out, mut lossy)
+    }
+    out.push_str(" }")
+}
+
+priv fn render_schema_type(
+    root: std.json.Value,
+    raw_node: std.json.Value,
+    depth: u64,
+    mut out: std.bytes.Bytes,
+    mut lossy: bool,
+) {
     if depth >= SCHEMA_MAX_DEPTH {
+        lossy = true
         out.push_str("unknown")
         return
     }
-    let node: std.json.Value = resolve_schema_node(root, raw_node)
+    let node: std.json.Value = resolve_schema_node_checked(root, raw_node, mut lossy)
     if !(node is .Object) {
         out.push_str("unknown")
         return
+    }
+    if schema_has_omitted_constraints(node) {
+        lossy = true
     }
 
     if obj_get_cloned(node, "enum") is .Some(.List { items }) && items.len() > 0 {
@@ -440,6 +539,7 @@ priv fn render_schema_type(root: std.json.Value, raw_node: std.json.Value, depth
             render_json_literal(items.get(i).clone(), mut out)
         }
         if items.len() > max_show {
+            lossy = true
             out.push_str(" | ...")
         }
         return
@@ -450,17 +550,63 @@ priv fn render_schema_type(root: std.json.Value, raw_node: std.json.Value, depth
         return
     }
 
+    if obj_get_cloned(node, "allOf") is .Some(.List { items }) && items.len() > 0 {
+        let merged_keys: Vec<str> = []
+        let merged_vals: Vec<std.json.Value> = []
+        let merged_reqs: Vec<str> = []
+        collect_object_props_from_node(node, mut merged_keys, mut merged_vals, mut merged_reqs)
+        let max_branches: u64 = std.num.min<u64>(items.len(), 6)
+        if items.len() > max_branches {
+            lossy = true
+        }
+        for i in 0..max_branches {
+            let sub: std.json.Value = resolve_schema_node_checked(root, items.get(i).clone(), mut lossy)
+            if !(sub is .Object) {
+                lossy = true
+                continue
+            }
+            if schema_has_omitted_constraints(sub)
+                || obj_get_cloned(sub, "allOf").is_some()
+                || obj_get_cloned(sub, "anyOf").is_some()
+                || obj_get_cloned(sub, "oneOf").is_some()
+                || obj_get_cloned(sub, "enum").is_some()
+            {
+                lossy = true
+            }
+            let before_k: u64 = merged_keys.len()
+            let before_r: u64 = merged_reqs.len()
+            collect_object_props_from_node(sub, mut merged_keys, mut merged_vals, mut merged_reqs)
+            if merged_keys.len() == before_k && merged_reqs.len() == before_r {
+                lossy = true
+            }
+        }
+        if merged_keys.len() > 0 {
+            if obj_get_cloned(node, "anyOf").is_some() || obj_get_cloned(node, "oneOf").is_some() {
+                lossy = true
+            }
+            render_merged_object_props(root, merged_keys, merged_vals, merged_reqs, depth, mut out, mut lossy)
+            return
+        }
+        lossy = true
+        out.push_str("{}")
+        return
+    }
+
     let union_opt: Option<std.json.Value> = match obj_get_cloned(node, "anyOf") {
         .Some(v) => .Some(v),
         .None => obj_get_cloned(node, "oneOf"),
     }
     if union_opt is .Some(.List { items }) && items.len() > 0 {
+        if obj_get_cloned(node, "properties").is_some() {
+            lossy = true
+        }
         let max_show: u64 = std.num.min<u64>(items.len(), 6)
         for i in 0..max_show {
             if i > 0 { out.push_str(" | ") }
-            render_schema_type(root, items.get(i).clone(), depth + 1, mut out)
+            render_schema_type(root, items.get(i).clone(), depth + 1, mut out, mut lossy)
         }
         if items.len() > max_show {
+            lossy = true
             out.push_str(" | ...")
         }
         return
@@ -486,7 +632,7 @@ priv fn render_schema_type(root: std.json.Value, raw_node: std.json.Value, depth
                 out.push_byte('?')
             }
             out.push_str(": ")
-            render_schema_type(root, values.get(i).clone(), depth + 1, mut out)
+            render_schema_type(root, values.get(i).clone(), depth + 1, mut out, mut lossy)
         }
         out.push_str(" }")
         return
@@ -513,7 +659,7 @@ priv fn render_schema_type(root: std.json.Value, raw_node: std.json.Value, depth
     if type_str == "array" {
         if obj_get_cloned(node, "items") is .Some(item_schema) {
             let inner: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
-            render_schema_type(root, item_schema, depth + 1, mut inner)
+            render_schema_type(root, item_schema, depth + 1, mut inner, mut lossy)
             let inner_s: str = inner.into_str_lossy()
             if inner_s.contains(" | ") {
                 out.push_byte('(')
@@ -531,9 +677,12 @@ priv fn render_schema_type(root: std.json.Value, raw_node: std.json.Value, depth
     if type_str == "object" {
         if obj_get_cloned(node, "additionalProperties") is .Some(ap) && ap is .Object {
             out.push_str("Record<string, ")
-            render_schema_type(root, ap, depth + 1, mut out)
+            render_schema_type(root, ap, depth + 1, mut out, mut lossy)
             out.push_byte('>')
         } else {
+            if extract_required_list(node).len() > 0 {
+                lossy = true
+            }
             out.push_str("{}")
         }
         return
@@ -549,16 +698,24 @@ priv fn render_schema_type(root: std.json.Value, raw_node: std.json.Value, depth
     out.push_str("unknown")
 }
 
-/// Renders a concise TypeScript-style input signature from a tool's `inputSchema` JSON value.
-pub fn format_compact_input_signature(input_schema_val: std.json.Value) -> str {
+/// Renders a concise TypeScript-style input signature from a tool's `inputSchema` JSON value,
+/// returning `(signature, lossy)` where `lossy` is true if any schema constraints were truncated or omitted.
+pub fn format_compact_input_signature_with_loss(input_schema_val: std.json.Value) -> (str, bool) {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
-    render_schema_type(input_schema_val, input_schema_val, 0, mut out)
+    let lossy: bool = false
+    render_schema_type(input_schema_val, input_schema_val, 0, mut out, mut lossy)
     let rendered: str = out.into_str_lossy()
     if rendered.is_empty() || rendered == "unknown" {
-        "{}"
+        ("{}", lossy)
     } else {
-        rendered
+        (rendered, lossy)
     }
+}
+
+/// Renders a concise TypeScript-style input signature from a tool's `inputSchema` JSON value.
+pub fn format_compact_input_signature(input_schema_val: std.json.Value) -> str {
+    let (sig, _lossy) = format_compact_input_signature_with_loss(input_schema_val)
+    sig
 }
 
 priv fn truncate_utf8(text: str, max_bytes: u64) -> (str, bool) {
@@ -848,10 +1005,10 @@ priv fn encode_search_item_json(entry: RouteEntry) -> str {
         let raw_desc: str = obj_get_str(obj, "description")
         desc = first_line_description(raw_desc, SEARCH_DESC_MAX_BYTES)
         if obj_get_cloned(obj, "inputSchema") is .Some(schema) {
-            let full_sig: str = format_compact_input_signature(schema)
-            let (capped, trunc) = truncate_utf8(full_sig, SEARCH_INPUT_MAX_BYTES)
+            let (full_sig, sig_lossy) = format_compact_input_signature_with_loss(schema)
+            let (capped, byte_trunc) = truncate_utf8(full_sig, SEARCH_INPUT_MAX_BYTES)
             input_sig = capped
-            input_trunc = trunc
+            input_trunc = byte_trunc || sig_lossy
         }
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(desc.len() + input_sig.len() + 128)
@@ -1211,9 +1368,8 @@ pub fn describe_tools_json(
     let item_count: u64 = 0
     let miss_count: u64 = 0
     let seen: Vec<str> = []
-    let cap: u64 = std.num.min<u64>(names.len(), DESCRIBE_MAX_NAMES)
 
-    for i in 0..cap {
+    for i in 0..names.len() {
         let Some(raw_n) = names.get_cloned(i) else { continue }
         let name: str = raw_n.trim()
         if name.is_empty() { continue }

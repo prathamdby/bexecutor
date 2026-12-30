@@ -909,10 +909,6 @@ pub fn core_apply_config(
                         sl.fingerprint = ds.fingerprint.clone()
                         sl.config = Option.Some { value: ds.config.clone() }
                         sl.last_error = ""
-                        if fp_changed {
-                            sl.breaker = CircuitBreaker.with_seed(si + 1u64)
-                            sl.schema_pin_mismatch = false
-                        }
                         if ds.config.disabled {
                             sl.breaker.mark_disabled()
                             sl.catalog = catalog_empty()
@@ -920,6 +916,13 @@ pub fn core_apply_config(
                             actions.push(PendingSlotAction { slot_idx: si, msg: SlotMsg.Stop })
                             snapshot_dirty = true
                         } else {
+                            let needs_reset: bool = fp_changed
+                                || (sl.breaker.state is ServerState.Disabled)
+                                || (sl.breaker.state is ServerState.Quarantined)
+                            if needs_reset {
+                                sl.breaker = CircuitBreaker.with_seed(si + 1u64)
+                                sl.schema_pin_mismatch = false
+                            }
                             sl.catalog = catalog_empty()
                             sl.breaker.mark_starting(now_ms)
                             c.slots[si] = sl
@@ -928,7 +931,7 @@ pub fn core_apply_config(
                                 slot_idx: si,
                                 msg: SlotMsg.Reload {
                                     server: ds.clone(),
-                                    clear_quarantine: fp_changed,
+                                    clear_quarantine: needs_reset,
                                 },
                             })
                         }
@@ -1437,6 +1440,31 @@ priv fn core_slot_tick_and_check_retry(
     })
 }
 
+priv fn core_slot_current_dedup(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_idx: u64,
+) -> Option<bexec.config.DedupServer> {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> Option<bexec.config.DedupServer> {
+        if slot_idx >= c.slots.len() {
+            return .None
+        }
+        let sl: SlotStatus = c.slots[slot_idx]
+        if !sl.assigned {
+            return .None
+        }
+        match sl.config {
+            .Some(cfg) => .Some(bexec.config.DedupServer {
+                canonical_slug: sl.slug.clone(),
+                aliases: sl.aliases.clone(),
+                fingerprint: sl.fingerprint.clone(),
+                config: cfg.clone(),
+            }),
+            .None => .None,
+        }
+    })
+}
+
+
 priv fn core_slot_unavailable_reason(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>, slot_idx: u64) -> str {
     std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> str {
         if slot_idx >= c.slots.len() {
@@ -1903,14 +1931,18 @@ pub fn slot_actor_loop(
                 let has_live: bool = stdio_up.is_some() || http_up.is_some()
                 let should_retry: bool = core_slot_tick_and_check_retry(core, slot_idx, now_ms, has_live)
                 if should_retry {
-                    match current_server {
-                        .Some { value: srv } => {
-                            slot_close_stdio(move stdio_up)
-                            let (ns, nh) = slot_start_upstream(slot_idx, core, srv.clone(), false, worker_chs)
-                            stdio_up = move ns
-                            http_up = nh
+                    let retry_srv: Option<bexec.config.DedupServer> = match core_slot_current_dedup(core, slot_idx) {
+                        .Some(fresh) => {
+                            current_server = .Some(fresh.clone())
+                            .Some(fresh)
                         },
-                        .None => (),
+                        .None => current_server.clone(),
+                    }
+                    if retry_srv is .Some(srv) {
+                        slot_close_stdio(move stdio_up)
+                        let (ns, nh) = slot_start_upstream(slot_idx, core, srv, false, worker_chs)
+                        stdio_up = move ns
+                        http_up = nh
                     }
                 }
             },
@@ -2593,15 +2625,24 @@ priv fn handle_single_mcp_message(
                         value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "stale requestState", Option.None {}),
                     }
                 }
-                let rewritten: str = rt_rewrite_str_field(params_raw, "requestState", sealed.upstream_state)
                 let raw_for_dispatch: str = if sealed.method == "tools/call" {
                     let cur_snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
                     match cur_snap.resolve_tool(sealed.public_name.clone()) {
-                        .Some { value: r } => r.raw_name.clone(),
+                        .Some(r) => r.raw_name.clone(),
                         .None => sealed.public_name.clone(),
                     }
                 } else {
                     sealed.public_name.clone()
+                }
+                let rewritten: str = if sealed.method == "tools/call" {
+                    match rebuild_mrtr_tool_call_params(params_raw, raw_for_dispatch, sealed.upstream_state) {
+                        .Ok(rebuilt) => rebuilt,
+                        .Err(msg) => {
+                            return .Some(bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, msg, .None))
+                        },
+                    }
+                } else {
+                    rt_rewrite_str_field(params_raw, "requestState", sealed.upstream_state)
                 }
                 let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
                     core,
@@ -3396,8 +3437,64 @@ priv fn parse_u64_json_value(v: std.json.Value) -> Option<u64> {
             let parsed: Option<u64> = try std.num.parse_u64(value.text)
             parsed
         },
-        _ => Option.None {},
+        _ => .None,
     }
+}
+
+priv fn parse_strict_json_object(raw: str) -> Result<std.json.Value, str> {
+    let trimmed: str = raw.trim()
+    if trimmed.len == 0u64 {
+        return .Ok(rt_obj_new())
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(trimmed)
+    match parsed {
+        .Ok(v) => match v {
+            .Object { .. } => .Ok(v),
+            .Null => .Ok(rt_obj_new()),
+            _ => .Err("'params' must be a JSON object"),
+        },
+        .Err(_) => .Err("'params' must be a valid JSON object"),
+    }
+}
+
+pub fn rebuild_mrtr_tool_call_params(
+    params_raw: str,
+    raw_name: str,
+    upstream_state: str,
+) -> Result<str, str> {
+    let params_obj: std.json.Value = rt_parse_obj(params_raw)
+    let outer_name: str = match rt_get_field(params_obj, "name") {
+        .Some(.Str { value: s }) => s,
+        _ => "",
+    }
+    let rebuilt: std.json.Value = if outer_name == bexec.proto.META_TOOL_EXECUTE {
+        let outer_args: std.json.Value = match rt_get_field(params_obj, "arguments") {
+            .Some(av) => match av {
+                .Object { .. } => av,
+                .Null => rt_obj_new(),
+                _ => return .Err("'arguments' must be a JSON object"),
+            },
+            .None => rt_obj_new(),
+        }
+        let inner_args: std.json.Value = match rt_get_field(outer_args, "arguments") {
+            .Some(iv) => match iv {
+                .Object { .. } => iv,
+                .Null => rt_obj_new(),
+                _ => return .Err("execute 'arguments' must be a JSON object"),
+            },
+            .None => rt_obj_new(),
+        }
+        let base: std.json.Value = rt_set_field(
+            rt_set_field(params_obj.clone(), "name", .Str { value: raw_name.clone() }),
+            "arguments",
+            inner_args,
+        )
+        rt_set_field(base, "requestState", .Str { value: upstream_state.clone() })
+    } else {
+        let base: std.json.Value = rt_set_field(params_obj.clone(), "name", .Str { value: raw_name.clone() })
+        rt_set_field(base, "requestState", .Str { value: upstream_state.clone() })
+    }
+    .Ok(std.json.Value.encode(rebuilt))
 }
 
 priv fn dispatch_upstream_tool_call(
@@ -3415,7 +3512,7 @@ priv fn dispatch_upstream_tool_call(
         args_val,
     )
     let final_params: std.json.Value = match meta_opt {
-        .Some { value: mv } => rt_set_field(up_params, "_meta", mv),
+        .Some(mv) => rt_set_field(up_params, "_meta", mv),
         .None => up_params,
     }
     dispatch_call_to_slot(
@@ -3438,16 +3535,16 @@ priv fn handle_mcp_tools_call(
     slot_chs: [std.sync.Channel<SlotMsg>],
     worker_chs: [std.sync.Channel<SessionReply>],
 ) -> str needs { std.sys.Clock } {
-    let params_obj: std.json.Value = rt_parse_obj(params_raw.clone())
+    let params_obj: std.json.Value = rt_parse_obj(params_raw)
     let tool_name: str = rt_get_str_field(params_raw, "name") ?? ""
     if tool_name.len == 0u64 {
-        return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing tool name", Option.None {})
+        return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing tool name", .None)
     }
 
-    let args_val: std.json.Value = match rt_get_field(params_obj.clone(), "arguments") {
-        .Some { value: av } => {
+    let args_val: std.json.Value = match rt_get_field(params_obj, "arguments") {
+        .Some(av) => {
             if !(av is .Object) && !(av is .Null) {
-                return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'arguments' must be a JSON object", Option.None {})
+                return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'arguments' must be a JSON object", .None)
             }
             if av is .Null { rt_obj_new() } else { av }
         },
@@ -3455,42 +3552,42 @@ priv fn handle_mcp_tools_call(
     }
 
     if tool_name == bexec.proto.META_TOOL_SEARCH {
-        let query: str = match rt_get_field(args_val.clone(), "query") {
-            .Some { value: qv } => match qv {
+        let query: str = match rt_get_field(args_val, "query") {
+            .Some(qv) => match qv {
                 .Str { value: s } => s,
                 .Null => "",
-                _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'query' must be a string", Option.None {}),
+                _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'query' must be a string", .None),
             },
             .None => "",
         }
-        let server: str = match rt_get_field(args_val.clone(), "server") {
-            .Some { value: sv } => match sv {
+        let server: str = match rt_get_field(args_val, "server") {
+            .Some(sv) => match sv {
                 .Str { value: s } => s,
                 .Null => "",
-                _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'server' must be a string", Option.None {}),
+                _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'server' must be a string", .None),
             },
             .None => "",
         }
-        let limit: u64 = match rt_get_field(args_val.clone(), "limit") {
-            .Some { value: lv } => match lv {
+        let limit: u64 = match rt_get_field(args_val, "limit") {
+            .Some(lv) => match lv {
                 .Null => bexec.proto.SEARCH_DEFAULT_LIMIT,
                 _ => match parse_u64_json_value(lv) {
-                    .Some { value: n } => if n == 0u64 {
-                        return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'limit' must be >= 1", Option.None {})
+                    .Some(n) => if n == 0u64 {
+                        return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'limit' must be >= 1", .None)
                     } else {
                         n
                     },
-                    .None => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'limit' must be a positive integer", Option.None {}),
+                    .None => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'limit' must be a positive integer", .None),
                 },
             },
             .None => bexec.proto.SEARCH_DEFAULT_LIMIT,
         }
         let offset: u64 = match rt_get_field(args_val, "offset") {
-            .Some { value: ov } => match ov {
+            .Some(ov) => match ov {
                 .Null => 0u64,
                 _ => match parse_u64_json_value(ov) {
-                    .Some { value: n } => n,
-                    .None => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'offset' must be a non-negative integer", Option.None {}),
+                    .Some(n) => n,
+                    .None => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'offset' must be a non-negative integer", .None),
                 },
             },
             .None => 0u64,
@@ -3516,18 +3613,26 @@ priv fn handle_mcp_tools_call(
     if tool_name == bexec.proto.META_TOOL_DESCRIBE {
         let names: Vec<str> = Vec.new<str>()
         match rt_get_field(args_val, "names") {
-            .Some { value: .List { items } } => {
+            .Some(.List { items }) => {
                 for i in 0..items.len() {
                     match items.get(i).clone() {
                         .Str { value: s } => names.push(s),
-                        _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'names' entries must be strings", Option.None {}),
+                        _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'names' entries must be strings", .None),
                     }
                 }
             },
-            _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "describe requires a non-empty 'names' array", Option.None {}),
+            _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "describe requires a non-empty 'names' array", .None),
         }
         if names.len() == 0u64 {
-            return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "describe requires at least one tool name", Option.None {})
+            return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "describe requires at least one tool name", .None)
+        }
+        if names.len() > bexec.proto.DESCRIBE_MAX_NAMES {
+            return bexec.proto.build_error_json(
+                id_raw,
+                bexec.proto.ERR_INVALID_PARAMS,
+                "describe accepts at most ${bexec.proto.DESCRIBE_MAX_NAMES} tool names per call",
+                .None,
+            )
         }
         wait_for_initial_settle(core)
         let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
@@ -3544,17 +3649,17 @@ priv fn handle_mcp_tools_call(
     }
 
     if tool_name == bexec.proto.META_TOOL_EXECUTE {
-        let target_name: str = match rt_get_field(args_val.clone(), "name") {
-            .Some { value: .Str { value: s } } => s.trim(),
-            _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "execute requires a string 'name'", Option.None {}),
+        let target_name: str = match rt_get_field(args_val, "name") {
+            .Some(.Str { value: s }) => s.trim(),
+            _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "execute requires a string 'name'", .None),
         }
         if target_name.len == 0u64 {
-            return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "execute requires a non-empty 'name'", Option.None {})
+            return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "execute requires a non-empty 'name'", .None)
         }
         let inner_args: std.json.Value = match rt_get_field(args_val, "arguments") {
-            .Some { value: iv } => {
+            .Some(iv) => {
                 if !(iv is .Object) && !(iv is .Null) {
-                    return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "execute 'arguments' must be a JSON object", Option.None {})
+                    return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "execute 'arguments' must be a JSON object", .None)
                 }
                 if iv is .Null { rt_obj_new() } else { iv }
             },
@@ -3563,8 +3668,8 @@ priv fn handle_mcp_tools_call(
         let outer_meta: Option<std.json.Value> = rt_get_field(params_obj, "_meta")
         wait_for_initial_settle(core)
         let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
-        match snap.resolve_tool_flexible(target_name.clone()) {
-            .Some { value: route } => {
+        match snap.resolve_tool_flexible(target_name) {
+            .Some(route) => {
                 let (ok, payload, ec, em, ed, gen) = dispatch_upstream_tool_call(
                     core,
                     conn.worker_idx,
@@ -3607,7 +3712,7 @@ priv fn handle_mcp_tools_call(
         id_raw,
         bexec.proto.ERR_INVALID_PARAMS,
         "unknown tool '${tool_name}'; available gateway tools are search, describe, and execute",
-        Option.None {},
+        .None,
     )
 }
 
@@ -3798,27 +3903,25 @@ pub fn handle_control_rpc(
     if action == "tools/describe" {
         wait_for_initial_settle(core)
         let names: Vec<str> = Vec.new<str>()
-        match root.get("names") {
-            .Some { value: arr } => {
-                if arr.is_array() {
-                    for i in 0..arr.len() {
-                        match arr.at(i) {
-                            .Some { value: item } => match item.as_str() {
-                                .Some { value: s } => if s.len > 0u64 { names.push(s) },
-                                .None => (),
-                            },
-                            .None => (),
-                        }
-                    }
+        if root.get("names") is .Some(arr) && arr.is_array() {
+            for i in 0..arr.len() {
+                if arr.at(i) is .Some(item) && item.as_str() is .Some(s) && s.len > 0u64 {
+                    names.push(s)
                 }
-            },
-            .None => (),
+            }
         }
         if names.len() == 0u64 && name.len > 0u64 {
             names.push(name.clone())
         }
         if names.len() == 0u64 {
             return ctrl_err("missing_name", "tools/describe requires 'names' or 'name'", 3u64)
+        }
+        if names.len() > bexec.proto.DESCRIBE_MAX_NAMES {
+            return ctrl_err(
+                "too_many_names",
+                "tools/describe accepts at most ${bexec.proto.DESCRIBE_MAX_NAMES} tool names per request",
+                2u64,
+            )
         }
         let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
         let servers: Vec<bexec.proto.ServerSummary> = core_server_summaries(core)
@@ -3828,17 +3931,20 @@ pub fn handle_control_rpc(
         if name.len == 0u64 {
             return ctrl_err("missing_name", "tools/call requires 'name'", 3u64)
         }
+        let args_val: std.json.Value = match parse_strict_json_object(params_json) {
+            .Ok(obj) => obj,
+            .Err(msg) => return ctrl_err("invalid_arguments", msg, 2u64),
+        }
         wait_for_initial_settle(core)
         let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
-        match snap.resolve_tool_flexible(name.clone()) {
-            .Some { value: route } => {
-                let args_val: std.json.Value = rt_parse_obj(params_json)
+        match snap.resolve_tool_flexible(name) {
+            .Some(route) => {
                 let (ok, payload, ec, em, _ed, _gen) = dispatch_upstream_tool_call(
                     core,
                     worker_idx,
                     route.clone(),
                     args_val,
-                    Option.None {},
+                    .None,
                     slot_chs,
                     worker_chs,
                 )

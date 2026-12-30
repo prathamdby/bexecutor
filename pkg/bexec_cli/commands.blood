@@ -1059,6 +1059,17 @@ pub fn run_cli(argv: Vec<str>) -> u8
                 emit_error(modes, err_usage("missing_name", "Missing tool <name>.", []))
                 return EXIT_USAGE
             }
+            if inv.positionals.len() > bexec.proto.DESCRIBE_MAX_NAMES {
+                emit_error(
+                    modes,
+                    err_usage(
+                        "too_many_names",
+                        "tools describe accepts at most ${bexec.proto.DESCRIBE_MAX_NAMES} tool names per call (got ${inv.positionals.len()}).",
+                        [],
+                    ),
+                )
+                return EXIT_USAGE
+            }
             let arr_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
             arr_b.push_byte('[')
             for pi in 0u64..inv.positionals.len() {
