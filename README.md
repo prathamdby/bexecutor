@@ -33,7 +33,7 @@ Other CLI   ──┘        ▼                         (pure-Blood TLS 1.3 and
 
 Each agent launches `bexecutor serve` as a lightweight STDIO shim. The shim opens a private Unix domain socket in a user-owned `0700` runtime directory, verifies that the daemon runs under the same user ID, and auto-starts the daemon if it is not already running.
 
-The daemon holds persistent connections to every configured upstream server, routes tool calls and resource reads by namespace prefix, and fans out live catalog updates to connected shims.
+The daemon holds persistent connections to every configured upstream server, exposes a static MCP tool surface (`search`, `describe`, `execute`) for progressive tool discovery and direct invocation, and hot-reloads server configuration changes without requiring connected agents to reconnect or re-fetch `tools/list`.
 
 ## Installation
 
@@ -302,6 +302,8 @@ Run `bexecutor --help` or `bexecutor <command> --help` for full details. Every c
 
 | Command | Action |
 | --- | --- |
+| `bexecutor tools search [query] [--server <slug>] [--limit <N>] [--offset <N>]` | Search connected servers and tools with BM25 ranking and compact input signatures. |
+| `bexecutor tools describe <name...>` | Show full descriptions and JSON schemas for one or more tools. |
 | `bexecutor tools list [--server <slug>]` | List active prefixed tools across healthy servers. |
 | `bexecutor tools inspect <name>` | Print full JSON schema and routing metadata for one tool. |
 | `bexecutor tools call <name> [--args <JSON>] [--file <PATH>]` | Invoke a tool directly through the daemon. |

@@ -531,20 +531,9 @@ pub fn core_rebuild_snapshot(core: view std.sync.Shared<std.sync.Mutex<DaemonCor
 priv fn collect_list_changed_targets(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> Vec<(u64, str, str)> {
     std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> Vec<(u64, str, str)> {
         let out: Vec<(u64, str, str)> = Vec.new<(u64, str, str)>()
-        let tools_note: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}"
         let prompts_note: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/prompts/list_changed\"}"
         let res_note: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}"
 
-        let t_fans: Vec<(u64, str)> = c.sub_hub.fanout_tools_changed(tools_note)
-        for i in 0..t_fans.len() {
-            let cid: u64 = t_fans[i].0
-            let payload: str = t_fans[i].1.clone()
-            for w in 0..c.worker_conn_ids.len() {
-                if c.worker_conn_ids[w] == cid && cid != 0u64 {
-                    out.push((w, "notifications/tools/list_changed", payload.clone()))
-                }
-            }
-        }
         let p_fans: Vec<(u64, str)> = c.sub_hub.fanout_prompts_changed(prompts_note)
         for i in 0..p_fans.len() {
             let cid: u64 = p_fans[i].0
@@ -555,7 +544,16 @@ priv fn collect_list_changed_targets(core: view std.sync.Shared<std.sync.Mutex<D
                 }
             }
         }
-        let _ = res_note
+        let r_fans: Vec<(u64, str)> = c.sub_hub.fanout_resources_changed(res_note)
+        for i in 0..r_fans.len() {
+            let cid: u64 = r_fans[i].0
+            let payload: str = r_fans[i].1.clone()
+            for w in 0..c.worker_conn_ids.len() {
+                if c.worker_conn_ids[w] == cid && cid != 0u64 {
+                    out.push((w, "notifications/resources/list_changed", payload.clone()))
+                }
+            }
+        }
         out
     })
 }
@@ -673,11 +671,104 @@ priv fn core_any_slot_starting(core: view std.sync.Shared<std.sync.Mutex<DaemonC
     })
 }
 
+priv fn slot_unavailability_info(sl: SlotStatus) -> (str, str, str) {
+    if sl.schema_pin_mismatch {
+        return (
+            "schema_pin_mismatch",
+            "tool schema changed since last approval",
+            "Run: bexecutor servers approve ${sl.slug}",
+        )
+    }
+    let st_name: str = sl.breaker.state.to_str()
+    match sl.breaker.state {
+        ServerState.NeedsAuth => (
+            st_name,
+            if sl.last_error.len > 0u64 { sl.last_error.clone() } else { "authentication required" },
+            "Run: bexecutor servers login ${sl.slug}",
+        ),
+        ServerState.NeedsScope => (
+            st_name,
+            if sl.last_error.len > 0u64 { sl.last_error.clone() } else { "additional OAuth scope required" },
+            "Run: bexecutor servers login ${sl.slug}",
+        ),
+        ServerState.Quarantined => (
+            st_name,
+            if sl.last_error.len > 0u64 { sl.last_error.clone() } else { "server quarantined after repeated failures" },
+            "Run: bexecutor servers restart ${sl.slug}",
+        ),
+        ServerState.Disabled => (
+            st_name,
+            "server is disabled in configuration",
+            "Run: bexecutor servers enable ${sl.slug}",
+        ),
+        ServerState.Starting => (
+            st_name,
+            "server is starting up",
+            "Retry search shortly",
+        ),
+        _ => (
+            st_name,
+            if sl.last_error.len > 0u64 { sl.last_error.clone() } else { "server temporarily unavailable" },
+            "Retry shortly or run: bexecutor servers inspect ${sl.slug}",
+        ),
+    }
+}
+
+priv fn core_server_summaries(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> Vec<bexec.proto.ServerSummary> {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> Vec<bexec.proto.ServerSummary> {
+        let out: Vec<bexec.proto.ServerSummary> = Vec.new<bexec.proto.ServerSummary>()
+        for i in 0..c.slots.len() {
+            let sl: SlotStatus = c.slots[i]
+            if !sl.assigned {
+                continue
+            }
+            let disabled_cfg: bool = match sl.config {
+                .Some { value: cfg } => cfg.disabled,
+                .None => false,
+            }
+            let is_ready: bool = (sl.breaker.state is ServerState.Ready) && !sl.schema_pin_mismatch && !disabled_cfg
+            let tcount: u64 = 0u64
+            if is_ready {
+                for ti in 0..c.snapshot.tools.len() {
+                    if c.snapshot.tools[ti].server == sl.slug {
+                        tcount += 1u64
+                    }
+                }
+            }
+            if is_ready {
+                out.push(bexec.proto.ServerSummary {
+                    slug: sl.slug.clone(),
+                    aliases: sl.aliases.clone(),
+                    state: "ready",
+                    ready: true,
+                    tool_count: tcount,
+                    reason: "",
+                    hint: "",
+                    description: sl.catalog.instructions.clone(),
+                })
+            } else {
+                let (st_str, reason, hint) = slot_unavailability_info(sl)
+                out.push(bexec.proto.ServerSummary {
+                    slug: sl.slug.clone(),
+                    aliases: sl.aliases.clone(),
+                    state: st_str,
+                    ready: false,
+                    tool_count: 0u64,
+                    reason: reason,
+                    hint: hint,
+                    description: "",
+                })
+            }
+        }
+        out
+    })
+}
+
 priv fn core_has_skills_and_instructions(core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>) -> (bool, str, u64, bool) {
     std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> (bool, str, u64, bool) {
         let has_sk: bool = c.snapshot.skills.len() > 0u64
-        let out: std.bytes.Bytes = std.bytes.Bytes.new()
-        let count: u64 = 0u64
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str(bexec.proto.GATEWAY_TOOL_INSTRUCTIONS)
         for i in 0..c.slots.len() {
             let sl: SlotStatus = c.slots[i]
             if sl.assigned && sl.breaker.state is ServerState.Ready {
@@ -685,14 +776,10 @@ priv fn core_has_skills_and_instructions(core: view std.sync.Shared<std.sync.Mut
                     has_sk = true
                 }
                 if sl.catalog.instructions.len > 0u64 {
-                    if count > 0u64 {
-                        out.push_str("\n\n")
-                    }
-                    out.push_str("[")
+                    out.push_str("\n\n[")
                     out.push_str(sl.slug.clone())
                     out.push_str("] ")
                     out.push_str(sl.catalog.instructions.clone())
-                    count += 1u64
                 }
             }
         }
@@ -773,6 +860,7 @@ pub fn core_apply_config(
         core,
         |mut c: DaemonCore| -> (ApplyConfigSummary, Vec<PendingSlotAction>, bool) {
             let diff: ConfigDiff = diff_configs(c.active_dedup.clone(), dedup.servers.clone())
+            let max_name_changed: bool = c.defaults.max_public_name_len != parsed.defaults.max_public_name_len
             c.defaults = parsed.defaults
             c.active_dedup = dedup.servers.clone()
             let all_warn: Vec<bexec.config.ConfigWarning> = Vec.new<bexec.config.ConfigWarning>()
@@ -789,7 +877,7 @@ pub fn core_apply_config(
             let removed_count: u64 = 0u64
             let updated_count: u64 = 0u64
             let added_count: u64 = 0u64
-            let snapshot_dirty: bool = false
+            let snapshot_dirty: bool = max_name_changed
 
             for ri in 0..diff.removed_slugs.len() {
                 let rslug: str = diff.removed_slugs[ri].clone()
@@ -832,8 +920,10 @@ pub fn core_apply_config(
                             actions.push(PendingSlotAction { slot_idx: si, msg: SlotMsg.Stop })
                             snapshot_dirty = true
                         } else {
+                            sl.catalog = catalog_empty()
                             sl.breaker.mark_starting(now_ms)
                             c.slots[si] = sl
+                            snapshot_dirty = true
                             actions.push(PendingSlotAction {
                                 slot_idx: si,
                                 msg: SlotMsg.Reload {
@@ -845,6 +935,21 @@ pub fn core_apply_config(
                         updated_count += 1u64
                     },
                     .None => (),
+                }
+            }
+
+            for ci in 0..diff.config_only_updated.len() {
+                let ds: bexec.config.DedupServer = diff.config_only_updated[ci]
+                for si in 0..c.slots.len() {
+                    if c.slots[si].assigned && c.slots[si].slug == ds.canonical_slug {
+                        let sl: SlotStatus = c.slots[si].clone()
+                        sl.aliases = ds.aliases.clone()
+                        sl.config = Option.Some { value: ds.config.clone() }
+                        c.slots[si] = sl
+                        snapshot_dirty = true
+                        updated_count += 1u64
+                        break
+                    }
                 }
             }
 
@@ -2338,8 +2443,13 @@ priv fn handle_single_mcp_message(
         return Option.Some { value: bexec.proto.build_result_json(id_raw, res_body) }
     }
 
-    if method == "tools/list"
-        || method == "prompts/list"
+    if method == "tools/list" {
+        return Option.Some {
+            value: bexec.proto.build_result_json(id_raw, bexec.proto.encode_static_tools_list(conn.era)),
+        }
+    }
+
+    if method == "prompts/list"
         || method == "resources/list"
         || method == "resources/templates/list"
         || method == "skills/list"
@@ -2347,9 +2457,7 @@ priv fn handle_single_mcp_message(
         wait_for_initial_settle(core)
         let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
         let cursor: Option<str> = rt_get_str_field(params_raw, "cursor")
-        let encoded: str = if method == "tools/list" {
-            snap.encode_tools_list(conn.era, cursor, DEFAULT_LIST_PAGE_SIZE)
-        } else if method == "prompts/list" {
+        let encoded: str = if method == "prompts/list" {
             snap.encode_prompts_list(conn.era, cursor, DEFAULT_LIST_PAGE_SIZE)
         } else if method == "resources/list" {
             snap.encode_resources_list(conn.era, cursor, DEFAULT_LIST_PAGE_SIZE)
@@ -2486,12 +2594,21 @@ priv fn handle_single_mcp_message(
                     }
                 }
                 let rewritten: str = rt_rewrite_str_field(params_raw, "requestState", sealed.upstream_state)
+                let raw_for_dispatch: str = if sealed.method == "tools/call" {
+                    let cur_snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+                    match cur_snap.resolve_tool(sealed.public_name.clone()) {
+                        .Some { value: r } => r.raw_name.clone(),
+                        .None => sealed.public_name.clone(),
+                    }
+                } else {
+                    sealed.public_name.clone()
+                }
                 let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
                     core,
                     conn.worker_idx,
                     sealed.server.clone(),
                     sealed.method.clone(),
-                    sealed.public_name.clone(),
+                    raw_for_dispatch,
                     rewritten,
                     slot_chs,
                     worker_chs,
@@ -2509,35 +2626,8 @@ priv fn handle_single_mcp_message(
     }
 
     if method == "tools/call" {
-        let pub_name: str = rt_get_str_field(params_raw.clone(), "name") ?? ""
-        if pub_name.len == 0u64 {
-            return Option.Some {
-                value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing tool name", Option.None {}),
-            }
-        }
-        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
-        match snap.resolve_tool(pub_name.clone()) {
-            .Some { value: route } => {
-                let rewritten: str = rt_rewrite_str_field(params_raw, "name", route.raw_name.clone())
-                let (ok, payload, ec, em, ed, gen) = dispatch_call_to_slot(
-                    core,
-                    conn.worker_idx,
-                    route.server.clone(),
-                    method.clone(),
-                    route.raw_name.clone(),
-                    rewritten,
-                    slot_chs,
-                    worker_chs,
-                )
-                return Option.Some {
-                    value: finalize_routed_result(id_raw, conn, core, route.server, method, pub_name, ok, payload, ec, em, ed, gen),
-                }
-            },
-            .None => {
-                return Option.Some {
-                    value: bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "unknown tool: ${pub_name}", Option.None {}),
-                }
-            },
+        return Option.Some {
+            value: handle_mcp_tools_call(id_raw, params_raw, conn, core, slot_chs, worker_chs),
         }
     }
 
@@ -3300,6 +3390,228 @@ priv fn ctrl_encode_route_list(
     out.into_str_lossy()
 }
 
+priv fn parse_u64_json_value(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { value } => {
+            let parsed: Option<u64> = try std.num.parse_u64(value.text)
+            parsed
+        },
+        _ => Option.None {},
+    }
+}
+
+priv fn dispatch_upstream_tool_call(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    worker_idx: u64,
+    route: bexec.proto.RouteEntry,
+    args_val: std.json.Value,
+    meta_opt: Option<std.json.Value>,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+) -> (bool, str, i64, str, Option<str>, u64) needs { std.sys.Clock } {
+    let up_params: std.json.Value = rt_set_field(
+        rt_set_field(rt_obj_new(), "name", .Str { value: route.raw_name.clone() }),
+        "arguments",
+        args_val,
+    )
+    let final_params: std.json.Value = match meta_opt {
+        .Some { value: mv } => rt_set_field(up_params, "_meta", mv),
+        .None => up_params,
+    }
+    dispatch_call_to_slot(
+        core,
+        worker_idx,
+        route.server.clone(),
+        "tools/call",
+        route.raw_name.clone(),
+        std.json.Value.encode(final_params),
+        slot_chs,
+        worker_chs,
+    )
+}
+
+priv fn handle_mcp_tools_call(
+    id_raw: str,
+    params_raw: str,
+    conn: ConnState,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_chs: [std.sync.Channel<SlotMsg>],
+    worker_chs: [std.sync.Channel<SessionReply>],
+) -> str needs { std.sys.Clock } {
+    let params_obj: std.json.Value = rt_parse_obj(params_raw.clone())
+    let tool_name: str = rt_get_str_field(params_raw, "name") ?? ""
+    if tool_name.len == 0u64 {
+        return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "missing tool name", Option.None {})
+    }
+
+    let args_val: std.json.Value = match rt_get_field(params_obj.clone(), "arguments") {
+        .Some { value: av } => {
+            if !(av is .Object) && !(av is .Null) {
+                return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'arguments' must be a JSON object", Option.None {})
+            }
+            if av is .Null { rt_obj_new() } else { av }
+        },
+        .None => rt_obj_new(),
+    }
+
+    if tool_name == bexec.proto.META_TOOL_SEARCH {
+        let query: str = match rt_get_field(args_val.clone(), "query") {
+            .Some { value: qv } => match qv {
+                .Str { value: s } => s,
+                .Null => "",
+                _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'query' must be a string", Option.None {}),
+            },
+            .None => "",
+        }
+        let server: str = match rt_get_field(args_val.clone(), "server") {
+            .Some { value: sv } => match sv {
+                .Str { value: s } => s,
+                .Null => "",
+                _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'server' must be a string", Option.None {}),
+            },
+            .None => "",
+        }
+        let limit: u64 = match rt_get_field(args_val.clone(), "limit") {
+            .Some { value: lv } => match lv {
+                .Null => bexec.proto.SEARCH_DEFAULT_LIMIT,
+                _ => match parse_u64_json_value(lv) {
+                    .Some { value: n } => if n == 0u64 {
+                        return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'limit' must be >= 1", Option.None {})
+                    } else {
+                        n
+                    },
+                    .None => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'limit' must be a positive integer", Option.None {}),
+                },
+            },
+            .None => bexec.proto.SEARCH_DEFAULT_LIMIT,
+        }
+        let offset: u64 = match rt_get_field(args_val, "offset") {
+            .Some { value: ov } => match ov {
+                .Null => 0u64,
+                _ => match parse_u64_json_value(ov) {
+                    .Some { value: n } => n,
+                    .None => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'offset' must be a non-negative integer", Option.None {}),
+                },
+            },
+            .None => 0u64,
+        }
+        wait_for_initial_settle(core)
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        let servers: Vec<bexec.proto.ServerSummary> = core_server_summaries(core)
+        let payload: str = bexec.proto.search_catalog_json(
+            snap,
+            servers,
+            bexec.proto.SearchRequest { query: query, server: server, limit: limit, offset: offset },
+        )
+        let res_body: str = bexec.proto.build_meta_tool_json_result(
+            payload,
+            conn.era,
+            conn.version,
+            "bexecutor",
+            BUILD_ID,
+        )
+        return bexec.proto.build_result_json(id_raw, res_body)
+    }
+
+    if tool_name == bexec.proto.META_TOOL_DESCRIBE {
+        let names: Vec<str> = Vec.new<str>()
+        match rt_get_field(args_val, "names") {
+            .Some { value: .List { items } } => {
+                for i in 0..items.len() {
+                    match items.get(i).clone() {
+                        .Str { value: s } => names.push(s),
+                        _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "'names' entries must be strings", Option.None {}),
+                    }
+                }
+            },
+            _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "describe requires a non-empty 'names' array", Option.None {}),
+        }
+        if names.len() == 0u64 {
+            return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "describe requires at least one tool name", Option.None {})
+        }
+        wait_for_initial_settle(core)
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        let servers: Vec<bexec.proto.ServerSummary> = core_server_summaries(core)
+        let payload: str = bexec.proto.describe_tools_json(snap, servers, names)
+        let res_body: str = bexec.proto.build_meta_tool_json_result(
+            payload,
+            conn.era,
+            conn.version,
+            "bexecutor",
+            BUILD_ID,
+        )
+        return bexec.proto.build_result_json(id_raw, res_body)
+    }
+
+    if tool_name == bexec.proto.META_TOOL_EXECUTE {
+        let target_name: str = match rt_get_field(args_val.clone(), "name") {
+            .Some { value: .Str { value: s } } => s.trim(),
+            _ => return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "execute requires a string 'name'", Option.None {}),
+        }
+        if target_name.len == 0u64 {
+            return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "execute requires a non-empty 'name'", Option.None {})
+        }
+        let inner_args: std.json.Value = match rt_get_field(args_val, "arguments") {
+            .Some { value: iv } => {
+                if !(iv is .Object) && !(iv is .Null) {
+                    return bexec.proto.build_error_json(id_raw, bexec.proto.ERR_INVALID_PARAMS, "execute 'arguments' must be a JSON object", Option.None {})
+                }
+                if iv is .Null { rt_obj_new() } else { iv }
+            },
+            .None => rt_obj_new(),
+        }
+        let outer_meta: Option<std.json.Value> = rt_get_field(params_obj, "_meta")
+        wait_for_initial_settle(core)
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        match snap.resolve_tool_flexible(target_name.clone()) {
+            .Some { value: route } => {
+                let (ok, payload, ec, em, ed, gen) = dispatch_upstream_tool_call(
+                    core,
+                    conn.worker_idx,
+                    route.clone(),
+                    inner_args,
+                    outer_meta,
+                    slot_chs,
+                    worker_chs,
+                )
+                return finalize_routed_result(
+                    id_raw,
+                    conn,
+                    core,
+                    route.server,
+                    "tools/call",
+                    route.public_name,
+                    ok,
+                    payload,
+                    ec,
+                    em,
+                    ed,
+                    gen,
+                )
+            },
+            .None => {
+                let err_msg: str = bexec.proto.format_unknown_tool_error(snap, core_server_summaries(core), target_name)
+                let res_body: str = bexec.proto.build_meta_tool_error_result(
+                    err_msg,
+                    conn.era,
+                    conn.version,
+                    "bexecutor",
+                    BUILD_ID,
+                )
+                return bexec.proto.build_result_json(id_raw, res_body)
+            },
+        }
+    }
+
+    bexec.proto.build_error_json(
+        id_raw,
+        bexec.proto.ERR_INVALID_PARAMS,
+        "unknown tool '${tool_name}'; available gateway tools are search, describe, and execute",
+        Option.None {},
+    )
+}
+
+
 priv fn ctrl_dispatch_mcp_rpc(
     method: str,
     params_json: str,
@@ -3468,31 +3780,85 @@ pub fn handle_control_rpc(
         let arr: str = ctrl_encode_route_list(snap.tools, server_opt, true)
         return ctrl_ok("{\"tools\":${arr}}")
     }
+    if action == "tools/search" {
+        wait_for_initial_settle(core)
+        let query: str = json_doc_str(root, "query")
+        let srv_filter: str = server_opt ?? ""
+        let offset: u64 = json_doc_u64(root, "offset")
+        let use_limit: u64 = if limit > 0u64 { limit } else { bexec.proto.SEARCH_DEFAULT_LIMIT }
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        let servers: Vec<bexec.proto.ServerSummary> = core_server_summaries(core)
+        let payload: str = bexec.proto.search_catalog_json(
+            snap,
+            servers,
+            bexec.proto.SearchRequest { query: query, server: srv_filter, limit: use_limit, offset: offset },
+        )
+        return ctrl_ok(payload)
+    }
+    if action == "tools/describe" {
+        wait_for_initial_settle(core)
+        let names: Vec<str> = Vec.new<str>()
+        match root.get("names") {
+            .Some { value: arr } => {
+                if arr.is_array() {
+                    for i in 0..arr.len() {
+                        match arr.at(i) {
+                            .Some { value: item } => match item.as_str() {
+                                .Some { value: s } => if s.len > 0u64 { names.push(s) },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        if names.len() == 0u64 && name.len > 0u64 {
+            names.push(name.clone())
+        }
+        if names.len() == 0u64 {
+            return ctrl_err("missing_name", "tools/describe requires 'names' or 'name'", 3u64)
+        }
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        let servers: Vec<bexec.proto.ServerSummary> = core_server_summaries(core)
+        return ctrl_ok(bexec.proto.describe_tools_json(snap, servers, names))
+    }
     if action == "tools/call" {
         if name.len == 0u64 {
             return ctrl_err("missing_name", "tools/call requires 'name'", 3u64)
         }
-        let call_params: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len + params_json.len + 32u64)
-        call_params.push_str("{\"name\":")
-        std.json.push_str(mut call_params, name)
-        call_params.push_str(",\"arguments\":")
-        call_params.push_str(params_json)
-        call_params.push_byte('}')
-        match ctrl_dispatch_mcp_rpc("tools/call", call_params.into_str_lossy(), worker_idx, conn_id, core, slot_chs, worker_chs) {
-            .Ok { value: res_json } => {
-                let is_err: bool = rt_get_bool_field(res_json.clone(), "isError")
-                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(res_json.len + 48u64)
-                out.push_str("{\"result\":")
-                out.push_str(res_json)
-                out.push_str(",\"is_error\":")
-                out.push_str(if is_err { "true" } else { "false" })
-                out.push_byte('}')
-                return ctrl_ok(out.into_str_lossy())
-            },
-            .Err { error: pair } => {
-                let (ec, em) = pair
+        wait_for_initial_settle(core)
+        let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+        match snap.resolve_tool_flexible(name.clone()) {
+            .Some { value: route } => {
+                let args_val: std.json.Value = rt_parse_obj(params_json)
+                let (ok, payload, ec, em, _ed, _gen) = dispatch_upstream_tool_call(
+                    core,
+                    worker_idx,
+                    route.clone(),
+                    args_val,
+                    Option.None {},
+                    slot_chs,
+                    worker_chs,
+                )
+                if ok {
+                    let rewritten: str = bexec.proto.rewrite_uris_in_json(payload, route.server)
+                    let is_err: bool = rt_get_bool_field(rewritten.clone(), "isError")
+                    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rewritten.len + 48u64)
+                    out.push_str("{\"result\":")
+                    out.push_str(rewritten)
+                    out.push_str(",\"is_error\":")
+                    out.push_str(if is_err { "true" } else { "false" })
+                    out.push_byte('}')
+                    return ctrl_ok(out.into_str_lossy())
+                }
                 let exit_c: u64 = if ec == bexec.proto.ERR_INVALID_PARAMS { 4u64 } else { 5u64 }
                 return ctrl_err("tool_call_failed", em, exit_c)
+            },
+            .None => {
+                let err_msg: str = bexec.proto.format_unknown_tool_error(snap, core_server_summaries(core), name)
+                return ctrl_err("tool_call_failed", err_msg, 4u64)
             },
         }
     }

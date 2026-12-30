@@ -104,3 +104,31 @@ test "agent harness detection honors overrides and vendor env vars" {
         assert detect_agent_env(.Auto, true) == .Some("my-custom-agent")
     }
 }
+
+test "parse_argv and help metadata cover tools search and tools describe" {
+    let inv: ParsedInvocation = match parse_argv([
+        "tool", "search", "create", "issue", "--server", "linear", "--limit", "5", "--offset", "10", "--json",
+    ]) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert inv.path.len() == 2u64
+    assert inv.path[0] == "tools" && inv.path[1] == "search"
+    assert inv.positionals.len() == 2u64
+    assert inv.server_filter == .Some("linear")
+    assert inv.limit == .Some(5u64)
+    assert inv.offset == .Some(10u64)
+
+    let inv_desc: ParsedInvocation = match parse_argv([
+        "tools", "describe", "linear__create_issue", "github__list_issues",
+    ]) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert inv_desc.path[0] == "tools" && inv_desc.path[1] == "describe"
+    assert inv_desc.positionals.len() == 2u64
+
+    assert find_command_meta("tools search").is_some()
+    assert find_command_meta("tools describe").is_some()
+}
+

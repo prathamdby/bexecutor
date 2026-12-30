@@ -425,8 +425,25 @@ test "diff_configs classifies added, updated, removed, and unchanged by (slug, f
     assert diff.added[0u64].canonical_slug == "fresh"
     assert diff.updated.len() == 1u64
     assert diff.updated[0u64].canonical_slug == "change"
+    assert diff.config_only_updated.len() == 0u64
     assert diff.removed_slugs.len() == 1u64
     assert diff.removed_slugs[0u64] == "drop"
+
+    // Operational fields (disabled, disabled_tools, timeout_ms) must not be classified unchanged
+    let base_cfg: bexec.config.ServerConfig = dt_make_stdio_cfg("svc", "echo", a1.clone())
+    let filter_cfg: bexec.config.ServerConfig = base_cfg.clone()
+    filter_cfg.disabled_tools.push("noisy")
+    let filter_diff: ConfigDiff = diff_configs([dt_make_dedup(base_cfg.clone())], [dt_make_dedup(filter_cfg)])
+    assert filter_diff.unchanged_count == 0u64
+    assert filter_diff.updated.len() == 0u64
+    assert filter_diff.config_only_updated.len() == 1u64
+
+    let dis_cfg: bexec.config.ServerConfig = base_cfg.clone()
+    dis_cfg.disabled = true
+    let dis_diff: ConfigDiff = diff_configs([dt_make_dedup(base_cfg)], [dt_make_dedup(dis_cfg)])
+    assert dis_diff.unchanged_count == 0u64
+    assert dis_diff.updated.len() == 1u64
+    assert dis_diff.config_only_updated.len() == 0u64
 }
 
 test "live stdio_spawn_and_discover handles modern noisy banner+stderr flood and legacy fallback with clean shutdown" {
@@ -519,6 +536,7 @@ priv fn dt_run_router_e2e_scoped(
     worker_chs: [std.sync.Channel<SessionReply>],
     parsed: bexec.config.ParsedConfig,
     dedup: bexec.config.DedupResult,
+    script_path: str,
 ) needs {
     std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll,
     std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env,
@@ -572,7 +590,10 @@ priv fn dt_run_router_e2e_scoped(
         assert init_rep.len() == 1u64
         assert init_rep[0u64].contains("\"id\":7")
         assert init_rep[0u64].contains("2025-11-25")
+        assert init_rep[0u64].contains("search")
+        assert init_rep[0u64].contains("execute")
 
+        // Static tools/list serves describe, execute, search without upstream prefixed tools
         let tlist_leg: Vec<str> = handle_mcp_message(
             "{\"jsonrpc\":\"2.0\",\"id\":\"leg-list\",\"method\":\"tools/list\",\"params\":{}}",
             mut leg_conn,
@@ -582,11 +603,42 @@ priv fn dt_run_router_e2e_scoped(
         )
         assert tlist_leg.len() == 1u64
         assert tlist_leg[0u64].contains("\"id\":\"leg-list\"")
-        assert tlist_leg[0u64].contains("healthy__echo")
+        assert tlist_leg[0u64].contains("\"name\":\"describe\"")
+        assert tlist_leg[0u64].contains("\"name\":\"execute\"")
+        assert tlist_leg[0u64].contains("\"name\":\"search\"")
+        assert !tlist_leg[0u64].contains("healthy__echo")
         assert !tlist_leg[0u64].contains("crashy")
 
+        // search discovers ready servers, unavailable servers, and matching tools
+        let tsearch_leg: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"leg-search\",\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{}}}",
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert tsearch_leg.len() == 1u64
+        assert tsearch_leg[0u64].contains("healthy__echo")
+        assert tsearch_leg[0u64].contains("\"slug\":\"healthy\"")
+        assert tsearch_leg[0u64].contains("\"slug\":\"crashy\"")
+        assert tsearch_leg[0u64].contains("quarantined")
+
+        // describe returns full schema and Levenshtein suggestions for typos
+        let tdesc_leg: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"leg-desc\",\"method\":\"tools/call\",\"params\":{\"name\":\"describe\",\"arguments\":{\"names\":[\"healthy__echo\",\"healthy__ech\",\"crashy__run\"]}}}",
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert tdesc_leg.len() == 1u64
+        assert tdesc_leg[0u64].contains("\"inputSchema\"")
+        assert tdesc_leg[0u64].contains("\"matches\":[\"healthy__echo\"]")
+        assert tdesc_leg[0u64].contains("bexecutor servers restart crashy")
+
+        // execute invokes upstream tool transparently
         let tcall_leg: Vec<str> = handle_mcp_message(
-            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"healthy__echo\",\"arguments\":{\"msg\":\"from-legacy\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"healthy__echo\",\"arguments\":{\"msg\":\"from-legacy\"}}}}",
             mut leg_conn,
             core,
             slot_chs,
@@ -595,6 +647,29 @@ priv fn dt_run_router_e2e_scoped(
         assert tcall_leg.len() == 1u64
         assert tcall_leg[0u64].contains("\"id\":11")
         assert tcall_leg[0u64].contains("echo:from-legacy")
+
+        // execute on unknown tool returns isError with closest matches
+        let tmiss_leg: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":110,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"healthy__ech\"}}}",
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert tmiss_leg.len() == 1u64
+        assert tmiss_leg[0u64].contains("\"isError\":true")
+        assert tmiss_leg[0u64].contains("healthy__echo")
+
+        // Direct prefixed name on MCP tools/call is rejected with -32602
+        let tdirect_leg: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":111,\"method\":\"tools/call\",\"params\":{\"name\":\"healthy__echo\",\"arguments\":{\"msg\":\"old\"}}}",
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert tdirect_leg.len() == 1u64
+        assert tdirect_leg[0u64].contains("-32602")
 
         let rread_leg: Vec<str> = handle_mcp_message(
             "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"resources/read\",\"params\":{\"uri\":\"bexec+healthy+file:///hello.txt\"}}",
@@ -616,7 +691,6 @@ priv fn dt_run_router_e2e_scoped(
         )
         assert rmiss_leg.len() == 1u64
         assert rmiss_leg[0u64].contains("-32002")
-        core_unregister_conn(core, 0u64, cid_leg)
 
         // Verify Modern 2026-07-28 era routing + -32002 -> -32602 error translation
         let cid_mod: u64 = core_register_conn(core, 1u64)
@@ -633,8 +707,21 @@ priv fn dt_run_router_e2e_scoped(
         assert disc_rep[0u64].contains("\"id\":\"mod-1\"")
         assert disc_rep[0u64].contains("2026-07-28")
 
+        let tlist_mod: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"mod-list\",\"method\":\"tools/list\",\"params\":{}}",
+            mut mod_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert tlist_mod.len() == 1u64
+        assert tlist_mod[0u64].contains("\"resultType\":\"complete\"")
+        assert tlist_mod[0u64].contains("\"name\":\"search\"")
+        assert tlist_mod[0u64].contains("\"name\":\"execute\"")
+        assert !tlist_mod[0u64].contains("healthy__echo")
+
         let tcall_mod: Vec<str> = handle_mcp_message(
-            "{\"jsonrpc\":\"2.0\",\"id\":\"mod-2\",\"method\":\"tools/call\",\"params\":{\"name\":\"healthy__echo\",\"arguments\":{\"msg\":\"from-modern\"}}}",
+            "{\"jsonrpc\":\"2.0\",\"id\":\"mod-2\",\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"healthy__echo\",\"arguments\":{\"msg\":\"from-modern\"}}}}",
             mut mod_conn,
             core,
             slot_chs,
@@ -653,6 +740,105 @@ priv fn dt_run_router_e2e_scoped(
         )
         assert rmiss_mod.len() == 1u64
         assert rmiss_mod[0u64].contains("-32602")
+
+        // End-to-end hot reload on existing Legacy + Modern sessions with zero client reconnect:
+        // 1. Add a new server 'second'
+        let s2_args: Vec<str> = Vec.new<str>()
+        s2_args.push("python3")
+        s2_args.push("-u")
+        s2_args.push(script_path.clone())
+        s2_args.push("modern")
+        let second_cfg: bexec.config.ServerConfig = dt_make_stdio_cfg("second", "/usr/bin/env", s2_args)
+        second_cfg.env.push(("BEXEC_TEST_TAG", "second"))
+        let reload_servers: Vec<bexec.config.ServerConfig> = parsed.servers.clone()
+        reload_servers.push(second_cfg.clone())
+        let reload_dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(reload_servers.clone())
+        let reload_parsed: bexec.config.ParsedConfig = bexec.config.ParsedConfig {
+            defaults: parsed.defaults,
+            servers: reload_servers.clone(),
+            warnings: Vec.new<bexec.config.ConfigWarning>(),
+            raw_sha256_hex: "test-sha-2",
+        }
+        let add_sum: ApplyConfigSummary = core_apply_config(core, reload_parsed, reload_dedup, slot_chs, worker_chs)
+        assert add_sum.added == 1u64
+
+        let s2_deadline: u64 = std.sys.Clock.now() + 12_000_000_000u64
+        let s2_ready: bool = false
+        while std.sys.Clock.now() < s2_deadline {
+            match dt_slot_state(core, "second") {
+                .Some { value: st } => if st is ServerState.Ready { s2_ready = true; break },
+                .None => (),
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        assert s2_ready
+
+        // Existing legacy connection immediately discovers and executes 'second__echo'
+        let hr_search: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"hr-1\",\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"server\":\"second\"}}}",
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert hr_search.len() == 1u64
+        assert hr_search[0u64].contains("second__echo")
+
+        let hr_exec: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"hr-2\",\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"second__echo\",\"arguments\":{\"msg\":\"hot-reloaded\"}}}}",
+            mut mod_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert hr_exec.len() == 1u64
+        assert hr_exec[0u64].contains("echo:hot-reloaded")
+
+        // 2. In-place disabled_tools update hides second__echo without restarting the slot
+        let filtered_second: bexec.config.ServerConfig = second_cfg.clone()
+        filtered_second.disabled_tools.push("echo")
+        let filt_servers: Vec<bexec.config.ServerConfig> = parsed.servers.clone()
+        filt_servers.push(filtered_second)
+        let filt_dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(filt_servers.clone())
+        let filt_parsed: bexec.config.ParsedConfig = bexec.config.ParsedConfig {
+            defaults: parsed.defaults,
+            servers: filt_servers,
+            warnings: Vec.new<bexec.config.ConfigWarning>(),
+            raw_sha256_hex: "test-sha-3",
+        }
+        let filt_sum: ApplyConfigSummary = core_apply_config(core, filt_parsed, filt_dedup, slot_chs, worker_chs)
+        assert filt_sum.updated == 1u64
+        let hr_filt_search: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"hr-3\",\"method\":\"tools/call\",\"params\":{\"name\":\"search\",\"arguments\":{\"server\":\"second\"}}}",
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert hr_filt_search.len() == 1u64
+        assert !hr_filt_search[0u64].contains("second__echo")
+
+        // 3. Remove 'second' -> immediately absent from search & execute fails cleanly
+        let rem_dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(parsed.servers.clone())
+        let rem_parsed: bexec.config.ParsedConfig = bexec.config.ParsedConfig {
+            defaults: parsed.defaults,
+            servers: parsed.servers.clone(),
+            warnings: Vec.new<bexec.config.ConfigWarning>(),
+            raw_sha256_hex: "test-sha-4",
+        }
+        let rem_sum: ApplyConfigSummary = core_apply_config(core, rem_parsed, rem_dedup, slot_chs, worker_chs)
+        assert rem_sum.removed == 1u64
+        let hr_after_rem: Vec<str> = handle_mcp_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":\"hr-4\",\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"name\":\"second__echo\"}}}",
+            mut leg_conn,
+            core,
+            slot_chs,
+            worker_chs,
+        )
+        assert hr_after_rem.len() == 1u64
+        assert hr_after_rem[0u64].contains("\"isError\":true")
+
+        core_unregister_conn(core, 0u64, cid_leg)
         core_unregister_conn(core, 1u64, cid_mod)
 
         // Verify Control RPC actions return valid JSON with expected fields
@@ -672,6 +858,31 @@ priv fn dt_run_router_e2e_scoped(
         let tl_json: str = handle_control_rpc("{\"action\":\"tools/list\"}", 2u64, cid_ctrl, core, slot_chs, worker_chs, shutdown_flag)
         assert tl_json.contains("\"ok\":true")
         assert tl_json.contains("\"public_name\":\"healthy__echo\"")
+
+        let ts_json: str = handle_control_rpc(
+            "{\"action\":\"tools/search\",\"query\":\"echo\",\"limit\":5,\"offset\":0}",
+            2u64,
+            cid_ctrl,
+            core,
+            slot_chs,
+            worker_chs,
+            shutdown_flag,
+        )
+        assert ts_json.contains("\"ok\":true")
+        assert ts_json.contains("\"name\":\"healthy__echo\"")
+        assert ts_json.contains("\"slug\":\"crashy\"")
+
+        let td_json: str = handle_control_rpc(
+            "{\"action\":\"tools/describe\",\"names\":[\"healthy__echo\"]}",
+            2u64,
+            cid_ctrl,
+            core,
+            slot_chs,
+            worker_chs,
+            shutdown_flag,
+        )
+        assert td_json.contains("\"ok\":true")
+        assert td_json.contains("\"inputSchema\"")
 
         let tc_json: str = handle_control_rpc(
             "{\"action\":\"tools/call\",\"name\":\"healthy__echo\",\"params\":{\"msg\":\"from-ctrl\"}}",
@@ -762,6 +973,7 @@ test "end-to-end router isolates crashing exit-42 server into Quarantine while h
             worker_chs.view_of(),
             parsed,
             dedup,
+            script_path.clone(),
         )
 
         Vec.drain_with(move slot_chs, |move ch: std.sync.Channel<SlotMsg>| {

@@ -18,6 +18,7 @@ pub struct ParsedInvocation {
     pub file_path: Option<str>
     pub output_path: Option<str>
     pub limit: Option<u64>
+    pub offset: Option<u64>
     pub timeout_ms: Option<u64>
     pub follow: bool
     pub foreground: bool
@@ -55,6 +56,7 @@ pub fn empty_invocation() -> ParsedInvocation {
         file_path: .None,
         output_path: .None,
         limit: .None,
+        offset: .None,
         timeout_ms: .None,
         follow: false,
         foreground: false,
@@ -239,6 +241,7 @@ pub fn parse_argv(argv: Vec<str>) -> Result<ParsedInvocation, CliError> {
                 || opt_name == "--fields" || opt_name == "--agent" || opt_name == "--server"
                 || opt_name == "--args" || opt_name == "--params" || opt_name == "--file"
                 || opt_name == "-o" || opt_name == "--output" || opt_name == "-n" || opt_name == "--limit"
+                || opt_name == "--offset"
                 || opt_name == "--timeout" || opt_name == "--port" || opt_name == "--command"
                 || opt_name == "--url" || opt_name == "--type" || opt_name == "--cwd"
                 || opt_name == "--env" || opt_name == "--header"
@@ -292,6 +295,14 @@ pub fn parse_argv(argv: Vec<str>) -> Result<ParsedInvocation, CliError> {
                         return .Err(err_usage("invalid_arguments", "--limit must be at least 1.", []))
                     }
                     inv.limit = .Some(n)
+                }
+                else if opt_name == "--offset" {
+                    let o_opt: Option<u64> = try std.num.parse_u64(val)
+                    let o: u64 = match o_opt {
+                        .Some(v) => v,
+                        .None => return .Err(err_usage("invalid_arguments", "Invalid --offset '$val'. Expected a non-negative integer.", [])),
+                    }
+                    inv.offset = .Some(o)
                 }
                 else if opt_name == "--timeout" {
                     let ms_opt: Option<u64> = try std.num.parse_u64(val)

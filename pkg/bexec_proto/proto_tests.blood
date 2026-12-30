@@ -499,7 +499,7 @@ test "CatalogSnapshot disambiguates collisions deterministically and namespaces 
 test "bridge initialize/discover results advertise dual-era capabilities" {
     let init24: str = build_initialize_result(.V2024_11_05, "bexec", "1.0.0", "hello", false)
     assert init24.contains("\"protocolVersion\":\"2024-11-05\"")
-    assert init24.contains("\"tools\":{\"listChanged\":true}")
+    assert init24.contains("\"tools\":{\"listChanged\":false}")
     assert init24.contains("\"resources\":{\"subscribe\":true,\"listChanged\":true}")
     assert init24.contains("\"prompts\":{\"listChanged\":true}")
     assert init24.contains("\"serverInfo\":{\"name\":\"bexec\",\"version\":\"1.0.0\"}")
@@ -775,4 +775,166 @@ test "task IDs namespace and unnamespace preserving slashes" {
     assert unnamespace_task_id("task/github/x") is .None
     assert unnamespace_task_id("tasks//x") is .None
     assert unnamespace_task_id("tasks/srv/") == .Some(("srv", ""))
+}
+
+test "static tools/list encodes describe, execute, search in UTF-8 byte order for both eras" {
+    let leg: str = encode_static_tools_list(.Legacy)
+    assert !leg.contains("\"resultType\"")
+    let p_desc: u64 = leg.find("\"name\":\"describe\"") ?? 999_999
+    let p_exec: u64 = leg.find("\"name\":\"execute\"") ?? 999_999
+    let p_search: u64 = leg.find("\"name\":\"search\"") ?? 999_999
+    assert p_desc < p_exec && p_exec < p_search
+    assert !leg.contains("\"outputSchema\"")
+
+    let mod_json: str = encode_static_tools_list(.Modern)
+    assert mod_json.contains("\"resultType\":\"complete\"")
+    assert mod_json.contains("\"ttlMs\":0")
+    assert mod_json.contains("\"cacheScope\":\"private\"")
+    assert mod_json.contains("\"outputSchema\"")
+    assert is_meta_tool("search") && is_meta_tool("describe") && is_meta_tool("execute")
+    assert !is_meta_tool("github__list_issues")
+}
+
+test "tokenize_words splits camelCase, acronyms, separators, and stems plurals" {
+    let toks: Vec<str> = tokenize_words("listHTMLIssues_byUser/queries class")
+    assert toks.len() == 7
+    assert toks[0] == "list"
+    assert toks[1] == "html"
+    assert toks[2] == "issue"
+    assert toks[3] == "by"
+    assert toks[4] == "user"
+    assert toks[5] == "query"
+    assert toks[6] == "class"
+}
+
+test "tokenize_words keeps ss words intact and stems ies and s" {
+    let toks: Vec<str> = tokenize_words("listIssues queries class addresses")
+    assert toks.len() == 5
+    assert toks[0] == "list"
+    assert toks[1] == "issue"
+    assert toks[2] == "query"
+    assert toks[3] == "class"
+    assert toks[4] == "addresse" || toks[4] == "address"
+}
+
+test "format_compact_input_signature renders required, optional, enum, arrays, and $ref" {
+    let raw: str = "{\"$$ref\":\"#/$$defs/IssueInput\",\"$$defs\":{\"IssueInput\":{\"type\":\"object\",\"required\":[\"team\",\"title\"],\"properties\":{\"team\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"priority\":{\"type\":\"integer\"},\"state\":{\"enum\":[\"open\",\"closed\"]},\"labels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}}"
+    let val: std.json.Value = std.json.Value.parse(raw) ?? std.json.Value.Null
+    let sig: str = format_compact_input_signature(val)
+    assert sig.contains("team: string")
+    assert sig.contains("title: string")
+    assert sig.contains("priority?: number")
+    assert sig.contains("state?: \"open\" | \"closed\"")
+    assert sig.contains("labels?: string[]")
+}
+
+test "search_catalog_json ranks tools with BM25, lists servers on blank query, and paginates" {
+    let tools: Vec<RouteEntry> = [
+        RouteEntry {
+            server: "github",
+            raw_name: "list_pull_requests",
+            public_name: "github__list_pull_requests",
+            raw_json: "{\"name\":\"list_pull_requests\",\"description\":\"List open pull requests in a repository\\nSecond line ignored\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"repo\"],\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Repository owner/name\"},\"state\":{\"enum\":[\"open\",\"closed\"]}}}}",
+            schema_hash: "h1",
+        },
+        RouteEntry {
+            server: "gmail",
+            raw_name: "send_email",
+            public_name: "gmail__send_email",
+            raw_json: "{\"name\":\"send_email\",\"description\":\"Send an email message to recipients\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"to\",\"subject\"],\"properties\":{\"to\":{\"type\":\"string\",\"description\":\"Recipient email address\"},\"subject\":{\"type\":\"string\"}}}}",
+            schema_hash: "h2",
+        },
+        RouteEntry {
+            server: "linear",
+            raw_name: "create_issue",
+            public_name: "linear__create_issue",
+            raw_json: "{\"name\":\"create_issue\",\"description\":\"Create a Linear issue ticket\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"team\",\"title\"],\"properties\":{\"team\":{\"type\":\"string\",\"description\":\"Linear team key\"},\"title\":{\"type\":\"string\"}}}}",
+            schema_hash: "h3",
+        },
+    ]
+    let snap: CatalogSnapshot = CatalogSnapshot.from_routes(move tools, [], [], [], [], 1, 0, true)
+    let servers: Vec<ServerSummary> = [
+        ServerSummary { slug: "linear", aliases: ["lin"], state: "ready", ready: true, tool_count: 1, reason: "", hint: "", description: "Issue tracking" },
+        ServerSummary { slug: "github", aliases: ["gh"], state: "ready", ready: true, tool_count: 1, reason: "", hint: "", description: "Code hosting" },
+        ServerSummary { slug: "gmail", aliases: [], state: "ready", ready: true, tool_count: 1, reason: "", hint: "", description: "" },
+        ServerSummary { slug: "slack", aliases: [], state: "needs_auth", ready: false, tool_count: 0, reason: "OAuth login required", hint: "Run: bexecutor servers login slack", description: "" },
+    ]
+
+    // Blank query lists all ready servers (UTF-8 sorted) + unavailable servers + tools
+    let blank: str = search_catalog_json(snap, servers, SearchRequest { query: "", server: "", limit: 2, offset: 0 })
+    let p_gh: u64 = blank.find("\"slug\":\"github\"") ?? 999_999
+    let p_gm: u64 = blank.find("\"slug\":\"gmail\"") ?? 999_999
+    let p_ln: u64 = blank.find("\"slug\":\"linear\"") ?? 999_999
+    assert p_gh < p_gm && p_gm < p_ln
+    assert blank.contains("\"slug\":\"slack\"")
+    assert blank.contains("\"state\":\"needs_auth\"")
+    assert blank.contains("\"total_matches\":3")
+    assert blank.contains("\"remaining\":1")
+    assert blank.contains("\"offset\":2")
+    assert !blank.contains("Second line ignored")
+
+    // BM25 query matches tool name, description, and inputSchema property description
+    let q_email: str = search_catalog_json(snap, servers, SearchRequest { query: "recipient email", server: "", limit: 10, offset: 0 })
+    assert q_email.contains("gmail__send_email")
+    assert q_email.contains("\"total_matches\":1")
+
+    // Server alias filtering
+    let q_alias: str = search_catalog_json(snap, servers, SearchRequest { query: "issue", server: "lin", limit: 10, offset: 0 })
+    assert q_alias.contains("linear__create_issue")
+    assert !q_alias.contains("github__list_pull_requests")
+
+    // Exact-name shortcut works for both public_name and server.raw_name
+    let q_exact: str = search_catalog_json(snap, servers, SearchRequest { query: "linear.create_issue", server: "", limit: 10, offset: 0 })
+    assert q_exact.contains("linear__create_issue")
+    assert q_exact.contains("\"total_matches\":1")
+    assert q_exact.contains("\"next\":null")
+
+    // Substring fallback handles partial non-stemmed prefix
+    let q_sub: str = search_catalog_json(snap, servers, SearchRequest { query: "pull_req", server: "", limit: 10, offset: 0 })
+    assert q_sub.contains("github__list_pull_requests")
+}
+
+test "describe_tools_json returns full schemas, deduplicates, and suggests nearest Levenshtein matches" {
+    let tools: Vec<RouteEntry> = [
+        RouteEntry {
+            server: "linear",
+            raw_name: "create_issue",
+            public_name: "linear__create_issue",
+            raw_json: "{\"name\":\"create_issue\",\"title\":\"Create Issue\",\"description\":\"Line 1\\nLine 2 full docs\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"title\"],\"properties\":{\"title\":{\"type\":\"string\"}}},\"outputSchema\":{\"type\":\"object\"}}",
+            schema_hash: "h1",
+        },
+        RouteEntry {
+            server: "linear",
+            raw_name: "list_issues",
+            public_name: "linear__list_issues",
+            raw_json: "{\"name\":\"list_issues\",\"description\":\"List issues\",\"inputSchema\":{\"type\":\"object\"}}",
+            schema_hash: "h2",
+        },
+    ]
+    let snap: CatalogSnapshot = CatalogSnapshot.from_routes(move tools, [], [], [], [], 1, 0, true)
+    let servers: Vec<ServerSummary> = [
+        ServerSummary { slug: "linear", aliases: [], state: "ready", ready: true, tool_count: 2, reason: "", hint: "", description: "" },
+        ServerSummary { slug: "slack", aliases: [], state: "quarantined", ready: false, tool_count: 0, reason: "exited 5 times", hint: "Run: bexecutor servers restart slack", description: "" },
+    ]
+    let out: str = describe_tools_json(snap, servers, ["linear__create_issue", "linear__create_issue", "linear__creat_issue", "slack__post_msg"])
+    assert out.contains("Line 2 full docs")
+    assert out.contains("\"outputSchema\":{\"type\":\"object\"}")
+    assert out.contains("\"matches\":[\"linear__create_issue\",\"linear__list_issues\"]")
+    assert out.contains("exited 5 times")
+
+    let err_unavail: str = format_unknown_tool_error(snap, servers, "slack__post_msg")
+    assert err_unavail.contains("Server 'slack' is unavailable")
+    assert err_unavail.contains("bexecutor servers restart slack")
+
+    let err_typo: str = format_unknown_tool_error(snap, servers, "linear__creat_issue")
+    assert err_typo.contains("Closest matches: linear__create_issue")
+
+    // structuredContent omitted on 2025-03-26, present on 2025-11-25 and 2026-07-28
+    let r2503: str = build_meta_tool_json_result("{\"ok\":true}", .Legacy, .V2025_03_26, "bexecutor", "0.1.0")
+    assert !r2503.contains("\"structuredContent\"")
+    let r2511: str = build_meta_tool_json_result("{\"ok\":true}", .Legacy, .V2025_11_25, "bexecutor", "0.1.0")
+    assert r2511.contains("\"structuredContent\":{\"ok\":true}")
+    let r2607: str = build_meta_tool_json_result("{\"ok\":true}", .Modern, .V2026_07_28, "bexecutor", "0.1.0")
+    assert r2607.contains("\"resultType\":\"complete\"")
+    assert r2607.contains("\"structuredContent\":{\"ok\":true}")
 }

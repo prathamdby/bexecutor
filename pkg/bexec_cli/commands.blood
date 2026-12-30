@@ -1031,6 +1031,60 @@ pub fn run_cli(argv: Vec<str>) -> u8
 
     if top == "tools" || top == "resources" || top == "prompts" || top == "skills" {
         let act: str = inv.path[1].clone()
+        if top == "tools" && act == "search" {
+            let extras: Vec<(str, str)> = []
+            if !inv.positionals.is_empty() {
+                let q: str = std.text.join(inv.positionals, " ")
+                extras.push(("query", json_q(q)))
+            }
+            if inv.server_filter is .Some(sf) { extras.push(("server", json_q(sf))) }
+            if inv.limit is .Some(lim) { extras.push(("limit", std.text.show(lim))) }
+            if inv.offset is .Some(off) { extras.push(("offset", std.text.show(off))) }
+            let raw: str = match send_daemon_control(ep, build_control_req("tools/search", extras), true, inv.config_path) {
+                .Ok(r) => r,
+                .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+            }
+            match unwrap_control_data(raw) {
+                .Ok(data) => {
+                    if modes.json { return emit_json_result(modes, data, inv.fields) }
+                    let pretty: str = std.json.format_pretty(data) ?? data
+                    write_stdout_line(pretty)
+                    return EXIT_OK
+                },
+                .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+            }
+        }
+        if top == "tools" && act == "describe" {
+            if inv.positionals.is_empty() {
+                emit_error(modes, err_usage("missing_name", "Missing tool <name>.", []))
+                return EXIT_USAGE
+            }
+            let arr_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+            arr_b.push_byte('[')
+            for pi in 0u64..inv.positionals.len() {
+                if pi > 0u64 { arr_b.push_byte(',') }
+                std.json.push_str(mut arr_b, inv.positionals[pi].clone())
+            }
+            arr_b.push_byte(']')
+            let raw: str = match send_daemon_control(
+                ep,
+                build_control_req("tools/describe", [("names", arr_b.into_str_lossy())]),
+                true,
+                inv.config_path,
+            ) {
+                .Ok(r) => r,
+                .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+            }
+            match unwrap_control_data(raw) {
+                .Ok(data) => {
+                    if modes.json { return emit_json_result(modes, data, inv.fields) }
+                    let pretty: str = std.json.format_pretty(data) ?? data
+                    write_stdout_line(pretty)
+                    return EXIT_OK
+                },
+                .Err(ce) => { emit_error(modes, ce); return ce.exit_code },
+            }
+        }
         if act == "list" {
             let extras: Vec<(str, str)> = []
             if inv.server_filter is .Some(sf) { extras.push(("server", json_q(sf))) }

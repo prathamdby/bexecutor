@@ -9,10 +9,12 @@ pub const WATCH_PENDING_WAIT_MS: u64 = 20u64
 pub const WATCH_RELOAD_SIGNAL: u8 = 1u8
 pub const WATCH_COALESCE_MS: u64 = 20u64
 
-/// Difference between two deduplicated server sets, keyed by `(canonical_slug, fingerprint)`.
+/// Difference between two deduplicated server sets, separating restart-required updates
+/// from in-place operational updates (`enabled_tools`, `disabled_tools`, `timeout_ms`, `aliases`).
 pub struct ConfigDiff {
     pub added: Vec<bexec.config.DedupServer>,
     pub updated: Vec<bexec.config.DedupServer>,
+    pub config_only_updated: Vec<bexec.config.DedupServer>,
     pub removed_slugs: Vec<str>,
     pub unchanged_count: u64,
 }
@@ -35,25 +37,64 @@ priv fn find_dedup_by_slug(servers: Vec<bexec.config.DedupServer>, slug: str) ->
     Option.None {}
 }
 
-/// Diffs two deduplicated server sets by `(canonical_slug, fingerprint)`.
+priv fn str_list_equal(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn oauth_secret_of(cfg: bexec.config.ServerConfig) -> str {
+    match cfg.oauth {
+        .Some { value: o } => o.client_secret.clone(),
+        .None => "",
+    }
+}
+
+priv fn server_needs_slot_restart(old_cfg: bexec.config.ServerConfig, new_cfg: bexec.config.ServerConfig) -> bool {
+    old_cfg.disabled != new_cfg.disabled
+        || old_cfg.protocol != new_cfg.protocol
+        || old_cfg.allow_http != new_cfg.allow_http
+        || old_cfg.allow_private_ips != new_cfg.allow_private_ips
+        || old_cfg.pin_schemas != new_cfg.pin_schemas
+        || old_cfg.startup_timeout_ms != new_cfg.startup_timeout_ms
+        || oauth_secret_of(old_cfg) != oauth_secret_of(new_cfg)
+}
+
+priv fn server_in_place_changed(old_ds: bexec.config.DedupServer, new_ds: bexec.config.DedupServer) -> bool {
+    old_ds.config.timeout_ms != new_ds.config.timeout_ms
+        || !str_list_equal(old_ds.config.enabled_tools, new_ds.config.enabled_tools)
+        || !str_list_equal(old_ds.config.disabled_tools, new_ds.config.disabled_tools)
+        || !str_list_equal(old_ds.aliases, new_ds.aliases)
+}
+
+/// Diffs two deduplicated server sets by identity fingerprint and operational config fields.
 pub fn diff_configs(
     old_servers: Vec<bexec.config.DedupServer>,
     new_servers: Vec<bexec.config.DedupServer>,
 ) -> ConfigDiff {
     let added: Vec<bexec.config.DedupServer> = Vec.new<bexec.config.DedupServer>()
     let updated: Vec<bexec.config.DedupServer> = Vec.new<bexec.config.DedupServer>()
+    let config_only: Vec<bexec.config.DedupServer> = Vec.new<bexec.config.DedupServer>()
     let removed: Vec<str> = Vec.new<str>()
     let unchanged: u64 = 0u64
     for i in 0..new_servers.len() {
         let slug: str = new_servers[i].canonical_slug.clone()
         match find_dedup_by_slug(old_servers, slug) {
             Option.Some { value: oi } => {
-                let old_fp: str = old_servers[oi].fingerprint.clone()
-                let new_fp: str = new_servers[i].fingerprint.clone()
-                if old_fp == new_fp {
-                    unchanged += 1u64
+                let old_ds: bexec.config.DedupServer = old_servers[oi]
+                let new_ds: bexec.config.DedupServer = new_servers[i]
+                if old_ds.fingerprint != new_ds.fingerprint || server_needs_slot_restart(old_ds.config, new_ds.config) {
+                    updated.push(copy_dedup_server(new_ds))
+                } else if server_in_place_changed(old_ds, new_ds) {
+                    config_only.push(copy_dedup_server(new_ds))
                 } else {
-                    updated.push(copy_dedup_server(new_servers[i]))
+                    unchanged += 1u64
                 }
             },
             Option.None => {
@@ -70,6 +111,7 @@ pub fn diff_configs(
     ConfigDiff {
         added: added,
         updated: updated,
+        config_only_updated: config_only,
         removed_slugs: removed,
         unchanged_count: unchanged,
     }
