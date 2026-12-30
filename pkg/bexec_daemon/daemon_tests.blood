@@ -590,6 +590,27 @@ test "live stdio_spawn_and_discover handles modern noisy banner+stderr flood and
     }
 }
 
+priv fn dt_extract_result_text(rpc_json: str) -> str {
+    let parsed: std.json.Value = std.json.Value.parse(rpc_json) ?? std.json.Value.Null
+    let res_opt: Option<view std.json.Value> = std.json.Value.get_view(parsed, "result")
+    let .Some(res_v) = res_opt else { return "" }
+    let content_opt: Option<view std.json.Value> = std.json.Value.get_view(res_v, "content")
+    let .Some(content_v) = content_opt else { return "" }
+    match content_v.to_owned() {
+        .List { items } => {
+            if items.len() == 0u64 { return "" }
+            match std.json.Value.get_view(items.get(0u64), "text") {
+                .Some(tv) => match std.json.Value.as_str_view(tv) {
+                    .Some(s) => s.to_owned(),
+                    .None => "",
+                },
+                .None => "",
+            }
+        },
+        _ => "",
+    }
+}
+
 priv fn dt_run_router_e2e_scoped(
     core: std.sync.Shared<std.sync.Mutex<DaemonCore>>,
     shutdown_flag: std.sync.Shared<std.sync.Atomic<bool>>,
@@ -679,10 +700,12 @@ priv fn dt_run_router_e2e_scoped(
             worker_chs,
         )
         assert tsearch_leg.len() == 1u64
-        assert tsearch_leg[0u64].contains("healthy__echo")
-        assert tsearch_leg[0u64].contains("\"slug\":\"healthy\"")
-        assert tsearch_leg[0u64].contains("\"slug\":\"crashy\"")
-        assert tsearch_leg[0u64].contains("quarantined")
+        assert !tsearch_leg[0u64].contains("\"structuredContent\"")
+        let search_text: str = dt_extract_result_text(tsearch_leg[0u64])
+        assert search_text.contains("healthy__echo")
+        assert search_text.contains("\"slug\":\"healthy\"")
+        assert search_text.contains("\"slug\":\"crashy\"")
+        assert search_text.contains("quarantined")
 
         // describe returns full schema and Levenshtein suggestions for typos
         let tdesc_leg: Vec<str> = handle_mcp_message(
@@ -693,9 +716,11 @@ priv fn dt_run_router_e2e_scoped(
             worker_chs,
         )
         assert tdesc_leg.len() == 1u64
-        assert tdesc_leg[0u64].contains("\"inputSchema\"")
-        assert tdesc_leg[0u64].contains("\"matches\":[\"healthy__echo\"]")
-        assert tdesc_leg[0u64].contains("bexecutor servers restart crashy")
+        assert !tdesc_leg[0u64].contains("\"structuredContent\"")
+        let desc_text: str = dt_extract_result_text(tdesc_leg[0u64])
+        assert desc_text.contains("\"inputSchema\"")
+        assert desc_text.contains("\"matches\":[\"healthy__echo\"]")
+        assert desc_text.contains("bexecutor servers restart crashy")
 
         // execute invokes upstream tool transparently
         let tcall_leg: Vec<str> = handle_mcp_message(
