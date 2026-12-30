@@ -646,3 +646,51 @@ test "importer detection parses global configs skips self and placeholders, wiri
         }
     }
 }
+
+priv fn t_wire_preview(agent_id: str, config_path: str, bdir: str) -> str needs { std.sys.Fs } {
+    match wire_agent_config(agent_id, config_path, "/opt/bin/bexecutor", bdir, true) {
+        .Ok { value: s } => s,
+        .Err { .. } => {
+            assert false
+            ""
+        },
+    }
+}
+
+test "wire_agent_config emits verified non-deferral keys per agent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bexec_imp_defer_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let home: str = std.r#test.TempDir.path(td)
+        let bdir: str = std.path.join(home, "backups")
+
+        let cc_preview: str = t_wire_preview("claude-code", std.path.join(home, ".claude.json"), bdir)
+        assert cc_preview.contains("\"alwaysLoad\": true")
+        assert !cc_preview.contains("\"codemode\"")
+        assert !cc_preview.contains("\"deferTools\"")
+
+        let oc_preview: str = t_wire_preview("opencode", std.path.join(home, ".config/opencode/opencode.json"), bdir)
+        assert oc_preview.contains("\"codemode\": false")
+        assert oc_preview.contains("\"enabled\": true")
+        assert !oc_preview.contains("\"alwaysLoad\"")
+
+        let copilot_path: str = std.path.join(home, ".copilot/mcp-config.json")
+        let copilot_via_vscode: str = t_wire_preview("vscode", copilot_path, bdir)
+        assert copilot_via_vscode.contains("\"deferTools\": \"never\"")
+        assert copilot_via_vscode.contains("\"*\"")
+
+        let copilot_direct: str = t_wire_preview("copilot", copilot_path, bdir)
+        assert copilot_direct.contains("\"deferTools\": \"never\"")
+        assert copilot_direct.contains("\"*\"")
+
+        let vscode_preview: str = t_wire_preview("vscode", std.path.join(home, ".config/Code/User/mcp.json"), bdir)
+        assert !vscode_preview.contains("\"deferTools\"")
+        assert !vscode_preview.contains("\"alwaysLoad\"")
+        assert !vscode_preview.contains("\"codemode\"")
+
+        let cursor_preview: str = t_wire_preview("cursor", std.path.join(home, ".cursor/mcp.json"), bdir)
+        assert !cursor_preview.contains("\"deferTools\"")
+        assert !cursor_preview.contains("\"alwaysLoad\"")
+        assert !cursor_preview.contains("\"codemode\"")
+    }
+}
