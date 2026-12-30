@@ -1074,13 +1074,37 @@ test "preflight_validate_tool_args checks simple schemas and bypasses complex on
         schema_hash: "11223344556677889900",
     }
 
-    // Valid call (integers accepted for both integer and number; 1.0 and 1e2 accepted for integer)
+    // Valid call (integers accepted for both integer and number; scaled whole exponents accepted)
     let ok_args: std.json.Value = std.json.Value.parse("{\"title\":\"hi\",\"count\":3,\"score\":5,\"flag\":true,\"tags\":[\"a\"],\"meta\":null}") ?? std.json.Value.Null
     assert preflight_validate_tool_args(strict_entry, ok_args) is .None
     let ok_float_int: std.json.Value = std.json.Value.parse("{\"title\":\"hi\",\"count\":2.0,\"score\":1.5}") ?? std.json.Value.Null
     assert preflight_validate_tool_args(strict_entry, ok_float_int) is .None
-    let ok_exp_int: std.json.Value = std.json.Value.parse("{\"title\":\"hi\",\"count\":1e2}") ?? std.json.Value.Null
-    assert preflight_validate_tool_args(strict_entry, ok_exp_int) is .None
+    let ok_exp_cases: Vec<str> = [
+        "{\"title\":\"hi\",\"count\":1e2}",
+        "{\"title\":\"hi\",\"count\":1.5e1}",
+        "{\"title\":\"hi\",\"count\":1.5e2}",
+        "{\"title\":\"hi\",\"count\":100e-2}",
+        "{\"title\":\"hi\",\"count\":0.0e-5}",
+    ]
+    for ei in 0..ok_exp_cases.len() {
+        let v: std.json.Value = std.json.Value.parse(ok_exp_cases[ei]) ?? std.json.Value.Null
+        assert preflight_validate_tool_args(strict_entry, v) is .None
+    }
+
+    // Fractional scientific notation rejected for integer property
+    let bad_exp_cases: Vec<str> = [
+        "{\"title\":\"hi\",\"count\":1e-1}",
+        "{\"title\":\"hi\",\"count\":1e-2}",
+        "{\"title\":\"hi\",\"count\":1.25e1}",
+        "{\"title\":\"hi\",\"count\":100e-3}",
+    ]
+    for bi in 0..bad_exp_cases.len() {
+        let v: std.json.Value = std.json.Value.parse(bad_exp_cases[bi]) ?? std.json.Value.Null
+        match preflight_validate_tool_args(strict_entry, v) {
+            .Some(msg) => assert msg.contains("count (expected integer, got number)"),
+            .None => assert false,
+        }
+    }
 
     // Missing required fields
     let empty_obj: std.json.Value = std.json.Value.parse("{}") ?? std.json.Value.Null

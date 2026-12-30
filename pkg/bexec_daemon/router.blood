@@ -1724,6 +1724,8 @@ priv fn slot_maybe_refresh_stdio_tools(
             broadcast_list_changed(core, worker_chs)
         },
         .Err { error: err_msg } => {
+            u.tools_list_changed = true
+            last_refresh_ms = now_mono_ms()
             let warn_logs: LogRing = LogRing.with_capacity(4u64)
             warn_logs.push(now_ms, "warn", u.slug, "live tools/list refresh failed: ${err_msg}", u.secrets.view_of())
             core_merge_logs(core, warn_logs)

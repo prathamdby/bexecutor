@@ -1446,23 +1446,38 @@ test "http_connect_and_discover merges paginated tools/list, stops on repeated c
 
 priv fn dt_write_dynamic_mock_script(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
-    sb.push_str("import sys, json, os\n")
+    sb.push_str("import sys, json, os, threading, time\n")
     sb.push_str("count_file = os.environ['BEXEC_COUNT_FILE']\n")
     sb.push_str("mode_file = os.environ['BEXEC_MODE_FILE']\n")
+    sb.push_str("idle_file = os.environ.get('BEXEC_IDLE_FILE', '')\n")
+    sb.push_str("fail_once_file = os.environ.get('BEXEC_FAIL_ONCE_FILE', '')\n")
+    sb.push_str("send_lock = threading.Lock()\n")
     sb.push_str("def bump():\n")
     sb.push_str("    n = int(open(count_file).read().strip()) if os.path.exists(count_file) else 0\n")
     sb.push_str("    open(count_file, 'w').write(str(n + 1))\n")
     sb.push_str("def send(obj):\n")
-    sb.push_str("    sys.stdout.write(json.dumps(obj) + '\\n')\n")
-    sb.push_str("    sys.stdout.flush()\n")
+    sb.push_str("    with send_lock:\n")
+    sb.push_str("        sys.stdout.write(json.dumps(obj) + '\\n')\n")
+    sb.push_str("        sys.stdout.flush()\n")
+    sb.push_str("def idle_watcher():\n")
+    sb.push_str("    while True:\n")
+    sb.push_str("        if idle_file and os.path.exists(idle_file):\n")
+    sb.push_str("            try: os.remove(idle_file)\n")
+    sb.push_str("            except OSError: pass\n")
+    sb.push_str("            send({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'})\n")
+    sb.push_str("        time.sleep(0.02)\n")
+    sb.push_str("if idle_file:\n")
+    sb.push_str("    threading.Thread(target=idle_watcher, daemon=True).start()\n")
     sb.push_str("def current_tools():\n")
     sb.push_str("    mode = open(mode_file).read().strip() if os.path.exists(mode_file) else 'v1'\n")
     sb.push_str("    base = [\n")
     sb.push_str("        {'name': 'strict_op', 'description': 'Strict tool', 'inputSchema': {'type': 'object', 'additionalProperties': False, 'required': ['msg'], 'properties': {'msg': {'type': 'string'}, 'count': {'type': 'integer'}}}},\n")
     sb.push_str("        {'name': 'complex_op', 'description': 'Complex schema tool', 'inputSchema': {'type': 'object', 'oneOf': [{'required': ['a']}, {'required': ['b']}], 'properties': {'a': {'type': 'string'}, 'b': {'type': 'string'}}}},\n")
     sb.push_str("    ]\n")
-    sb.push_str("    if mode == 'v2':\n")
+    sb.push_str("    if mode in ('v2', 'v3'):\n")
     sb.push_str("        base.append({'name': 'dynamic_tool', 'description': 'Added mid-session', 'inputSchema': {'type': 'object', 'properties': {'x': {'type': 'string'}}}})\n")
+    sb.push_str("    if mode == 'v3':\n")
+    sb.push_str("        base.append({'name': 'idle_tool', 'description': 'Added while idle', 'inputSchema': {'type': 'object', 'properties': {'y': {'type': 'string'}}}})\n")
     sb.push_str("    return base\n")
     sb.push_str("for raw in sys.stdin:\n")
     sb.push_str("    line = raw.strip()\n")
@@ -1475,7 +1490,12 @@ priv fn dt_write_dynamic_mock_script(path: str) needs { std.sys.Fs } fails { std
     sb.push_str("    elif m == 'initialize':\n")
     sb.push_str("        send({'jsonrpc': '2.0', 'id': rid, 'result': {'protocolVersion': '2025-11-25', 'capabilities': {'tools': {'listChanged': True}}, 'serverInfo': {'name': 'dyn', 'version': '1.0'}}})\n")
     sb.push_str("    elif m == 'tools/list':\n")
-    sb.push_str("        send({'jsonrpc': '2.0', 'id': rid, 'result': {'tools': current_tools()}})\n")
+    sb.push_str("        if fail_once_file and os.path.exists(fail_once_file):\n")
+    sb.push_str("            try: os.remove(fail_once_file)\n")
+    sb.push_str("            except OSError: pass\n")
+    sb.push_str("            send({'jsonrpc': '2.0', 'id': rid, 'error': {'code': -32000, 'message': 'transient refresh error'}})\n")
+    sb.push_str("        else:\n")
+    sb.push_str("            send({'jsonrpc': '2.0', 'id': rid, 'result': {'tools': current_tools()}})\n")
     sb.push_str("    elif m in ('prompts/list', 'resources/list', 'resources/templates/list'):\n")
     sb.push_str("        k = 'prompts' if m == 'prompts/list' else ('resources' if m == 'resources/list' else 'resourceTemplates')\n")
     sb.push_str("        send({'jsonrpc': '2.0', 'id': rid, 'result': {k: []}})\n")
@@ -1503,6 +1523,9 @@ priv fn dt_run_preflight_live_scoped(
     parsed: bexec.config.ParsedConfig,
     dedup: bexec.config.DedupResult,
     count_file: str,
+    mode_file: str,
+    idle_file: str,
+    fail_once_file: str,
 ) needs {
     std.tasks.Tasks, std.os.Libc, std.sys.Net, std.sys.Clock, std.sys.Poll,
     std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env,
@@ -1590,6 +1613,30 @@ priv fn dt_run_preflight_live_scoped(
         }
         assert saw_dynamic
 
+        // 3b. Idle notifications/tools/list_changed (no tools/call in flight) recovers after a failed tools/list refresh
+        let gen_before_idle: u64 = core_get_snapshot(core).generation
+        let c_before_idle: str = (std.sys.Fs.read_text(count_file) ?? "").trim()
+        let _w_mode: bool = try { std.sys.Fs.write(mode_file, std.bytes.of_str("v3"))?; true } catch { std.sys.IoError { .. } => false }
+        let _w_fail: bool = try { std.sys.Fs.write(fail_once_file, std.bytes.of_str("1"))?; true } catch { std.sys.IoError { .. } => false }
+        let _w_idle: bool = try { std.sys.Fs.write(idle_file, std.bytes.of_str("1"))?; true } catch { std.sys.IoError { .. } => false }
+        assert _w_mode && _w_fail && _w_idle
+
+        let idle_deadline: u64 = std.sys.Clock.now() + 10_000_000_000u64
+        let saw_idle: bool = false
+        while std.sys.Clock.now() < idle_deadline {
+            let s_now: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
+            if s_now.generation > gen_before_idle && s_now.resolve_tool_flexible("dyn__idle_tool") is .Some(_) {
+                saw_idle = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        assert saw_idle
+        let fail_still_present: bool = std.sys.Fs.exists(fail_once_file) ?? true
+        assert !fail_still_present
+        let c_after_idle: str = (std.sys.Fs.read_text(count_file) ?? "").trim()
+        assert c_after_idle == c_before_idle
+
         // 4. Bidirectional pin_schemas catches deletion of a previously pinned tool
         let logs: LogRing = LogRing.with_capacity(8u64)
         let sl: SlotStatus = empty_slot_status(0u64)
@@ -1637,6 +1684,8 @@ test "preflight short-circuits bad args, -32602 appends schema hint, list_change
             let script_path: str = std.path.join(tmp, "dyn_mock.py")
             let count_file: str = std.path.join(tmp, "count.txt")
             let mode_file: str = std.path.join(tmp, "mode.txt")
+            let idle_file: str = std.path.join(tmp, "idle.txt")
+            let fail_once_file: str = std.path.join(tmp, "fail_once.txt")
             dt_write_dynamic_mock_script(script_path)?
             std.sys.Fs.write(count_file, std.bytes.of_str("0"))?
             std.sys.Fs.write(mode_file, std.bytes.of_str("v1"))?
@@ -1644,7 +1693,9 @@ test "preflight short-circuits bad args, -32602 appends schema hint, list_change
             let args: Vec<str> = ["python3", "-u", script_path].to_vec()
             let dyn_cfg: bexec.config.ServerConfig = dt_make_stdio_cfg("dyn", "/usr/bin/env", args)
             dyn_cfg.env.push(("BEXEC_COUNT_FILE", count_file.clone()))
-            dyn_cfg.env.push(("BEXEC_MODE_FILE", mode_file))
+            dyn_cfg.env.push(("BEXEC_MODE_FILE", mode_file.clone()))
+            dyn_cfg.env.push(("BEXEC_IDLE_FILE", idle_file.clone()))
+            dyn_cfg.env.push(("BEXEC_FAIL_ONCE_FILE", fail_once_file.clone()))
             let servers: Vec<bexec.config.ServerConfig> = [dyn_cfg].to_vec()
             let dedup: bexec.config.DedupResult = bexec.config.deduplicate_servers(servers)
             let parsed: bexec.config.ParsedConfig = bexec.config.ParsedConfig {
@@ -1682,6 +1733,9 @@ test "preflight short-circuits bad args, -32602 appends schema hint, list_change
                 parsed,
                 dedup,
                 count_file,
+                mode_file,
+                idle_file,
+                fail_once_file,
             )
 
             Vec.drain_with(move slot_chs, |move ch: std.sync.Channel<SlotMsg>| {

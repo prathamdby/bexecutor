@@ -1497,30 +1497,103 @@ priv fn schema_has_complex_keywords(schema: std.json.Value) -> bool {
 
 priv fn is_json_integer_text(text: str) -> bool {
     let b: [u8] = text
-    let dot_idx: u64 = b.len
-    for i in 0..b.len {
+    let n: u64 = b.len
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    if b[i] == '-' || b[i] == '+' {
+        i += 1u64
+    }
+    let saw_digit: bool = false
+    let any_nonzero: bool = false
+    let trailing_int_zeros: u64 = 0u64
+    let last_nonzero_frac_pos: u64 = 0u64
+    while i < n {
         let c: u8 = b[i]
-        if c == 'e' || c == 'E' {
-            return true
-        }
-        if c == '.' {
-            dot_idx = i
+        if c >= '0' && c <= '9' {
+            saw_digit = true
+            if c == '0' {
+                trailing_int_zeros += 1u64
+            } else {
+                any_nonzero = true
+                trailing_int_zeros = 0u64
+            }
+            i += 1u64
+        } else {
             break
         }
     }
-    if dot_idx == b.len {
-        return true
-    }
-    for j in (dot_idx + 1)..b.len {
-        let c: u8 = b[j]
-        if c == 'e' || c == 'E' {
-            return true
+    if i < n && b[i] == '.' {
+        i += 1u64
+        let frac_pos: u64 = 0u64
+        while i < n {
+            let c: u8 = b[i]
+            if c >= '0' && c <= '9' {
+                saw_digit = true
+                frac_pos += 1u64
+                if c != '0' {
+                    any_nonzero = true
+                    last_nonzero_frac_pos = frac_pos
+                }
+                i += 1u64
+            } else {
+                break
+            }
         }
-        if c != '0' {
+    }
+    if !saw_digit {
+        return false
+    }
+    let exp_neg: bool = false
+    let exp_mag: u64 = 0u64
+    let cap: u64 = n + 1u64
+    if i < n && (b[i] == 'e' || b[i] == 'E') {
+        i += 1u64
+        if i < n && (b[i] == '-' || b[i] == '+') {
+            exp_neg = b[i] == '-'
+            i += 1u64
+        }
+        let saw_exp_digit: bool = false
+        while i < n {
+            let c: u8 = b[i]
+            if c >= '0' && c <= '9' {
+                saw_exp_digit = true
+                let d: u64 = (c - '0').to_u64()
+                if exp_mag < cap {
+                    exp_mag = exp_mag * 10u64 + d
+                    if exp_mag > cap {
+                        exp_mag = cap
+                    }
+                }
+                i += 1u64
+            } else {
+                break
+            }
+        }
+        if !saw_exp_digit {
             return false
         }
     }
-    true
+    if i != n {
+        return false
+    }
+    if !any_nonzero {
+        return true
+    }
+    if !exp_neg {
+        if last_nonzero_frac_pos == 0u64 {
+            true
+        } else {
+            exp_mag >= last_nonzero_frac_pos
+        }
+    } else {
+        if last_nonzero_frac_pos > 0u64 {
+            false
+        } else {
+            exp_mag <= trailing_int_zeros
+        }
+    }
 }
 
 priv fn json_value_kind(v: std.json.Value) -> str {
