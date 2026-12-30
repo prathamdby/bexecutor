@@ -1244,6 +1244,79 @@ priv fn core_slot_prepare_start(
     })
 }
 
+priv const LIST_CHANGED_DEBOUNCE_MS: u64 = 2_000u64
+
+priv fn apply_slot_schema_pins(
+    mut sl: SlotStatus,
+    tools: [bexec.proto.RouteEntry],
+    mut logs: LogRing,
+    now_ms: u64,
+) {
+    sl.schema_pin_mismatch = false
+    let pin_enabled: bool = match sl.config {
+        .Some { value: cfg } => cfg.pin_schemas,
+        .None => false,
+    }
+    if !pin_enabled {
+        return
+    }
+    if sl.schema_pins.len() == 0u64 {
+        for ti in 0..tools.len {
+            let te: bexec.proto.RouteEntry = tools[ti]
+            sl.schema_pins.push(SchemaPin {
+                server: sl.slug.clone(),
+                tool_name: te.raw_name.clone(),
+                hash: te.schema_hash.clone(),
+            })
+        }
+        return
+    }
+    let live_mismatch: bool = for ti in 0..tools.len {
+        let te: bexec.proto.RouteEntry = tools[ti]
+        match schema_pin_hash(sl.schema_pins.view_of(), sl.slug, te.raw_name) {
+            .Some { value: pinned } => {
+                if pinned != te.schema_hash {
+                    break true
+                }
+            },
+            .None => break true,
+        }
+    } else {
+        false
+    }
+    let deleted_pin: bool = if live_mismatch {
+        false
+    } else {
+        for pi in 0..sl.schema_pins.len() {
+            let pin: SchemaPin = sl.schema_pins[pi]
+            if pin.server != sl.slug { continue }
+            let still_present: bool = for ti in 0..tools.len {
+                if tools[ti].raw_name == pin.tool_name {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !still_present {
+                break true
+            }
+        } else {
+            false
+        }
+    }
+    if live_mismatch || deleted_pin {
+        sl.schema_pin_mismatch = true
+        sl.last_error = "tool schema hash drift detected; run servers/approve to accept"
+        logs.push(
+            now_ms,
+            "warn",
+            sl.slug,
+            "schema pin mismatch; tools withheld until servers/approve",
+            [],
+        )
+    }
+}
+
 priv fn core_slot_mark_ready(
     core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
     slot_idx: u64,
@@ -1258,53 +1331,28 @@ priv fn core_slot_mark_ready(
         sl.generation += 1u64
         sl.stderr_tail = stderr_tail.clone()
         sl.last_error = ""
-        sl.schema_pin_mismatch = false
+        apply_slot_schema_pins(mut sl, catalog.tools.view_of(), mut c.logs, now_ms)
+        c.slots[slot_idx] = sl.clone()
+        (c.paths.state_dir.clone(), sl)
+    })
+}
 
-        let pin_enabled: bool = match sl.config {
-            .Some { value: cfg } => cfg.pin_schemas,
-            .None => false,
+priv fn core_slot_update_tools(
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    slot_idx: u64,
+    tools: Vec<bexec.proto.RouteEntry>,
+    stderr_tail: str,
+    now_ms: u64,
+) -> (str, SlotStatus) {
+    std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> (str, SlotStatus) {
+        let sl: SlotStatus = c.slots[slot_idx].clone()
+        sl.catalog.tools = tools.clone()
+        sl.generation += 1u64
+        if stderr_tail.len > 0u64 {
+            sl.stderr_tail = stderr_tail.clone()
         }
-        if pin_enabled && catalog.tools.len() > 0u64 {
-            if sl.schema_pins.len() == 0u64 {
-                for ti in 0..catalog.tools.len() {
-                    let te: bexec.proto.RouteEntry = catalog.tools[ti]
-                    sl.schema_pins.push(SchemaPin {
-                        server: sl.slug.clone(),
-                        tool_name: te.raw_name.clone(),
-                        hash: te.schema_hash.clone(),
-                    })
-                }
-            } else {
-                let mismatch: bool = false
-                for ti in 0..catalog.tools.len() {
-                    let te: bexec.proto.RouteEntry = catalog.tools[ti]
-                    match schema_pin_hash(sl.schema_pins.view_of(), sl.slug.clone(), te.raw_name.clone()) {
-                        .Some { value: pinned } => {
-                            if pinned != te.schema_hash {
-                                mismatch = true
-                                break
-                            }
-                        },
-                        .None => {
-                            mismatch = true
-                            break
-                        },
-                    }
-                }
-                if mismatch {
-                    sl.schema_pin_mismatch = true
-                    sl.last_error = "tool schema hash drift detected; run servers/approve to accept"
-                    c.logs.push(
-                        now_ms,
-                        "warn",
-                        sl.slug.clone(),
-                        "schema pin mismatch; tools withheld until servers/approve",
-                        [],
-                    )
-                }
-            }
-        }
-
+        sl.last_error = ""
+        apply_slot_schema_pins(mut sl, tools.view_of(), mut c.logs, now_ms)
         c.slots[slot_idx] = sl.clone()
         (c.paths.state_dir.clone(), sl)
     })
@@ -1640,6 +1688,51 @@ priv fn router_load_atomic_bool(s: view std.sync.Shared<std.sync.Atomic<bool>>) 
     })
 }
 
+priv fn slot_maybe_refresh_stdio_tools(
+    slot_idx: u64,
+    core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
+    mut u: StdioUpstream,
+    worker_chs: [std.sync.Channel<SessionReply>],
+    mut last_refresh_ms: u64,
+    now_ms: u64,
+) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if !u.tools_list_changed {
+        return
+    }
+    if last_refresh_ms > 0u64 && now_ms < last_refresh_ms + LIST_CHANGED_DEBOUNCE_MS {
+        return
+    }
+    u.tools_list_changed = false
+    last_refresh_ms = now_ms
+    let timeout_ms: u64 = std.sync.Shared.with_mutex(core, |mut c: DaemonCore| -> u64 {
+        let base: u64 = c.defaults.startup_timeout_ms
+        match c.slots[slot_idx].config {
+            .Some { value: cfg } => if cfg.startup_timeout_ms > 0u64 { cfg.startup_timeout_ms } else { base },
+            .None => base,
+        }
+    })
+    let local_logs: LogRing = LogRing.with_capacity(32u64)
+    let res: Result<Vec<bexec.proto.RouteEntry>, str> = stdio_refresh_tools(mut u, timeout_ms, mut local_logs)
+    let tail: str = u.stderr_ring.tail_str(4096u64)
+    core_merge_logs(core, local_logs)
+    match res {
+        .Ok { value: new_tools } => {
+            let done_ms: u64 = now_mono_ms()
+            let (sd, sl_snap) = core_slot_update_tools(core, slot_idx, new_tools, tail, done_ms)
+            persist_slot_state_locked(sd, sl_snap)
+            let _ = core_rebuild_snapshot(core)
+            broadcast_list_changed(core, worker_chs)
+        },
+        .Err { error: err_msg } => {
+            u.tools_list_changed = true
+            last_refresh_ms = now_mono_ms()
+            let warn_logs: LogRing = LogRing.with_capacity(4u64)
+            warn_logs.push(now_ms, "warn", u.slug, "live tools/list refresh failed: ${err_msg}", u.secrets.view_of())
+            core_merge_logs(core, warn_logs)
+        },
+    }
+}
+
 pub fn slot_actor_loop(
     slot_idx: u64,
     core: view std.sync.Shared<std.sync.Mutex<DaemonCore>>,
@@ -1653,6 +1746,7 @@ pub fn slot_actor_loop(
     let stdio_up: Option<StdioUpstream> = Option.None {}
     let http_up: Option<HttpUpstream> = Option.None {}
     let current_server: Option<bexec.config.DedupServer> = Option.None {}
+    let last_refresh_ms: u64 = 0u64
 
     loop {
         if router_load_atomic_bool(shutdown_flag) {
@@ -1665,6 +1759,7 @@ pub fn slot_actor_loop(
                     SlotMsg.Start { server, clear_quarantine } => {
                         slot_close_stdio(move stdio_up)
                         http_up = Option.None {}
+                        last_refresh_ms = 0u64
                         current_server = Option.Some { value: server.clone() }
                         let (ns, nh) = slot_start_upstream(slot_idx, core, server, clear_quarantine, worker_chs)
                         stdio_up = move ns
@@ -1673,6 +1768,7 @@ pub fn slot_actor_loop(
                     SlotMsg.Reload { server, clear_quarantine } => {
                         slot_close_stdio(move stdio_up)
                         http_up = Option.None {}
+                        last_refresh_ms = 0u64
                         current_server = Option.Some { value: server.clone() }
                         let (ns, nh) = slot_start_upstream(slot_idx, core, server, clear_quarantine, worker_chs)
                         stdio_up = move ns
@@ -1682,6 +1778,7 @@ pub fn slot_actor_loop(
                         slot_close_stdio(move stdio_up)
                         stdio_up = Option.None {}
                         http_up = Option.None {}
+                        last_refresh_ms = 0u64
                         current_server = Option.None {}
                     },
                     SlotMsg.Notify { method: _, body_json } => {
@@ -1721,6 +1818,7 @@ pub fn slot_actor_loop(
                                             err_message: "",
                                             err_data_json: Option.None {},
                                         })
+                                        slot_maybe_refresh_stdio_tools(slot_idx, core, mut u, worker_chs, mut last_refresh_ms, now_ms)
                                         Option.Some { value: move u }
                                     },
                                     .Err { error: err_msg } => {
@@ -1735,6 +1833,8 @@ pub fn slot_actor_loop(
                                                     err_message: em,
                                                     err_data_json: ed,
                                                 })
+                                                let now_ms: u64 = now_mono_ms()
+                                                slot_maybe_refresh_stdio_tools(slot_idx, core, mut u, worker_chs, mut last_refresh_ms, now_ms)
                                                 Option.Some { value: move u }
                                             },
                                             .None => {
@@ -1923,7 +2023,15 @@ pub fn slot_actor_loop(
                                 }
                                 Option.None {}
                             },
-                            .None => Option.Some { value: move u },
+                            .None => {
+                                let poll_logs: LogRing = LogRing.with_capacity(16u64)
+                                let has_note: bool = stdio_poll_notifications(mut u, mut poll_logs)
+                                core_merge_logs(core, poll_logs)
+                                if has_note {
+                                    slot_maybe_refresh_stdio_tools(slot_idx, core, mut u, worker_chs, mut last_refresh_ms, now_ms)
+                                }
+                                Option.Some { value: move u }
+                            },
                         }
                     },
                     .None => Option.None {},
@@ -3670,6 +3778,16 @@ priv fn handle_mcp_tools_call(
         let snap: bexec.proto.CatalogSnapshot = core_get_snapshot(core)
         match snap.resolve_tool_flexible(target_name) {
             .Some(route) => {
+                if bexec.proto.preflight_validate_tool_args(route, inner_args) is .Some(preflight_err) {
+                    let res_body: str = bexec.proto.build_meta_tool_error_result(
+                        preflight_err,
+                        conn.era,
+                        conn.version,
+                        "bexecutor",
+                        BUILD_ID,
+                    )
+                    return bexec.proto.build_result_json(id_raw, res_body)
+                }
                 let (ok, payload, ec, em, ed, gen) = dispatch_upstream_tool_call(
                     core,
                     conn.worker_idx,
@@ -3679,6 +3797,12 @@ priv fn handle_mcp_tools_call(
                     slot_chs,
                     worker_chs,
                 )
+                let final_em: str = if !ok && ec == bexec.proto.ERR_INVALID_PARAMS {
+                    let hint: str = bexec.proto.format_tool_schema_hint(route)
+                    if em.is_empty() { hint } else { "${em}. ${hint}" }
+                } else {
+                    em
+                }
                 return finalize_routed_result(
                     id_raw,
                     conn,
@@ -3689,7 +3813,7 @@ priv fn handle_mcp_tools_call(
                     ok,
                     payload,
                     ec,
-                    em,
+                    final_em,
                     ed,
                     gen,
                 )
