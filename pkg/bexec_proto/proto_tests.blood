@@ -793,6 +793,37 @@ test "static tools/list encodes describe, execute, search in UTF-8 byte order fo
     assert mod_json.contains("\"outputSchema\"")
     assert is_meta_tool("search") && is_meta_tool("describe") && is_meta_tool("execute")
     assert !is_meta_tool("github__list_issues")
+
+    let payloads: Vec<str> = [leg, mod_json]
+    for pi in 0..payloads.len() {
+        let parsed: std.json.Value = std.json.Value.parse(payloads[pi]) ?? std.json.Value.Null
+        let tools_opt: Option<std.json.Value> = match std.json.Value.get_view(parsed, "tools") {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        }
+        match tools_opt {
+            .Some(.List { items }) => {
+                assert items.len() == 3
+                for ti in 0..items.len() {
+                    let meta_opt: Option<std.json.Value> = match std.json.Value.get_view(items.get(ti).clone(), "_meta") {
+                        .Some(v) => .Some(v.to_owned()),
+                        .None => .None,
+                    }
+                    match meta_opt {
+                        .Some(meta_val) => {
+                            let flag_opt: Option<std.json.Value> = match std.json.Value.get_view(meta_val, "anthropic/alwaysLoad") {
+                                .Some(v) => .Some(v.to_owned()),
+                                .None => .None,
+                            }
+                            assert flag_opt == .Some(.Bool { value: true })
+                        },
+                        .None => assert false,
+                    }
+                }
+            },
+            _ => assert false,
+        }
+    }
 }
 
 test "tokenize_words splits camelCase, acronyms, separators, and stems plurals" {

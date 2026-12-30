@@ -93,17 +93,17 @@ pub fn encode_static_tools_list(era: Era) -> str {
     if modern {
         out.push_str(",\"outputSchema\":{\"type\":\"object\",\"required\":[\"items\",\"missing\"],\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"missing\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}}}")
     }
-    out.push_str("},")
+    out.push_str(",\"_meta\":{\"anthropic/alwaysLoad\":true}},")
 
     // 2. execute
-    out.push_str("{\"name\":\"execute\",\"description\":\"Execute one upstream MCP tool by exact name returned from search. Never guess tool names or argument keys; call search first (and describe if needed). Returns the upstream tool result directly.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Exact tool name returned by search, for example 'linear__list_issues'.\"},\"arguments\":{\"type\":\"object\",\"default\":{},\"description\":\"JSON arguments object matching the tool's input schema.\"}}},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":true}},")
+    out.push_str("{\"name\":\"execute\",\"description\":\"Execute one upstream MCP tool by exact name returned from search. Never guess tool names or argument keys; call search first (and describe if needed). Returns the upstream tool result directly.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Exact tool name returned by search, for example 'linear__list_issues'.\"},\"arguments\":{\"type\":\"object\",\"default\":{},\"description\":\"JSON arguments object matching the tool's input schema.\"}}},\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":true},\"_meta\":{\"anthropic/alwaysLoad\":true}},")
 
     // 3. search
     out.push_str("{\"name\":\"search\",\"description\":\"Search connected MCP servers and tools. Omit query to list all connected servers, unavailable servers, and browse tools. Pass keywords and optional server slug to rank matching tools with compact input signatures. Always call search before execute; servers hot-reload automatically.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Keywords matching server names, tool names, descriptions, or input parameters. Omit or pass empty string to list servers and browse tools.\"},\"server\":{\"type\":\"string\",\"description\":\"Optional server slug or alias to scope results (for example 'github', 'gmail', 'linear').\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50,\"default\":10,\"description\":\"Maximum tools per page (default 10, max 50).\"},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0,\"description\":\"Pagination offset from a previous response's next object.\"}}},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":true}")
     if modern {
         out.push_str(",\"outputSchema\":{\"type\":\"object\",\"required\":[\"items\",\"servers\",\"unavailable_servers\",\"total_matches\",\"remaining\",\"next\"],\"properties\":{\"items\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"servers\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"unavailable_servers\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"total_matches\":{\"type\":\"integer\"},\"remaining\":{\"type\":\"integer\"},\"next\":{\"type\":[\"object\",\"null\"]}}}")
     }
-    out.push_str("}]}")
+    out.push_str(",\"_meta\":{\"anthropic/alwaysLoad\":true}}]}")
     out.into_str_lossy()
 }
 

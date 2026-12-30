@@ -702,7 +702,13 @@ priv fn imp_render_json_text(v: std.json.Value) -> str {
     out.into_str_lossy()
 }
 
-priv fn imp_json_make_entry(agent_id: str, bexecutor_abs_path: str) -> std.json.Value {
+priv fn imp_is_copilot_cli(agent_id: str, config_path: str) -> bool {
+    agent_id == "copilot"
+        || config_path.ends_with("/.copilot/mcp-config.json")
+        || config_path == ".copilot/mcp-config.json"
+}
+
+priv fn imp_json_make_entry(agent_id: str, config_path: str, bexecutor_abs_path: str) -> std.json.Value {
     let keys: buf<str> = std.buf.new<str>()
     let vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
     if agent_id == "zed" {
@@ -732,6 +738,8 @@ priv fn imp_json_make_entry(agent_id: str, bexecutor_abs_path: str) -> std.json.
         vals.push(.List { items: items })
         keys.push("enabled")
         vals.push(.Bool { value: true })
+        keys.push("codemode")
+        vals.push(.Bool { value: false })
         return .Object { keys: keys, values: vals }
     }
     keys.push("command")
@@ -740,6 +748,17 @@ priv fn imp_json_make_entry(agent_id: str, bexecutor_abs_path: str) -> std.json.
     let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
     items.push(.Str { value: "serve" })
     vals.push(.List { items: items })
+    if agent_id == "claude-code" {
+        keys.push("alwaysLoad")
+        vals.push(.Bool { value: true })
+    } else if imp_is_copilot_cli(agent_id, config_path) {
+        keys.push("deferTools")
+        vals.push(.Str { value: "never" })
+        let tool_items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        tool_items.push(.Str { value: "*" })
+        keys.push("tools")
+        vals.push(.List { items: tool_items })
+    }
     .Object { keys: keys, values: vals }
 }
 
@@ -951,7 +970,7 @@ pub fn wire_agent_config(agent_id: str, config_path: str, bexecutor_abs_path: st
             .Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
         }
         let container_key: str = imp_container_for(agent_id.clone(), root.clone())
-        let entry: std.json.Value = imp_json_make_entry(agent_id.clone(), bexecutor_abs_path.clone())
+        let entry: std.json.Value = imp_json_make_entry(agent_id, config_path, bexecutor_abs_path)
         let updated: Result<std.json.Value, str> = imp_json_set_container(root, container_key, "bexecutor", entry)
         let new_root: std.json.Value = match updated {
             .Ok { value: v } => v,
